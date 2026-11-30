@@ -1,5 +1,19 @@
 { pkgs }:
 
+let
+  # Temporary: haskellPackages.spdx and language-docker have dependency bounds
+  # (Cabal-syntax, time) that exclude the versions hadolint is built with, so
+  # hadolint fails to build on current nixpkgs-unstable. Remove this override
+  # once hadolint builds upstream (NixOS/nixpkgs#594855).
+  hadolint = pkgs.haskell.lib.compose.justStaticExecutables (
+    pkgs.haskellPackages.override {
+      overrides = _self: super: {
+        spdx = pkgs.haskell.lib.compose.doJailbreak super.spdx;
+        language-docker = pkgs.haskell.lib.compose.doJailbreak super.language-docker;
+      };
+    }
+  ).hadolint;
+in
 pkgs.mkShell {
   name = "runnero-dev-shell";
 
@@ -41,11 +55,10 @@ pkgs.mkShell {
 
     # Linting & Formatting
     golangci-lint
-    hadolint
     oxlint
     shellcheck
     shfmt
-  ];
+  ] ++ [ hadolint ];
 
   shellHook = ''
     echo "======================================================="
