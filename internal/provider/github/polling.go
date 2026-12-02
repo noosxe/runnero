@@ -41,8 +41,9 @@ const maxPollCacheEntries = 1024
 
 // PollQueuedJobs implements demand polling for GitHub (docs/24 §5.2): per
 // runs listing it lists the repository's workflow runs, then each run's jobs,
-// counting jobs that are queued and whose labels the pool satisfies. Two
-// listings are polled (RUN-146): status=queued and status=in_progress.
+// counting jobs that are queued and whose labels the pool satisfies. Three
+// listings are polled (RUN-146): status=queued, status=in_progress and
+// status=pending.
 // GitHub flips a run queued → in_progress as soon as any of its jobs starts,
 // so a multi-job run with one job executing and another still queued only
 // ever appears in the in-progress listing — polling both keeps the surviving
@@ -78,7 +79,16 @@ func (c *Client) PollQueuedJobs(ctx context.Context, target provider.PollTarget)
 	if err != nil {
 		return 0, err
 	}
-	return queued + inProgress, nil
+	// A run can sit in "pending" (e.g. a reusable-workflow caller) while its
+	// jobs are already queued; neither listing above returns it. Like the
+	// in-progress listing it is recounted every poll, and is normally empty so
+	// it costs one request. "waiting" (environment approval) is deliberately
+	// not polled: its jobs have status "waiting", never "queued".
+	pending, err := c.countQueuedJobsInRuns(ctx, authToken, owner, repo, "pending", target.Labels)
+	if err != nil {
+		return 0, err
+	}
+	return queued + inProgress + pending, nil
 }
 
 // countQueuedJobsInRuns lists the repository's workflow runs in the given

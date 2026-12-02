@@ -231,6 +231,23 @@ func TestSpawnPipeline_FixedIdle_StaleOnDemandDrainedFreshSpared(t *testing.T) {
 		}
 	}
 
+	// Both jobs end (cancelled while queued) so no booked demand depends on
+	// the idle runners; booked demand would otherwise protect them from the
+	// excess drain (see stuck_queued_test.go).
+	for _, jobID := range []int64{9002, 9004} {
+		done := &webhook.WorkflowJobEvent{
+			Action: "completed",
+			Repository: webhook.RepositoryPayload{
+				FullName: "acme/repo-a",
+				HTMLURL:  targetA,
+			},
+			WorkflowJob: webhook.WorkflowJobPayload{ID: jobID},
+		}
+		if err := h.ctrl.HandleWorkflowJob(ctx, "github", done); err != nil {
+			t.Fatalf("HandleWorkflowJob completed (%d) failed: %v", jobID, err)
+		}
+	}
+
 	// Age the boot runner past the grace period (it never picked up a job).
 	tracked := h.reconciler.TrackedPoolRunners(402)
 	if len(tracked) != 2 {

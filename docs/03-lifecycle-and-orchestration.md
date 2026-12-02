@@ -90,6 +90,17 @@ For providers that emit `workflow_job` webhook events, the supervisor exposes an
    `max_concurrency`. If the global `Total Allowed Runners` limit is
    saturated, the request is queued internally until capacity is available.
 
+Each booking also records the (normalized) target its job matched. The
+excess-idle drain (§3, fixed-idle pools) reads these per-target bookings and
+**spares idle runners that booked demand depends on**: a runner on a target
+is drained only while idle runners on that target outnumber its unexpired
+bookings, and runners on targets with no booked demand drain first. A
+booking only ever stops a *new* queued event from spawning, and the job is
+otherwise recovered by polling, so draining the covering runner would strand
+the job until the booking expires (1h). Expired bookings no longer protect
+anything. When every excess candidate is protected the drain is skipped for
+that cycle and idle stays above the target until the jobs start.
+
 Bursts converge correctly: the first queued event consumes a warm runner, the
 second books demand beyond it and provisions one runner, and so on — total
 capacity tracks total pending demand instead of the old spawn-per-event

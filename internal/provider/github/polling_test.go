@@ -62,8 +62,11 @@ func setupPollServer(t *testing.T, queuedRuns, progressRuns map[int64][]pollJob)
 		w.Header().Set("ETag", `W/"runnero-poll-etag-`+status+`"`)
 		w.Header().Set("Content-Type", "application/json")
 		runs := ps.queuedRuns
-		if status == "in_progress" {
+		switch status {
+		case "in_progress":
 			runs = ps.progressRuns
+		case "pending":
+			runs = nil // pending runs have their own test (polling_pending_test.go)
 		}
 		runsList := make([]map[string]any, 0, len(runs))
 		for id := range runs {

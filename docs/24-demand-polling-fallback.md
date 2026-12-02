@@ -115,6 +115,19 @@ listing — a queued-only poll misses the surviving job for the run's entire
 lifetime, starving pure on-demand (`min_idle = 0`) pools. A run appears in
 exactly one status listing at a time, so the two counts never double-count.
 
+As-built refinement (stranded-job fix): the query polls a **third** listing,
+`status=pending`. GitHub can park a run in `pending` (observed with a
+reusable-workflow caller run) while the run's jobs are already `queued`;
+such a run is in neither the queued nor the in-progress listing, so its job
+was invisible to the demand signal and never got a runner. `pending` is
+recounted every poll like the in-progress listing (only the queued listing
+is ETag-cached) and is normally empty, so it costs one extra request per
+target per poll. `waiting` (environment approval) is deliberately **not**
+polled: jobs inside a waiting run have `status == "waiting"`, never
+`"queued"`, and only `queued` jobs are counted, so polling it could only add
+requests, never demand. A run still appears in exactly one status listing
+at a time, so no double-counting.
+
 Only the queued listing keeps the ETag/304 short-circuit: a run leaves the
 queued set the moment any of its jobs starts, so an unchanged queued set
 implies the cached count is still exact. The in-progress listing is
