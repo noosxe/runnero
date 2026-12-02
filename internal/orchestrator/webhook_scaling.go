@@ -219,7 +219,7 @@ func (c *PoolController) HandleWorkflowJob(ctx context.Context, providerName str
 		// decision: repeated queued events must see the demand booked by their
 		// predecessors, or a burst would each observe the same warm runner and
 		// under-provision (docs/03 §4, warm-first provisioning).
-		c.demand.markQueued(targetPool.ID, event.WorkflowJob.ID)
+		c.demand.markQueued(targetPool.ID, event.WorkflowJob.ID, matchedTargetURL)
 		pendingDemand := int64(c.demand.pending(targetPool.ID))
 
 		// Fast capacity check before acquiring single-writer provisioning lock.

@@ -26,26 +26,35 @@ const webhookDemandTTL = time.Hour
 // via the TTL sweep.
 type webhookDemandTracker struct {
 	mu     sync.Mutex
-	queued map[int64]map[int64]time.Time // poolID -> workflow job id -> last queuedAt
+	queued map[int64]map[int64]demandEntry // poolID -> workflow job id -> booking
 }
 
-// markQueued books (or refreshes) a job's queued demand for the pool.
-func (t *webhookDemandTracker) markQueued(poolID, jobID int64) {
+// demandEntry is one booked job: when it was last queued and the normalized
+// target it was matched to, so scale-down can tell which idle runners the
+// booking depends on.
+type demandEntry struct {
+	at     time.Time
+	target string
+}
+
+// markQueued books (or refreshes) a job's queued demand for the pool and the
+// target it matched.
+func (t *webhookDemandTracker) markQueued(poolID, jobID int64, target string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if t.queued == nil {
-		t.queued = make(map[int64]map[int64]time.Time)
+		t.queued = make(map[int64]map[int64]demandEntry)
 	}
 	poolSet, ok := t.queued[poolID]
 	if !ok {
-		poolSet = make(map[int64]time.Time)
+		poolSet = make(map[int64]demandEntry)
 		t.queued[poolID] = poolSet
 	}
 	// Refresh unconditionally: duplicate deliveries keep the entry alive, and
 	// a re-queued job (workflow re-run reuses the job id) must not inherit a
 	// timestamp old enough to be swept immediately.
-	poolSet[jobID] = time.Now().UTC()
+	poolSet[jobID] = demandEntry{at: time.Now().UTC(), target: NormalizeRepositoryURL(target)}
 	t.sweepLocked(poolID)
 }
 
@@ -69,6 +78,23 @@ func (t *webhookDemandTracker) pending(poolID int64) int {
 	return len(t.queued[poolID])
 }
 
+// pendingByTarget returns the unexpired booked jobs per normalized target.
+// Expired bookings are excluded even before a sweep removes them, so a stale
+// booking never protects a runner from scale-down.
+func (t *webhookDemandTracker) pendingByTarget(poolID int64) map[string]int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	cutoff := time.Now().UTC().Add(-webhookDemandTTL)
+	out := make(map[string]int)
+	for _, e := range t.queued[poolID] {
+		if !e.at.Before(cutoff) {
+			out[e.target]++
+		}
+	}
+	return out
+}
+
 func (t *webhookDemandTracker) remove(poolID, jobID int64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -83,8 +109,8 @@ func (t *webhookDemandTracker) remove(poolID, jobID int64) {
 
 func (t *webhookDemandTracker) sweepLocked(poolID int64) {
 	cutoff := time.Now().UTC().Add(-webhookDemandTTL)
-	for id, at := range t.queued[poolID] {
-		if at.Before(cutoff) {
+	for id, e := range t.queued[poolID] {
+		if e.at.Before(cutoff) {
 			delete(t.queued[poolID], id)
 		}
 	}

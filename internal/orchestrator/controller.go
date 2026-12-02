@@ -2010,17 +2010,43 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 		// age (zero SpawnedAt) drain as before, matching legacy behavior.
 		gracePeriod := c.scaleToZeroGracePeriod
 		now := time.Now().UTC()
-		drained := int64(0)
+		// Booked webhook demand protects the idle runners it was promised to:
+		// a queued job counted as covered by a warm runner is only re-served by
+		// polling, so draining that runner would strand the job. Runners on
+		// demand-free targets drain first; a runner is drained from a target
+		// with booked demand only while idle runners there outnumber the
+		// bookings.
+		booked := c.demand.pendingByTarget(p.ID)
+		idleLeft := make(map[string]int64, len(idleRunners))
 		for _, r := range idleRunners {
+			idleLeft[NormalizeRepositoryURL(r.TargetURL)]++
+		}
+		var demandFree, surplus []RunnerStatus
+		for _, r := range idleRunners {
+			if r.OnDemand && !r.SpawnedAt.IsZero() && now.Sub(r.SpawnedAt) < gracePeriod {
+				continue
+			}
+			if booked[NormalizeRepositoryURL(r.TargetURL)] == 0 {
+				demandFree = append(demandFree, r)
+			} else {
+				surplus = append(surplus, r)
+			}
+		}
+		drained := int64(0)
+		for _, r := range append(demandFree, surplus...) {
 			if drained >= excess {
 				break
 			}
-			if r.OnDemand && !r.SpawnedAt.IsZero() && now.Sub(r.SpawnedAt) < gracePeriod {
+			target := NormalizeRepositoryURL(r.TargetURL)
+			if int(idleLeft[target]) <= booked[target] {
+				c.logger.Info("sparing idle runner covering booked demand",
+					"pool", p.Name, "runner", r.ID, "target", r.TargetURL, "booked", booked[target])
 				continue
 			}
 			if !c.drainIdleRunner(ctx, p, r) {
 				continue
 			}
+			idleLeft[target]--
 			drained++
 			activeCount--
 		}
