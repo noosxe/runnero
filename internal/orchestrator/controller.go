@@ -1982,10 +1982,23 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 	if p.MinIdleRunners == 0 {
 		gracePeriod := c.scaleToZeroGracePeriod
 		now := time.Now().UTC()
+		// Booked webhook demand protects the idle runners it was promised to,
+		// exactly as in the fixed-idle excess drain below.
+		booked := c.demand.pendingByTarget(p.ID)
+		idleLeft := make(map[string]int64, len(idleRunners))
+		for _, r := range idleRunners {
+			idleLeft[NormalizeRepositoryURL(r.TargetURL)]++
+		}
 		for _, r := range idleRunners {
 			isStaleStandby := !r.OnDemand
 			isStaleOnDemand := r.OnDemand && (!r.SpawnedAt.IsZero() && now.Sub(r.SpawnedAt) >= gracePeriod)
 			if isStaleStandby || isStaleOnDemand {
+				target := NormalizeRepositoryURL(r.TargetURL)
+				if int(idleLeft[target]) <= booked[target] {
+					c.logger.Info("sparing idle runner covering booked demand",
+						"pool", p.Name, "runner", r.ID, "target", r.TargetURL, "booked", booked[target])
+					continue
+				}
 				c.logger.Info("scale-to-zero draining idle runner",
 					"pool", p.Name,
 					"runner", r.ID,
@@ -1994,6 +2007,7 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 					"stale_on_demand", isStaleOnDemand,
 				)
 				if c.drainIdleRunner(ctx, p, r) {
+					idleLeft[target]--
 					activeCount--
 				}
 			}

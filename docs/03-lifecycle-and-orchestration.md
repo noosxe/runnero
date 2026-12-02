@@ -99,7 +99,12 @@ booking only ever stops a *new* queued event from spawning, and the job is
 otherwise recovered by polling, so draining the covering runner would strand
 the job until the booking expires (1h). Expired bookings no longer protect
 anything. When every excess candidate is protected the drain is skipped for
-that cycle and idle stays above the target until the jobs start.
+that cycle and idle stays above the target until the jobs start. The same
+protection applies to the scale-to-zero drain (`min_idle = 0`): a stale
+standby or on-demand runner past the startup grace period is spared while
+idle runners on its target are no more than the target's unexpired bookings,
+so a runner a queued job was counted against is only drained once the job's
+`in_progress`/`completed` delivery releases the booking or the 1h TTL lapses.
 
 Bursts converge correctly: the first queued event consumes a warm runner, the
 second books demand beyond it and provisions one runner, and so on — total

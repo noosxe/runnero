@@ -110,3 +110,69 @@ func TestExcessIdleDrain_DrainsSurplusOnTargetWithBookedDemand(t *testing.T) {
 		t.Fatalf("expected the covering runner to remain, got %d active", h.ctrl.TotalActiveRunners())
 	}
 }
+
+// bootScaleToZeroWithStaleBookedRunner returns a harness for a min_idle=0
+// pool whose only runner was spawned for a queued job (booked on repo-a) and
+// has since aged past the startup grace period without picking the job up.
+func bootScaleToZeroWithStaleBookedRunner(t *testing.T, poolID int64) (*spawnPipelineHarness, string) {
+	t.Helper()
+	ctx := context.Background()
+	targetA := "https://github.com/acme/repo-a"
+	pool := spawnPipelinePool(poolID)
+	pool.MinIdleRunners = 0
+	pool.PollFallback = false
+	h := setupSpawnPipelineHarness(t, pool, []string{targetA}, nil, 5*time.Minute)
+
+	if err := h.ctrl.Boot(ctx); err != nil {
+		t.Fatalf("Boot failed: %v", err)
+	}
+	evt := &webhook.WorkflowJobEvent{
+		Action:      "queued",
+		Repository:  webhook.RepositoryPayload{FullName: "acme/repo-a", HTMLURL: targetA},
+		WorkflowJob: webhook.WorkflowJobPayload{ID: 9300, Labels: []string{"self-hosted", "linux"}},
+	}
+	if err := h.ctrl.HandleWorkflowJob(ctx, "github", evt); err != nil {
+		t.Fatalf("HandleWorkflowJob failed: %v", err)
+	}
+	tracked := h.reconciler.TrackedPoolRunners(pool.ID)
+	if len(tracked) != 1 {
+		t.Fatalf("expected the queued event to spawn one on-demand runner, got %d", len(tracked))
+	}
+	stale := tracked[0]
+	stale.SpawnedAt = time.Now().UTC().Add(-10 * time.Minute)
+	h.reconciler.TrackRunner(stale)
+	return h, stale.ID
+}
+
+// The scale-to-zero drain must not remove the runner a still-booked queued job
+// was counted against, even when it is past the startup grace period.
+func TestScaleToZeroDrain_SparesRunnerCoveringBookedWebhookDemand(t *testing.T) {
+	h, runnerID := bootScaleToZeroWithStaleBookedRunner(t, 412)
+
+	if err := h.ctrl.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile failed: %v", err)
+	}
+	if got := h.terminatedIDs(); len(got) != 0 {
+		t.Fatalf("runner %s covers booked demand and must not drain, terminated=%v", runnerID, got)
+	}
+}
+
+// Once the booking is released (job ended), the same stale runner drains again.
+func TestScaleToZeroDrain_DrainsStaleRunnerOnceBookingReleased(t *testing.T) {
+	h, runnerID := bootScaleToZeroWithStaleBookedRunner(t, 413)
+
+	done := &webhook.WorkflowJobEvent{
+		Action:      "completed",
+		Repository:  webhook.RepositoryPayload{FullName: "acme/repo-a", HTMLURL: "https://github.com/acme/repo-a"},
+		WorkflowJob: webhook.WorkflowJobPayload{ID: 9300},
+	}
+	if err := h.ctrl.HandleWorkflowJob(context.Background(), "github", done); err != nil {
+		t.Fatalf("HandleWorkflowJob completed failed: %v", err)
+	}
+	if err := h.ctrl.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile failed: %v", err)
+	}
+	if got := h.terminatedIDs(); len(got) != 1 || got[0] != runnerID {
+		t.Fatalf("stale runner %s must drain once nothing is booked, terminated=%v", runnerID, got)
+	}
+}
