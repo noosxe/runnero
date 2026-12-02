@@ -39,6 +39,13 @@ func bootDaemonForTest(t *testing.T) string {
 	done := make(chan error, 1)
 	go func() { done <- runDaemonContext(ctx) }()
 	t.Cleanup(func() {
+		// http.Server.Shutdown treats a connection that never sent a request
+		// (StateNew) as active for its first 5s. The default client's
+		// transport can leave exactly such a connection pooled (a speculative
+		// dial that lost the race for a reused one), which would hold
+		// Shutdown for up to 5s and trip the wait below (RUN-320). Close the
+		// pooled connections first so the daemon only has to honour ctx.
+		http.DefaultClient.CloseIdleConnections()
 		cancel()
 		select {
 		case err := <-done:
