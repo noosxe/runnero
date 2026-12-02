@@ -128,6 +128,16 @@ polled: jobs inside a waiting run have `status == "waiting"`, never
 requests, never demand. A run still appears in exactly one status listing
 at a time, so no double-counting.
 
+A run blocked behind a workflow `concurrency` group is also `pending`, but
+GitHub creates its jobs only when the group frees up: the blocked run's jobs
+listing is empty (verified against a public repository's pending run queued
+behind an in-progress run of the same group), and a job whose own status is
+`pending`/`waiting` is never counted. Concurrency-blocked runs therefore add
+no demand and cannot cause spawn/drain churn. A pending run *with* `queued`
+jobs (its concurrency group already free) is the stranded case this listing
+exists for. The API exposes no field that tells the two apart beyond the
+jobs' own status, which is what the poll relies on.
+
 Only the queued listing keeps the ETag/304 short-circuit: a run leaves the
 queued set the moment any of its jobs starts, so an unchanged queued set
 implies the cached count is still exact. The in-progress listing is

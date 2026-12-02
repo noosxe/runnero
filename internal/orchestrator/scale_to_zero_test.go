@@ -449,7 +449,20 @@ func TestPoolController_ScaleToZero_StaleOrphanedRunnerDrainedAfterGracePeriod(t
 		t.Fatalf("expected 0 terminated runners within grace period, got %d", len(terminated))
 	}
 
-	// 2. Wait for grace period to elapse
+	// 2. The job ends elsewhere (e.g. cancelled while queued), releasing its
+	// booking — a still-booked job would protect the runner from the drain —
+	// then wait for the grace period to elapse.
+	done := &webhook.WorkflowJobEvent{
+		Action: "completed",
+		Repository: webhook.RepositoryPayload{
+			FullName: "test-org/stale-repo",
+			HTMLURL:  "https://github.com/test-org/stale-repo",
+		},
+		WorkflowJob: webhook.WorkflowJobPayload{ID: 9001},
+	}
+	if err := controller.HandleWorkflowJob(ctx, "github", done); err != nil {
+		t.Fatalf("completed event failed: %v", err)
+	}
 	time.Sleep(70 * time.Millisecond)
 
 	// 3. Reconcile after grace period: runner was never assigned a job -> drained
