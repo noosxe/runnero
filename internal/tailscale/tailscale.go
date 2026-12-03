@@ -40,6 +40,45 @@ const (
 	DefaultStartDelay    = 10 * time.Second
 )
 
+// ServerLimits bounds how long a client may hold an HTTP connection and how
+// much header data it may send (docs/26 §5). A zero field means "no limit"
+// (net/http semantics), except MaxHeaderBytes where zero means the net/http
+// default.
+type ServerLimits struct {
+	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	WriteTimeout      time.Duration
+	IdleTimeout       time.Duration
+	MaxHeaderBytes    int
+}
+
+// DefaultFunnelLimits bounds every connection on the public funnel listener.
+// tsnet's ListenFunnel wraps the netstack listener in tls.NewListener and
+// sets no deadlines of its own, so without these a slow client could hold a
+// connection and its goroutine forever (slowloris). The funnel serves a
+// single short request type (a webhook of at most webhook.MaxBodyBytes):
+//   - ReadHeaderTimeout 10s: request headers arrive in one round trip.
+//   - ReadTimeout 30s: headers plus a 1 MiB body, even over a slow link.
+//   - WriteTimeout 30s: the receiver flushes its ack before dispatching.
+//   - IdleTimeout 60s: keep-alive between deliveries.
+//   - MaxHeaderBytes 64 KiB: provider webhook headers are well under 4 KiB.
+var DefaultFunnelLimits = ServerLimits{
+	ReadHeaderTimeout: 10 * time.Second,
+	ReadTimeout:       30 * time.Second,
+	WriteTimeout:      30 * time.Second,
+	IdleTimeout:       60 * time.Second,
+	MaxHeaderBytes:    64 << 10,
+}
+
+// DefaultTailnetLimits bounds the tailnet-only management listener. It only
+// limits the header phase: the management handler serves long-lived
+// ConnectRPC server streams (log tailing, events), which a ReadTimeout or
+// WriteTimeout would cut. The listener is reachable only from tailnet
+// members, and the management API sits behind supervisor authentication.
+var DefaultTailnetLimits = ServerLimits{
+	ReadHeaderTimeout: 10 * time.Second,
+}
+
 // Node abstracts the embedded tsnet server behind the exact surface the
 // supervisor needs, so daemon tests can substitute a fake
 // (docs/26 §7). The concrete implementation always applies
@@ -103,6 +142,10 @@ type Options struct {
 	StartAttempts int
 	// StartDelay separates the attempts (default DefaultStartDelay).
 	StartDelay time.Duration
+	// FunnelLimits overrides DefaultFunnelLimits; tests use short timeouts.
+	FunnelLimits *ServerLimits
+	// TailnetLimits overrides DefaultTailnetLimits.
+	TailnetLimits *ServerLimits
 }
 
 // Stack owns the embedded node and the HTTPS servers it serves.
@@ -159,8 +202,17 @@ func Start(ctx context.Context, cfg Config, handlers Handlers, opts Options) (*S
 		}
 	}
 
+	funnelLimits := DefaultFunnelLimits
+	if opts.FunnelLimits != nil {
+		funnelLimits = *opts.FunnelLimits
+	}
+	tailnetLimits := DefaultTailnetLimits
+	if opts.TailnetLimits != nil {
+		tailnetLimits = *opts.TailnetLimits
+	}
+
 	stack := &Stack{node: node}
-	if err := stack.serve(cfg, handlers); err != nil {
+	if err := stack.serve(cfg, handlers, funnelLimits, tailnetLimits); err != nil {
 		_ = stack.Shutdown(context.Background())
 		return nil, err
 	}
@@ -169,14 +221,14 @@ func Start(ctx context.Context, cfg Config, handlers Handlers, opts Options) (*S
 
 // serve opens the configured listeners and serves them. Any failure is
 // fatal for the stack; the caller shuts down what already came up.
-func (s *Stack) serve(cfg Config, handlers Handlers) error {
+func (s *Stack) serve(cfg Config, handlers Handlers, funnelLimits, tailnetLimits ServerLimits) error {
 	dns := s.node.DNSName()
 	tailnetAddr := cfg.TailnetAddr
 	if tailnetAddr == "" {
 		tailnetAddr = DefaultTailnetAddr
 	}
 	if cfg.Funnel {
-		if err := s.serveOne(FunnelAddr, handlers.Funnel, s.node.ListenFunnel); err != nil {
+		if err := s.serveOne(FunnelAddr, handlers.Funnel, funnelLimits, s.node.ListenFunnel); err != nil {
 			return err
 		}
 		logger.Info("tailscale funnel listener serving",
@@ -185,7 +237,7 @@ func (s *Stack) serve(cfg Config, handlers Handlers) error {
 		)
 	}
 	if cfg.UI {
-		if err := s.serveOne(tailnetAddr, handlers.Tailnet, s.node.ListenTLS); err != nil {
+		if err := s.serveOne(tailnetAddr, handlers.Tailnet, tailnetLimits, s.node.ListenTLS); err != nil {
 			return err
 		}
 		logger.Info("tailscale management listener serving",
@@ -195,8 +247,9 @@ func (s *Stack) serve(cfg Config, handlers Handlers) error {
 	return nil
 }
 
-// serveOne opens one listener and serves handler on it in a goroutine.
-func (s *Stack) serveOne(addr string, handler http.Handler, listen func(network, addr string) (net.Listener, error)) error {
+// serveOne opens one listener and serves handler on it in a goroutine, with
+// its own http.Server bounded by limits.
+func (s *Stack) serveOne(addr string, handler http.Handler, limits ServerLimits, listen func(network, addr string) (net.Listener, error)) error {
 	if handler == nil {
 		return fmt.Errorf("tailscale: no handler configured for listener %s", addr)
 	}
@@ -204,7 +257,14 @@ func (s *Stack) serveOne(addr string, handler http.Handler, listen func(network,
 	if err != nil {
 		return fmt.Errorf("tailscale: opening listener %s: %w", addr, err)
 	}
-	srv := &http.Server{Handler: handler} //nolint:gosec // read-header timeout comes from tsnet's TLS listener; the funnel serves one HMAC-verified route group and the tailnet listener is tailnet-only
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: limits.ReadHeaderTimeout,
+		ReadTimeout:       limits.ReadTimeout,
+		WriteTimeout:      limits.WriteTimeout,
+		IdleTimeout:       limits.IdleTimeout,
+		MaxHeaderBytes:    limits.MaxHeaderBytes,
+	}
 	s.servers = append(s.servers, srv)
 	go func() {
 		if err := srv.Serve(ln); err != nil && !strings.Contains(err.Error(), "Server closed") {

@@ -140,16 +140,16 @@ func TestDaemonWebhookReceiverMountedWhenSecretConfigured(t *testing.T) {
 	t.Run("unconfigured provider on mounted receiver rejected", func(t *testing.T) {
 		resp := signedWebhook(t, base+"/hooks/gitea", testWebhookSecret, queuedJobPayload, "workflow_job")
 		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusInternalServerError {
-			t.Fatalf("gitea webhook without configured secret = %d, want 500 (secret not configured)", resp.StatusCode)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("gitea webhook without configured secret = %d, want 404 (indistinguishable from an unknown route)", resp.StatusCode)
 		}
 	})
 
 	t.Run("unsupported provider rejected", func(t *testing.T) {
 		resp := signedWebhook(t, base+"/hooks/gitlab", testWebhookSecret, queuedJobPayload, "workflow_job")
 		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusBadRequest {
-			t.Fatalf("gitlab webhook = %d, want 400 (unsupported provider)", resp.StatusCode)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("gitlab webhook = %d, want 404 (unsupported provider)", resp.StatusCode)
 		}
 	})
 }

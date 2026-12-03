@@ -11,9 +11,29 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 )
+
+// MaxBodyBytes caps the request body the receiver reads before the HMAC
+// signature is verified (docs/26 §5). GitHub documents a 25 MB ceiling for
+// webhook payloads, but the only event the receiver acts on, workflow_job,
+// is a few KB (one job, its labels, and a repository object). 1 MiB leaves
+// two orders of magnitude of headroom while bounding what an
+// unauthenticated client can make the supervisor buffer per request.
+// Larger bodies are rejected with 413, never truncated.
+const MaxBodyBytes int64 = 1 << 20
+
+// DefaultRejectionSummaryInterval is the minimum gap between two WARN
+// summaries of rejected deliveries. Individual rejections log at DEBUG, so
+// scanners cannot flood the journal or the persisted boot logs, while a
+// real misconfiguration (a wrong secret on the provider's side) still
+// surfaces as one WARN line per interval with per-reason counts.
+const DefaultRejectionSummaryInterval = time.Minute
 
 var (
 	// ErrUnknownProvider indicates an unsupported Git provider in the webhook path.
@@ -116,6 +136,13 @@ func WithEventHandler(handler EventHandler) Option {
 	}
 }
 
+// WithRejectionSummaryInterval overrides DefaultRejectionSummaryInterval.
+func WithRejectionSummaryInterval(d time.Duration) Option {
+	return func(r *Receiver) {
+		r.rejections.interval = d
+	}
+}
+
 // WithLogger sets the logger for Receiver.
 func WithLogger(logger *slog.Logger) Option {
 	return func(r *Receiver) {
@@ -129,6 +156,52 @@ type Receiver struct {
 	secretResolver SecretResolver
 	eventHandler   EventHandler
 	logger         *slog.Logger
+	rejections     rejectionLog
+}
+
+// Rejection reasons, used as summary counter keys.
+const (
+	reasonUnknownProvider    = "unknown_provider"
+	reasonUnconfigured       = "provider_not_configured"
+	reasonMissingSignature   = "missing_signature"
+	reasonInvalidSignature   = "invalid_signature"
+	reasonBodyTooLarge       = "body_too_large"
+	reasonBodyReadFailed     = "body_read_failed"
+	rejectionProviderUnknown = "unknown"
+)
+
+// rejectionLog counts unauthenticated rejections and emits at most one WARN
+// summary per interval. Counter keys are built only from fixed reason
+// strings and the three known provider names, so a scanner cannot grow the
+// map with arbitrary path segments.
+type rejectionLog struct {
+	interval time.Duration
+	now      func() time.Time
+
+	mu        sync.Mutex
+	counts    map[string]uint64
+	lastFlush time.Time
+}
+
+// record counts one rejection and returns the counts to summarize when the
+// interval has elapsed since the last summary (nil otherwise). The first
+// rejection after a quiet interval is summarized at once, so a
+// misconfiguration shows up on the first failed delivery.
+func (l *rejectionLog) record(reason, provider string) map[string]uint64 {
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.counts == nil {
+		l.counts = make(map[string]uint64)
+	}
+	l.counts[reason+"/"+provider]++
+	if !l.lastFlush.IsZero() && now.Sub(l.lastFlush) < l.interval {
+		return nil
+	}
+	out := l.counts
+	l.counts = make(map[string]uint64)
+	l.lastFlush = now
+	return out
 }
 
 // NewReceiver creates a new webhook Receiver.
@@ -136,6 +209,10 @@ func NewReceiver(secretResolver SecretResolver, opts ...Option) *Receiver {
 	r := &Receiver{
 		secretResolver: secretResolver,
 		logger:         slog.Default(),
+		rejections: rejectionLog{
+			interval: DefaultRejectionSummaryInterval,
+			now:      time.Now,
+		},
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -218,41 +295,74 @@ func ExtractEventHeader(req *http.Request, provider string) string {
 	}
 }
 
+// reject answers an unauthenticated request and accounts for it: a DEBUG
+// line per rejection, plus a rate-limited WARN summary (see
+// rejectionLog). Nothing about the request is logged above DEBUG, so
+// unauthenticated traffic cannot flood the logs.
+func (r *Receiver) reject(w http.ResponseWriter, req *http.Request, provider, reason string, status int, body string) {
+	r.logger.Debug("rejected webhook", "reason", reason, "provider", provider, "status", status, "remote_ip", req.RemoteAddr)
+	if counts := r.rejections.record(reason, provider); counts != nil {
+		attrs := make([]any, 0, 2*len(counts)+2)
+		attrs = append(attrs, "interval", r.rejections.interval.String())
+		for _, k := range slices.Sorted(maps.Keys(counts)) {
+			attrs = append(attrs, k, counts[k])
+		}
+		r.logger.Warn("rejected unauthenticated webhook deliveries (counts by reason/provider since the last summary; per-request detail at DEBUG)", attrs...)
+	}
+	if status == http.StatusNotFound {
+		// Byte-identical to the funnel listener's answer for any other path,
+		// so probing cannot tell which providers are configured.
+		http.NotFound(w, req)
+		return
+	}
+	http.Error(w, body, status)
+}
+
 // Handle processes an incoming webhook request for a given provider.
+//
+// Unauthenticated outcomes (docs/03 §4, docs/26 §5): unsupported providers
+// and providers without a configured secret answer 404, like any unknown
+// route; a missing or wrong signature answers 401; a body over
+// MaxBodyBytes answers 413 (checked against Content-Length before reading,
+// and enforced while reading).
 func (r *Receiver) Handle(ctx context.Context, provider string, req *http.Request, w http.ResponseWriter) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider != "github" && provider != "gitea" && provider != "forgejo" {
-		r.logger.Warn("rejected webhook for unknown provider", "provider", provider, "remote_ip", req.RemoteAddr)
-		http.Error(w, `{"error": "unsupported provider"}`, http.StatusBadRequest)
+		r.reject(w, req, rejectionProviderUnknown, reasonUnknownProvider, http.StatusNotFound, "")
 		return
 	}
 
 	secret, err := r.secretResolver.ResolveSecret(ctx, provider)
 	if err != nil || secret == "" {
-		r.logger.Error("failed resolving webhook secret", "provider", provider, "err", err)
-		http.Error(w, `{"error": "webhook secret not configured"}`, http.StatusInternalServerError)
+		r.reject(w, req, provider, reasonUnconfigured, http.StatusNotFound, "")
 		return
 	}
 
 	sigHeader := ExtractSignatureHeader(req, provider)
 	if sigHeader == "" {
-		r.logger.Warn("rejected webhook missing signature header", "provider", provider, "remote_ip", req.RemoteAddr)
-		http.Error(w, `{"error": "missing signature"}`, http.StatusUnauthorized)
+		r.reject(w, req, provider, reasonMissingSignature, http.StatusUnauthorized, `{"error": "missing signature"}`)
 		return
 	}
 
-	// Limit body read to 10MB
-	body, err := io.ReadAll(io.LimitReader(req.Body, 10*1024*1024))
+	// Pre-auth body cap: refuse a declared oversize body without reading
+	// it, and stop reading an undeclared (chunked) one at the cap.
+	if req.ContentLength > MaxBodyBytes {
+		r.reject(w, req, provider, reasonBodyTooLarge, http.StatusRequestEntityTooLarge, `{"error": "payload too large"}`)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, MaxBodyBytes))
 	if err != nil {
-		r.logger.Warn("failed reading webhook body", "provider", provider, "err", err)
-		http.Error(w, `{"error": "failed reading request body"}`, http.StatusBadRequest)
+		if maxErr := (*http.MaxBytesError)(nil); errors.As(err, &maxErr) {
+			r.reject(w, req, provider, reasonBodyTooLarge, http.StatusRequestEntityTooLarge, `{"error": "payload too large"}`)
+			return
+		}
+		r.reject(w, req, provider, reasonBodyReadFailed, http.StatusBadRequest, `{"error": "failed reading request body"}`)
 		return
 	}
 
 	// Constant-time HMAC signature verification
 	if !VerifySignature([]byte(secret), body, sigHeader) {
-		r.logger.Warn("rejected webhook invalid or tampered signature", "provider", provider, "remote_ip", req.RemoteAddr)
-		http.Error(w, `{"error": "invalid signature"}`, http.StatusUnauthorized)
+		r.reject(w, req, provider, reasonInvalidSignature, http.StatusUnauthorized, `{"error": "invalid signature"}`)
 		return
 	}
 
@@ -300,6 +410,13 @@ func (r *Receiver) Handle(ctx context.Context, provider string, req *http.Reques
 		"job_id":   event.WorkflowJob.ID,
 		"repo":     event.Repository.FullName,
 	})
+	// Push the ack out before dispatching: provisioning may take longer
+	// than the provider's delivery timeout or the listener's WriteTimeout
+	// (docs/26 §5), and neither should turn an accepted event into a
+	// failed delivery.
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
 
 	r.logger.Info("accepted webhook workflow_job event",
 		"provider", provider,

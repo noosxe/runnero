@@ -92,12 +92,14 @@ Three listeners total when enabled:
 2. **Funnel listener `:443`** — public, `tsnet.FunnelOnly()` so even tailnet
    clients use the UI listener instead. Serves **only** the webhook receiver
    route group (`POST /hooks/{provider}`), mounted from
-   `server.WebhookReceiver()` with exactly the semantics RUN-153 shipped:
-   receiver mounted → signed deliveries accepted, `ping` → 200, tampered/missing
-   signature → 401, unconfigured provider → 500, unsupported provider → 400;
-   no receiver configured → route unmounted, POST answers 405. **Every other
+   `server.WebhookReceiver()` with the receiver's semantics (docs/03 §4):
+   receiver mounted → signed deliveries accepted (202), `ping` → 200,
+   tampered/missing signature → 401, body over 1 MiB → 413, unconfigured or
+   unsupported provider → 404 (the same answer as any unknown path); no
+   receiver configured → route unmounted, POST answers 405. **Every other
    path and method on the funnel listener answers 404.** No SPA, no API, no
-   cookies, no sessions, no CORS, no health endpoints.
+   cookies, no sessions, no CORS, no health endpoints. The listener runs its
+   own `http.Server` with connection timeouts (§5, *Resource bounds*).
 3. **Tailnet listener `:8443` (default; `SUPERVISOR_TAILSCALE_UI_PORT`, docs/38)** — `ListenTLS` with automatic ts.net
    certificates, reachable only inside the tailnet by construction. Serves
    `server.Handler()` verbatim: the complete management UI, ConnectRPC API,
@@ -139,8 +141,9 @@ is **outbound**: UDP (WireGuard, direct paths where NAT allows) and HTTPS 443
   early-error return cancels and waits for, so nothing outlives the boot
   error. `TestDaemonTailscaleBootFailureAbortsBoot` asserts the event
   stream is released via `fakedocker.EventsStreamsActive`.
-- Open the configured listeners, wrap each in an `http.Server`, serve in
-  goroutines, and log the resulting URLs:
+- Open the configured listeners, wrap each in its own `http.Server` (with
+  per-listener limits, §5 *Resource bounds*), serve in goroutines, and log
+  the resulting URLs:
   - funnel: `https://<hostname>.<tailnet>.ts.net/hooks/{github,gitea,forgejo}`
     — this URL goes straight into the provider's webhook configuration
     (docs/03 §4).
@@ -190,6 +193,51 @@ restart-time configuration (same posture as webhook secrets, RUN-153).
   single route group that is HMAC-verified (RUN-68) and carries no cookies,
   sessions, CSRF surface, or UI code. Everything else 404s. TLS certificates
   are ts.net-issued automatically; no cert management.
+- **Resource bounds on the public listener.** tsnet's `ListenFunnel` wraps
+  the netstack listener in `tls.NewListener` and sets no deadlines (verified
+  in upstream source, `v1.106.1`), so the supervisor bounds every funnel
+  connection itself (`tailscale.DefaultFunnelLimits`):
+
+  | Limit | Value | Why |
+  | :--- | :--- | :--- |
+  | `ReadHeaderTimeout` | 10 s | Request headers arrive in one round trip; cuts slowloris clients. |
+  | `ReadTimeout` | 30 s | Headers plus a 1 MiB body, even over a slow link. |
+  | `WriteTimeout` | 30 s | The receiver flushes its ack before dispatching the event, so slow provisioning never runs into it. |
+  | `IdleTimeout` | 60 s | Keep-alive between deliveries. |
+  | `MaxHeaderBytes` | 64 KiB | Provider webhook headers are well under 4 KiB (net/http default is 1 MiB). |
+
+  The tailnet management listener gets its own `http.Server` with only a
+  10 s `ReadHeaderTimeout` (`tailscale.DefaultTailnetLimits`): it serves
+  long-lived ConnectRPC server streams (log tailing, events) that a
+  `ReadTimeout`/`WriteTimeout` would cut, and it is reachable only by tailnet
+  members and sits behind supervisor login.
+- **Pre-authentication body cap.** The receiver reads at most
+  `webhook.MaxBodyBytes` (1 MiB) before the HMAC is verified. GitHub
+  documents a 25 MB ceiling for webhook payloads, but the only event the
+  receiver acts on, `workflow_job`, is a few KB; 1 MiB leaves two orders of
+  magnitude of headroom. A declared `Content-Length` over the cap answers 413
+  without reading the body; an undeclared (chunked) body is read through
+  `http.MaxBytesReader` and answers 413 when it hits the cap, never verified
+  truncated. Requests without a signature header answer 401 before any body
+  read. Worst-case buffering is one 1 MiB body per open connection for at
+  most `ReadTimeout`. There is deliberately no in-flight concurrency limit:
+  shedding load with 503 would also drop genuine deliveries, and GitHub does
+  not redeliver failed webhooks automatically.
+- **Probing reveals nothing about configuration.** An unsupported provider
+  and a supported provider without a configured secret both answer the same
+  404 as any unknown path, so a scanner cannot tell which providers a
+  deployment uses. A configured provider with a missing or wrong signature
+  answers 401.
+- **Rejection logging cannot flood the logs.** Each unauthenticated
+  rejection (unknown or unconfigured provider, missing or invalid signature,
+  oversize or unreadable body) logs at DEBUG only. At most once per minute
+  the receiver emits one WARN summary with counts keyed
+  `<reason>/<provider>` (e.g. `invalid_signature/github=12`); the first
+  rejection after a quiet minute is summarized at once, so a wrong secret on
+  the provider's side shows up on the first failed delivery. Keys use fixed
+  reason names and only `github`/`gitea`/`forgejo`/`unknown` as the
+  provider, so attacker-chosen path segments never reach the logs above
+  DEBUG.
 - **Certificate lifecycle is automatic (verified in upstream source, `v1.102.3`).** Both listeners install an SNI-based `GetCertificate` callback (`tsnet.Server.getCert` → the embedded node's local client), so no static cert is ever pinned. Underneath runs the same ACME machinery tailscaled uses (`feature/acme`): first use issues a Let's Encrypt certificate for the node's ts.net name (requires HTTPS enabled on the tailnet — §3 prerequisite); a cached cert is served only while it outlives the requested minimum validity; certificates approaching expiry renew asynchronously (requests never stall behind renewal); a **background refresh loop periodically pokes the cert manager so renewals happen on idle nodes** — a supervisor with zero webhook traffic still keeps its certs fresh; and a blocking on-demand fetch covers the expired/missing case, with ACME rate-limit responses surfaced as retryable errors. Certificates persist in the tsnet state dir, so restarts never re-issue. Renewal shares the node's outbound-only egress profile; no certificate code exists in supervisor scope.
 - **`FunnelOnly()`** prevents tailnet clients from using the public listener;
   tailnet users get the UI listener. Least privilege: each listener serves
@@ -233,9 +281,16 @@ the webhook URL may be the funnel URL produced at boot.
   - config: defaults, trimming, off-mode ignoring every other variable,
     validation errors (both listeners off; bad bool in enabled mode).
   - funnel mux: table tests over the restricted handler — signed payload →
-    receiver, tampered/missing signature, unconfigured provider, unsupported
-    provider, and *every* non-hook path/method → 404; receiver-unmounted → 405.
-    Pure handler tests; no tsnet involved.
+    receiver, tampered/missing signature, oversize body → 413, unconfigured
+    and unsupported provider → the unknown-route 404, and *every* non-hook
+    path/method → 404; receiver-unmounted → 405. Pure handler tests; no
+    tsnet involved.
+  - resource bounds: a slow-header client on the funnel listener is
+    disconnected after `ReadHeaderTimeout` (short limit injected through
+    `Options.FunnelLimits`); the tailnet listener carries no
+    `ReadTimeout`/`WriteTimeout`; the receiver answers 413 with and without
+    `Content-Length`, flushes its ack before dispatch, and logs a flood of
+    rejections as DEBUG lines plus one WARN summary.
   - wiring: `internal/tailscale` hides `tsnet.Server` behind a small interface
     (`Start`, `ListenFunnel`, `ListenTLS`, `Close`), letting daemon tests use a
     fake to assert listener/server lifecycles: enabled boot creates both
@@ -245,7 +300,8 @@ the webhook URL may be the funnel URL produced at boot.
 - **Not CI-testable:** real enrollment, Funnel delivery, and cert issuance
   (requires the Tailscale control plane). Covered by the PR human-check list:
   node appears in admin console with the tag; signed GitHub webhook delivered
-  to the funnel URL → 202 → runner spawns; tampered → 401; `GET /` on `:443`
+  to the funnel URL → 202 → runner spawns; tampered → 401; unconfigured
+  provider → 404; `GET /` on `:443`
   → 404; UI over `:8443` with HTTPS and login working from another tailnet
   device; LAN listener unaffected; supervisor restart reuses node identity
   (same URL, no re-enrollment); auth-key-less boot shows zero tailscale
