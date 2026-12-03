@@ -306,6 +306,9 @@ func runDaemonContext(ctx context.Context) error {
 			webhook.StaticSecretResolver(webhookSecrets),
 			webhook.WithEventHandler(poolCtrl),
 			webhook.WithLogger(logger),
+			// Dispatch outlives the delivery's connection but not the
+			// daemon: shutdown cancels in-flight provisioning (docs/26 §5).
+			webhook.WithDispatchContext(daemonCtx),
 		)
 		serverOpts.WebhookReceiver = webhookReceiver
 	}

@@ -211,6 +211,20 @@ restart-time configuration (same posture as webhook secrets, RUN-153).
   long-lived ConnectRPC server streams (log tailing, events) that a
   `ReadTimeout`/`WriteTimeout` would cut, and it is reachable only by tailnet
   members and sits behind supervisor login.
+- **Ack first, then dispatch detached from the request.** After a verified
+  event the receiver writes and flushes its 202, then hands the event to
+  the pool controller in the same handler. The provider may close the
+  connection as soon as it has the ack, and net/http then cancels the
+  request context (so does the `ReadTimeout` deadline on the connection's
+  background read). Dispatch therefore runs on a context detached from the
+  request: it keeps the request's values but not its cancellation, it is
+  bounded by `webhook.DefaultDispatchTimeout` (2 min: a registration-token
+  call, provider/auth resolution and a container create+start take
+  seconds, since image pulls run in the background), and it is cancelled
+  when the daemon context is cancelled at shutdown. Dispatch stays inline,
+  so each listener's graceful `Shutdown` still waits for it and nothing
+  outlives the daemon. Before this, a delivery whose client disconnected
+  early could fail mid-spawn with `context canceled`.
 - **Pre-authentication body cap.** The receiver reads at most
   `webhook.MaxBodyBytes` (1 MiB) before the HMAC is verified. GitHub
   documents a 25 MB ceiling for webhook payloads, but the only event the
@@ -289,8 +303,11 @@ the webhook URL may be the funnel URL produced at boot.
     disconnected after `ReadHeaderTimeout` (short limit injected through
     `Options.FunnelLimits`); the tailnet listener carries no
     `ReadTimeout`/`WriteTimeout`; the receiver answers 413 with and without
-    `Content-Length`, flushes its ack before dispatch, and logs a flood of
-    rejections as DEBUG lines plus one WARN summary.
+    `Content-Length`, flushes its ack before dispatch, keeps the dispatch
+    context alive when the request context is cancelled (simulated and over
+    a real client disconnect), bounds it by the dispatch timeout, cancels it
+    with the daemon context, and logs a flood of rejections as DEBUG lines
+    plus one WARN summary.
   - wiring: `internal/tailscale` hides `tsnet.Server` behind a small interface
     (`Start`, `ListenFunnel`, `ListenTLS`, `Close`), letting daemon tests use a
     fake to assert listener/server lifecycles: enabled boot creates both

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -583,5 +584,171 @@ func TestWebhook_AckFlushedBeforeDispatch(t *testing.T) {
 	}
 	if !rec.dispatched || !rec.flushedBeforeDispatch {
 		t.Fatalf("dispatched=%v flushedBeforeDispatch=%v, want both true", rec.dispatched, rec.flushedBeforeDispatch)
+	}
+}
+
+// cancelOnFlush simulates the provider disconnecting the moment it has the
+// ack: flushing cancels the request context.
+type cancelOnFlush struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnFlush) Flush() {
+	c.ResponseRecorder.Flush()
+	c.cancel()
+}
+
+// TestWebhook_DispatchSurvivesRequestCancellation: dispatch runs on a
+// context detached from the request, so a client that disconnects right
+// after the 202 does not cancel provisioning mid-flight.
+func TestWebhook_DispatchSurvivesRequestCancellation(t *testing.T) {
+	const secret = "s3cret"
+	var dispatchErr error
+	var hasDeadline bool
+	receiver := webhook.NewReceiver(
+		webhook.StaticSecretResolver(map[string]string{"github": secret}),
+		webhook.WithEventHandler(webhook.EventHandlerFunc(func(ctx context.Context, _ string, _ *webhook.WorkflowJobEvent) error {
+			dispatchErr = ctx.Err()
+			_, hasDeadline = ctx.Deadline()
+			return nil
+		})),
+	)
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	payload := samplePayload("queued", 11)
+	req := signedRequest(secret, bytes.NewReader(payload), payload).WithContext(reqCtx)
+	rec := &cancelOnFlush{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
+	receiver.Handle(reqCtx, "github", req, rec)
+
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
+	}
+	if reqCtx.Err() == nil {
+		t.Fatalf("test setup: request context should be cancelled by the flush")
+	}
+	if dispatchErr != nil {
+		t.Fatalf("dispatch context was cancelled with the request: %v", dispatchErr)
+	}
+	if !hasDeadline {
+		t.Fatalf("dispatch context must be bounded by a deadline")
+	}
+}
+
+// TestWebhook_DispatchCancelledWithBase: cancelling the dispatch base (the
+// daemon context at shutdown) aborts an in-flight dispatch.
+func TestWebhook_DispatchCancelledWithBase(t *testing.T) {
+	const secret = "s3cret"
+	base, cancelBase := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	var dispatchErr error
+	receiver := webhook.NewReceiver(
+		webhook.StaticSecretResolver(map[string]string{"github": secret}),
+		webhook.WithDispatchContext(base),
+		webhook.WithEventHandler(webhook.EventHandlerFunc(func(ctx context.Context, _ string, _ *webhook.WorkflowJobEvent) error {
+			close(started)
+			select {
+			case <-ctx.Done():
+				dispatchErr = ctx.Err()
+			case <-time.After(5 * time.Second):
+			}
+			return nil
+		})),
+	)
+
+	go func() {
+		<-started
+		cancelBase()
+	}()
+	payload := samplePayload("queued", 12)
+	rec := httptest.NewRecorder()
+	receiver.Handle(context.Background(), "github", signedRequest(secret, bytes.NewReader(payload), payload), rec)
+
+	if !errors.Is(dispatchErr, context.Canceled) {
+		t.Fatalf("dispatch ctx err = %v, want context.Canceled after base cancel", dispatchErr)
+	}
+}
+
+// TestWebhook_DispatchBoundedByTimeout: a wedged dispatch is cut off at
+// the dispatch timeout.
+func TestWebhook_DispatchBoundedByTimeout(t *testing.T) {
+	const secret = "s3cret"
+	var dispatchErr error
+	receiver := webhook.NewReceiver(
+		webhook.StaticSecretResolver(map[string]string{"github": secret}),
+		webhook.WithDispatchTimeout(20*time.Millisecond),
+		webhook.WithEventHandler(webhook.EventHandlerFunc(func(ctx context.Context, _ string, _ *webhook.WorkflowJobEvent) error {
+			select {
+			case <-ctx.Done():
+				dispatchErr = ctx.Err()
+			case <-time.After(5 * time.Second):
+			}
+			return nil
+		})),
+	)
+	payload := samplePayload("queued", 13)
+	receiver.Handle(context.Background(), "github", signedRequest(secret, bytes.NewReader(payload), payload), httptest.NewRecorder())
+
+	if !errors.Is(dispatchErr, context.DeadlineExceeded) {
+		t.Fatalf("dispatch ctx err = %v, want context.DeadlineExceeded", dispatchErr)
+	}
+}
+
+// TestWebhook_DispatchSurvivesRealClientDisconnect: over a real HTTP
+// server, a client that reads the 202 and closes its connection does not
+// cancel the dispatch still running behind it.
+func TestWebhook_DispatchSurvivesRealClientDisconnect(t *testing.T) {
+	const secret = "s3cret"
+	disconnected := make(chan struct{})
+	result := make(chan error, 1)
+	receiver := webhook.NewReceiver(
+		webhook.StaticSecretResolver(map[string]string{"github": secret}),
+		webhook.WithEventHandler(webhook.EventHandlerFunc(func(ctx context.Context, _ string, _ *webhook.WorkflowJobEvent) error {
+			<-disconnected
+			// Give net/http's background read time to see the EOF and
+			// cancel the request context.
+			time.Sleep(100 * time.Millisecond)
+			result <- ctx.Err()
+			return nil
+		})),
+	)
+	var reqCtxErr error
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receiver.Handle(r.Context(), "github", r, w)
+		reqCtxErr = r.Context().Err()
+	}))
+	defer srv.Close()
+
+	payload := samplePayload("queued", 14)
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/hooks/github", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("building request: %v", err)
+	}
+	req.Header.Set("X-Hub-Signature-256", "sha256="+computeSignature([]byte(secret), payload))
+	req.Header.Set("X-GitHub-Event", "workflow_job")
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 before dispatch finished, got %d", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+	client.CloseIdleConnections()
+	close(disconnected)
+
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("dispatch context cancelled by client disconnect: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("dispatch never completed")
+	}
+	srv.Close() // waits for the handler, making reqCtxErr safe to read
+	if reqCtxErr == nil {
+		t.Fatalf("test setup: request context should have been cancelled by the disconnect")
 	}
 }
