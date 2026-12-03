@@ -345,3 +345,95 @@ func TestNewTSNetNodeCreatesStateDir0700(t *testing.T) {
 		t.Errorf("state dir mode = %o, want 700", got)
 	}
 }
+
+// TestFunnelListenerCutsSlowHeaderClient pins the slowloris bound: a client
+// that opens a connection and never finishes its request headers is
+// disconnected once ReadHeaderTimeout elapses (tsnet's funnel listener sets
+// no deadlines of its own, docs/26 §5).
+func TestFunnelListenerCutsSlowHeaderClient(t *testing.T) {
+	fake := &fakeNode{}
+	limits := DefaultFunnelLimits
+	limits.ReadHeaderTimeout = 100 * time.Millisecond
+	limits.ReadTimeout = 100 * time.Millisecond
+	stack, err := Start(context.Background(), Config{
+		AuthKey: "k", Hostname: "runnero", StateDir: t.TempDir(), Funnel: true,
+	}, Handlers{Funnel: FunnelHandler(nil)}, Options{
+		NewNode:      func(Config) (Node, error) { return fake, nil },
+		FunnelLimits: &limits,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = stack.Shutdown(context.Background()) })
+
+	conn, err := net.Dial("tcp", fake.funnelLn.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	// Half a request line, then silence.
+	if _, err := io.WriteString(conn, "POST /hooks/github HTTP/1.1\r\nHost: example.ts.net\r\n"); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	start := time.Now()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 512)
+	for {
+		_, err := conn.Read(buf)
+		if err == nil {
+			continue // net/http may answer 408 before closing
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			t.Fatalf("server held a slow-header connection for %s; want it closed after ~100ms", time.Since(start))
+		}
+		break // EOF / reset: the server closed the connection
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("slow-header connection closed after %s, want ~100ms", elapsed)
+	}
+}
+
+// TestListenerLimitsAreScopedPerListener pins the timeout split: the public
+// funnel gets the full set of bounds, the tailnet management listener only
+// a header timeout, so long-lived ConnectRPC streams there are never cut by
+// a ReadTimeout or WriteTimeout.
+func TestListenerLimitsAreScopedPerListener(t *testing.T) {
+	fake := &fakeNode{}
+	stack, err := startFake(t, context.Background(), fake, Config{
+		AuthKey: "k", Hostname: "runnero", StateDir: t.TempDir(), Funnel: true, UI: true,
+	}, Handlers{Funnel: FunnelHandler(nil), Tailnet: okHandler})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = stack.Shutdown(context.Background()) })
+
+	if len(stack.servers) != 2 {
+		t.Fatalf("got %d servers, want 2", len(stack.servers))
+	}
+	funnel, tailnet := stack.servers[0], stack.servers[1]
+	if funnel.ReadHeaderTimeout != DefaultFunnelLimits.ReadHeaderTimeout ||
+		funnel.ReadTimeout != DefaultFunnelLimits.ReadTimeout ||
+		funnel.WriteTimeout != DefaultFunnelLimits.WriteTimeout ||
+		funnel.IdleTimeout != DefaultFunnelLimits.IdleTimeout ||
+		funnel.MaxHeaderBytes != DefaultFunnelLimits.MaxHeaderBytes {
+		t.Fatalf("funnel server limits = %+v, want DefaultFunnelLimits", funnel)
+	}
+	for name, d := range map[string]time.Duration{
+		"ReadHeaderTimeout": funnel.ReadHeaderTimeout,
+		"ReadTimeout":       funnel.ReadTimeout,
+		"WriteTimeout":      funnel.WriteTimeout,
+		"IdleTimeout":       funnel.IdleTimeout,
+	} {
+		if d <= 0 {
+			t.Fatalf("funnel %s = %s, want > 0", name, d)
+		}
+	}
+	if tailnet.ReadHeaderTimeout <= 0 {
+		t.Fatalf("tailnet ReadHeaderTimeout = %s, want > 0", tailnet.ReadHeaderTimeout)
+	}
+	if tailnet.ReadTimeout != 0 || tailnet.WriteTimeout != 0 {
+		t.Fatalf("tailnet ReadTimeout/WriteTimeout = %s/%s, want 0 (streams must not be cut)", tailnet.ReadTimeout, tailnet.WriteTimeout)
+	}
+}

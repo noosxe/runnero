@@ -277,7 +277,7 @@ func TestWebhookReceiverRouting(t *testing.T) {
 	recUnknown := httptest.NewRecorder()
 	s.Handler().ServeHTTP(recUnknown, reqUnknown)
 
-	if recUnknown.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 Bad Request for unknown provider, got %d: %s", recUnknown.Code, recUnknown.Body.String())
+	if recUnknown.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown provider, got %d: %s", recUnknown.Code, recUnknown.Body.String())
 	}
 }

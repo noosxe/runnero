@@ -3,6 +3,8 @@ package tailscale
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -27,8 +29,7 @@ func (r *recordingReceiver) Handle(_ context.Context, provider string, _ *http.R
 
 // TestFunnelHandlerRoutesDelegatesToReceiver pins the mounted behavior:
 // every POST /hooks/{segment} reaches the receiver verbatim — including
-// unsupported providers, which the receiver itself answers 400 (RUN-153
-// semantics, docs/26 §3).
+// unsupported providers, which the receiver itself answers 404 (docs/26 §3).
 func TestFunnelHandlerRoutesDelegatesToReceiver(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -120,8 +121,9 @@ func TestFunnelHandlerEverythingElseAnswers404(t *testing.T) {
 }
 
 // TestFunnelHandlerDelegatesRealReceiver end-to-end spot check: the real
-// webhook receiver behind the funnel mux keeps the exact RUN-153 statuses
-// (signed → 202, unsupported provider → 400, unconfigured provider → 500).
+// webhook receiver behind the funnel mux: signed → 202, missing or bad
+// signature → 401, oversize body → 413, unsupported or unconfigured
+// provider → 404 (indistinguishable from an unknown route, docs/26 §5).
 func TestFunnelHandlerDelegatesRealReceiver(t *testing.T) {
 	const secret = "run155-funnel-secret-0123456789abcdef"
 	receiver := webhook.NewReceiver(
@@ -138,8 +140,12 @@ func TestFunnelHandlerDelegatesRealReceiver(t *testing.T) {
 			t.Fatalf("building request: %v", err)
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if sig != "" {
+		switch sig {
+		case "":
+		case "sign":
 			req.Header.Set("X-Hub-Signature-256", "sha256="+webhook.SignPayload(payload, []byte(secret)))
+		default:
+			req.Header.Set("X-Hub-Signature-256", "sha256="+sig)
 		}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -159,14 +165,52 @@ func TestFunnelHandlerDelegatesRealReceiver(t *testing.T) {
 			t.Fatalf("unsigned webhook = %d, want 401", got)
 		}
 	})
-	t.Run("unsupported provider rejected", func(t *testing.T) {
-		if got := post(t, "/hooks/gitlab", "sign"); got != http.StatusBadRequest {
-			t.Fatalf("gitlab webhook = %d, want 400", got)
+	t.Run("bad signature rejected", func(t *testing.T) {
+		if got := post(t, "/hooks/github", "bogus"); got != http.StatusUnauthorized {
+			t.Fatalf("bad-signature webhook = %d, want 401", got)
 		}
 	})
-	t.Run("unconfigured provider rejected", func(t *testing.T) {
-		if got := post(t, "/hooks/gitea", "sign"); got != http.StatusInternalServerError {
-			t.Fatalf("gitea webhook = %d, want 500", got)
+	t.Run("unsupported provider answers 404", func(t *testing.T) {
+		if got := post(t, "/hooks/gitlab", "sign"); got != http.StatusNotFound {
+			t.Fatalf("gitlab webhook = %d, want 404", got)
+		}
+	})
+	t.Run("unconfigured provider answers 404", func(t *testing.T) {
+		if got := post(t, "/hooks/gitea", "sign"); got != http.StatusNotFound {
+			t.Fatalf("gitea webhook = %d, want 404", got)
+		}
+	})
+	t.Run("unconfigured provider looks like an unknown route", func(t *testing.T) {
+		body := func(path string) string {
+			resp, err := http.Post(srv.URL+path, "application/json", bytes.NewReader([]byte(`{}`)))
+			if err != nil {
+				t.Fatalf("POST %s: %v", path, err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			b, _ := io.ReadAll(resp.Body)
+			return fmt.Sprintf("%d %s", resp.StatusCode, b)
+		}
+		unknown := body("/nope")
+		for _, path := range []string{"/hooks/gitea", "/hooks/gitlab"} {
+			if got := body(path); got != unknown {
+				t.Fatalf("POST %s = %q, want the unknown-route answer %q", path, got, unknown)
+			}
+		}
+	})
+	t.Run("oversize body answers 413", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("a"), int(webhook.MaxBodyBytes)+1)
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/hooks/github", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("building request: %v", err)
+		}
+		req.Header.Set("X-Hub-Signature-256", "sha256="+webhook.SignPayload(payload, []byte(secret)))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversize webhook = %d, want 413", resp.StatusCode)
 		}
 	})
 }

@@ -17,8 +17,8 @@ type WebhookHandler interface {
 // FunnelHandler serves the public funnel listener: the webhook route group
 // and nothing else (docs/26 §3). With a receiver, POST /hooks/{provider}
 // delegates to it verbatim (signed → 202, ping → 200, tampered/missing →
-// 401, unconfigured provider → 500, unsupported provider → 400 — RUN-153
-// semantics). With a nil receiver (no secrets configured) the route group
+// 401, body over webhook.MaxBodyBytes → 413, unconfigured or unsupported
+// provider → 404, the same answer as any other path). With a nil receiver (no secrets configured) the route group
 // answers 405, mirroring the unmounted LAN route. Every other path and
 // method answers 404: no SPA, no API, no cookies, no health.
 func FunnelHandler(receiver WebhookHandler) http.Handler {
@@ -40,8 +40,8 @@ func FunnelHandler(receiver WebhookHandler) http.Handler {
 // webhookRoute reports whether the request is a POST on the
 // /hooks/{provider} route group, returning the provider segment. The
 // segment is not filtered here: unsupported providers are the receiver's
-// business (it answers 400, RUN-153 semantics), while non-hook paths and
-// methods fall through to 404.
+// business (it answers 404, like the non-hook paths and methods that fall
+// through here).
 func webhookRoute(r *http.Request) (string, bool) {
 	if r.Method != http.MethodPost {
 		return "", false
