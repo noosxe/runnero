@@ -35,6 +35,16 @@ const MaxBodyBytes int64 = 1 << 20
 // surfaces as one WARN line per interval with per-reason counts.
 const DefaultRejectionSummaryInterval = time.Minute
 
+// DefaultDispatchTimeout bounds one verified event's dispatch to the event
+// handler. Dispatch runs after the ack is flushed, on a context detached
+// from the request (the provider may disconnect as soon as it has the
+// 202, and net/http then cancels the request context). A queued event's
+// worst case is a registration-token API call, provider/auth resolution
+// and a container create+start (image pulls run in the background), which
+// takes seconds; two minutes leaves room for a slow forge API or Docker
+// daemon without letting a wedged dispatch hold its goroutine forever.
+const DefaultDispatchTimeout = 2 * time.Minute
+
 var (
 	// ErrUnknownProvider indicates an unsupported Git provider in the webhook path.
 	ErrUnknownProvider = errors.New("unknown or unsupported webhook provider")
@@ -143,6 +153,23 @@ func WithRejectionSummaryInterval(d time.Duration) Option {
 	}
 }
 
+// WithDispatchContext ties event dispatch to a long-lived context (the
+// daemon's): cancelling it aborts in-flight dispatches, so shutdown is not
+// held up by provisioning. Without it, dispatch is bounded only by
+// DefaultDispatchTimeout.
+func WithDispatchContext(base context.Context) Option {
+	return func(r *Receiver) {
+		r.dispatchBase = base
+	}
+}
+
+// WithDispatchTimeout overrides DefaultDispatchTimeout.
+func WithDispatchTimeout(d time.Duration) Option {
+	return func(r *Receiver) {
+		r.dispatchTimeout = d
+	}
+}
+
 // WithLogger sets the logger for Receiver.
 func WithLogger(logger *slog.Logger) Option {
 	return func(r *Receiver) {
@@ -157,6 +184,9 @@ type Receiver struct {
 	eventHandler   EventHandler
 	logger         *slog.Logger
 	rejections     rejectionLog
+
+	dispatchBase    context.Context
+	dispatchTimeout time.Duration
 }
 
 // Rejection reasons, used as summary counter keys.
@@ -207,8 +237,9 @@ func (l *rejectionLog) record(reason, provider string) map[string]uint64 {
 // NewReceiver creates a new webhook Receiver.
 func NewReceiver(secretResolver SecretResolver, opts ...Option) *Receiver {
 	r := &Receiver{
-		secretResolver: secretResolver,
-		logger:         slog.Default(),
+		secretResolver:  secretResolver,
+		logger:          slog.Default(),
+		dispatchTimeout: DefaultDispatchTimeout,
 		rejections: rejectionLog{
 			interval: DefaultRejectionSummaryInterval,
 			now:      time.Now,
@@ -425,9 +456,21 @@ func (r *Receiver) Handle(ctx context.Context, provider string, req *http.Reques
 		"repo", event.Repository.FullName,
 	)
 
-	// Dispatch to event handler if configured
+	// Dispatch to event handler if configured, on a context detached from
+	// the request: once the ack is out the provider may close the
+	// connection, which cancels the request context mid-provisioning
+	// ("context canceled" spawn failures). Dispatch stays inline, so the
+	// listener's graceful Shutdown still waits for it; it is bounded by
+	// dispatchTimeout and aborted when the dispatch base (the daemon's
+	// context) is cancelled.
 	if r.eventHandler != nil {
-		if err := r.eventHandler.HandleWorkflowJob(ctx, provider, &event); err != nil {
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.dispatchTimeout)
+		defer cancel()
+		if r.dispatchBase != nil {
+			stop := context.AfterFunc(r.dispatchBase, cancel)
+			defer stop()
+		}
+		if err := r.eventHandler.HandleWorkflowJob(dctx, provider, &event); err != nil {
 			r.logger.Error("error handling webhook workflow_job event", "provider", provider, "job_id", event.WorkflowJob.ID, "err", err)
 		}
 	}
