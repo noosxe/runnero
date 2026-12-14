@@ -69,7 +69,7 @@ buildGo127Module {
     ];
   };
 
-  vendorHash = "sha256-anSGACgVTeDD2cp58Sz5NPU1VJpRDVcnWIX+pbizEqY=";
+  vendorHash = "sha256-+Mof7Es9anAA+zQz/Bxc8uorC8oJhciT+wmX8d+/3eY=";
 
   subPackages = [ "cmd/runnero-supervisor" ];
 
