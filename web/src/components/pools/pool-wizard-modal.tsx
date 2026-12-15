@@ -1,4 +1,5 @@
 import { useState, useMemo, type FormEvent } from "react";
+import { targetLabel } from "@/lib/utils/target-label";
 import { cn } from "cn";
 import {
   Field,
@@ -951,8 +952,9 @@ export function PoolWizardModal({
                         key={url}
                         variant="outline"
                         className="gap-1 py-0.5 pl-2 pr-1 font-mono"
+                        title={url}
                       >
-                        <span className="max-w-48 truncate">{url}</span>
+                        <span className="max-w-64 truncate">{targetLabel(url)}</span>
                         <Button
                           variant="ghost"
                           size="icon-xs"
@@ -1586,7 +1588,9 @@ export function PoolWizardModal({
                 <div className="max-h-32 overflow-y-auto flex flex-col gap-1 rounded-lg border border-border bg-card p-2 bg-muted">
                   {selectedTargetUrls.map((url) => (
                     <div key={url} className="flex items-center justify-between text-[11px]">
-                      <span className="font-mono text-foreground truncate">{url}</span>
+                      <span className="font-mono text-foreground truncate" title={url}>
+                        {targetLabel(url)}
+                      </span>
                       <a
                         href={url}
                         target="_blank"

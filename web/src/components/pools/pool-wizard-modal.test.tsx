@@ -187,8 +187,10 @@ describe("PoolWizardModal", () => {
     // Step 4: Review
     expect(screen.getByText("Review & Create")).toBeInTheDocument();
     expect(screen.getByText("multi-target-ci")).toBeInTheDocument();
-    expect(screen.getByText("https://github.com/acme-corp/frontend-monorepo")).toBeInTheDocument();
-    expect(screen.getByText("https://github.com/acme-corp/backend-core")).toBeInTheDocument();
+    expect(screen.getByTitle("https://github.com/acme-corp/frontend-monorepo")).toHaveTextContent(
+      "acme-corp/frontend-monorepo",
+    );
+    expect(screen.getByTitle("https://github.com/acme-corp/backend-core")).toBeInTheDocument();
 
     // Submit
     fireEvent.click(screen.getByRole("button", { name: /Create Runner Pool/i }));
@@ -423,6 +425,9 @@ describe("PoolWizardModal (edit mode)", () => {
     // Step 2: prefilled targets shown as removable chips
     fireEvent.click(screen.getByRole("button", { name: /Continue to Scope & Targets/i }));
     expect(screen.getByText("Selected Targets (2)")).toBeInTheDocument();
+    expect(screen.getByTitle("https://github.com/acme-corp/backend-core")).toHaveTextContent(
+      "acme-corp/backend-core",
+    );
     expect(
       screen.getByLabelText("Remove target https://github.com/acme-corp/backend-core"),
     ).toBeInTheDocument();

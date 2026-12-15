@@ -26,6 +26,8 @@ test.describe("Flow 08: Runner Pool Edit Workflow", () => {
 
     await page.getByRole("button", { name: /Continue to Scope & Targets/i }).click();
     await expect(page.getByText(/Selected Targets/i)).toBeVisible();
+    // Chips show the readable owner/repo label, not the shared URL prefix
+    await expect(page.getByText("test-org/test-repo", { exact: true }).first()).toBeVisible();
     await page.getByRole("button", { name: /Continue to Specifications/i }).click();
 
     // Raise the warm-pool target (control-plane field, docs/22 §5.2)
