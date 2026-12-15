@@ -15,7 +15,7 @@ export function targetLabel(url: string): string {
       .filter(Boolean)
       .map((s) => s.replace(/\.git$/, ""));
     if (segments.length === 0) return fallback;
-    if (u.hostname.toLowerCase() !== "github.com") return fallback;
+    if (u.hostname.toLowerCase().replace(/^www\./, "") !== "github.com") return fallback;
     return segments.slice(0, 2).join("/");
   } catch {
     return fallback;
