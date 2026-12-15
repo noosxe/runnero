@@ -637,7 +637,7 @@ The pool create and edit flows share a single **4-step guided wizard** (`web/src
 **Edit-mode deltas (docs/22 §7):**
 - Entry points: **Edit** action on each pool card (`/pools`) and **Edit Configuration** in the pool detail Config tab.
 - The auth profile selector is **locked to the pool's provider family** — provider is immutable after creation (docs/22 §5.3).
-- Step 2 shows selected targets as removable chips so prefilled targets absent from discovery can still be deselected.
+- Step 2 shows selected targets as removable chips so prefilled targets absent from discovery can still be deselected. Each chip is labelled `owner/repo` (or just the org name for an organization target) instead of the full URL, which would truncate to an identical prefix; the full URL stays in the chip's `title` and the remove button's accessible name. Non-GitHub or unparseable URLs fall back to the URL without its scheme. The review step uses the same label.
 - `max_runner_lifetime_seconds` is preserved from the stored pool (not wizard-editable) instead of being reset to the create default.
 - The Renovate tab on the pool detail page remains the shortcut for renovate-only edits (full-pool round-trip through `UpdatePool`).
 

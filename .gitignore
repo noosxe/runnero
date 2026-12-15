@@ -38,3 +38,4 @@ node_modules/
 # Nix build output links
 /result
 /result-*
+/.scratch/
