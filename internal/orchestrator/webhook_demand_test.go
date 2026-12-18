@@ -5,6 +5,13 @@ import (
 	"time"
 )
 
+// pending returns how many queued-but-unstarted jobs are booked for the pool.
+func (t *webhookDemandTracker) pending(poolID int64) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.queued[poolID])
+}
+
 func TestWebhookDemandTrackerLifecycle(t *testing.T) {
 	var tracker webhookDemandTracker
 

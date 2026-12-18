@@ -77,7 +77,8 @@ For providers that emit `workflow_job` webhook events, the supervisor exposes an
    pool — in-memory, keyed by workflow job id; the booking clears on the
    job's `in_progress`/`completed` delivery, or expires after 1h if those
    deliveries never arrive. If idle warm runners registered against the
-   matched target cover the pending demand (`pending ≤ idle_on_target`),
+   matched target cover the target's pending demand (`pending_on_target ≤
+   idle_on_target`; bookings are counted per target, never pool-wide),
    **no runner is provisioned**: the forge assigns the job to the warm
    runner directly. This applies the polling path's deficit principle
    (RUN-151) to the webhook path — previously every queued event spawned a
@@ -105,6 +106,55 @@ standby or on-demand runner past the startup grace period is spared while
 idle runners on its target are no more than the target's unexpired bookings,
 so a runner a queued job was counted against is only drained once the job's
 `in_progress`/`completed` delivery releases the booking or the 1h TTL lapses.
+
+**Booked-demand re-check (RUN-322):** a booking only says a warm runner
+*was* covering the job. Every reconcile cycle (after the drains) therefore
+re-verifies each pool's bookings per target, independent of polling, so
+webhook-only pools recover too. For each target:
+
+`shortfall = settled unexpired bookings − idle runners − booked queued requests`
+
+- *settled* bookings are at least 30s old (the queued event's own spawn gets
+  its chance first); expired bookings (1h TTL) are ignored; bookings release
+  on `in_progress` / `completed`;
+- *idle runners* are tracked runners in state `running`, registered against
+  the target, that are not busy — a runner spawned for a booking is tracked
+  from spawn, so one still starting or registering already covers. A busy
+  runner never covers;
+- *booked queued requests* are provisioning requests queued internally for
+  booked demand (the webhook path's and the re-check's own
+  quota-saturation requests); other queued requests do not cover.
+
+The shortfall is spawned on that target through the same `max_concurrency` /
+global-quota gates and spawn path as the queued webhook (a saturated global
+quota queues the request internally). Invariants:
+
+- Repeated cycles never spawn twice for the same shortfall: the spawned
+  runner (or booked queued request) covers it.
+- At `max_concurrency` nothing spawns; the booking is retried every cycle
+  until a slot frees, and the condition is logged at most once per 10
+  minutes per pool.
+- At most one recovery round per target per 60s: after a round that
+  attempted at least one spawn (or queued request), successful or failed,
+  that target is skipped until 60s have passed, so a recovery runner that
+  keeps dying at registration is respawned at most once a minute per target,
+  also when the `max_concurrency` cap cut the round short. A round the cap
+  blocked before any attempt starts no interval, so a freed slot is used at
+  once.
+- A failed recovery spawn is reported through the pool error like any other
+  spawn failure, does not stop the other targets or min-idle replenishment in
+  that cycle, and is retried after the interval. The error stays visible
+  until a later round for that target succeeds, the booking is covered
+  again, its bookings clear, or the target leaves the pool; it keeps its
+  original timestamp while unchanged.
+- Bookings with no target are not re-checked (polling remains their
+  recovery). Pool deletion purges the pool's bookings and re-check state.
+
+Known limitations: a busy runner never counts as cover, so if the
+`in_progress` delivery for a job is lost or late while its runner is already
+busy, the settled booking can cause one extra idle runner, which drains after
+its startup grace period (the booking itself expires after the 1h TTL). There
+is no exponential back-off: a crash loop is bounded by the 60s interval only.
 
 Bursts converge correctly: the first queued event consumes a warm runner, the
 second books demand beyond it and provisions one runner, and so on — total
