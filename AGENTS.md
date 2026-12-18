@@ -46,6 +46,13 @@ Work is tracked in Linear via the Linear MCP server, not GitHub issues:
   too big for one.
 - Keep issues you own updated: link the PR, post progress comments, close on
   merge.
+- Every bug filed in Linear gets the `Bug` label plus exactly one label from
+  the "Seen in" label group, naming the release the bug was seen on: for a
+  tagged release, the tag it runs (e.g. `v1.0.0-rc.1`); for a build from
+  `main` or any other untagged commit, the latest release tag that commit
+  contains (`git describe --tags --abbrev=0 <commit>`). If the label for that
+  release does not exist in the group yet, create it there first. "Seen in" is
+  a Linear label group, so an issue can carry only one of its labels.
 
 ## Documentation
 
@@ -148,6 +155,8 @@ to release a tag that differs from `VERSION` at the tagged commit, so:
 
 1. Bump `VERSION` to the new tag in a PR and get it merged to `main`.
 2. Tag that merged commit with exactly the same string and push the tag.
+3. Once the tag is pushed, create a matching label in Linear's "Seen in" label
+   group, so bugs on the new release can be labelled.
 
 ## Debugging & verification
 
