@@ -71,13 +71,6 @@ func (t *webhookDemandTracker) markFinished(poolID, jobID int64) {
 	t.remove(poolID, jobID)
 }
 
-// pending returns how many queued-but-unstarted jobs are booked for the pool.
-func (t *webhookDemandTracker) pending(poolID int64) int {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return len(t.queued[poolID])
-}
-
 // pendingByTarget returns the unexpired booked jobs per normalized target.
 // Expired bookings are excluded even before a sweep removes them, so a stale
 // booking never protects a runner from scale-down.
@@ -114,4 +107,36 @@ func (t *webhookDemandTracker) sweepLocked(poolID int64) {
 			delete(t.queued[poolID], id)
 		}
 	}
+}
+
+// pendingOnTarget returns the unexpired booked jobs for one normalized target.
+func (t *webhookDemandTracker) pendingOnTarget(poolID int64, target string) int {
+	return t.pendingByTarget(poolID)[NormalizeRepositoryURL(target)]
+}
+
+// settledByTarget returns the unexpired bookings per normalized target that
+// are at least minAge old. The reconcile re-check (RUN-322) only acts on
+// settled bookings so it never races the queued webhook's own spawn or the
+// in_progress delivery of a job that just started.
+func (t *webhookDemandTracker) settledByTarget(poolID int64, minAge time.Duration) map[string]int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	now := time.Now().UTC()
+	cutoff := now.Add(-webhookDemandTTL)
+	settled := now.Add(-minAge)
+	out := make(map[string]int)
+	for _, e := range t.queued[poolID] {
+		if !e.at.Before(cutoff) && !e.at.After(settled) {
+			out[e.target]++
+		}
+	}
+	return out
+}
+
+// forgetPool drops every booking of a deleted pool.
+func (t *webhookDemandTracker) forgetPool(poolID int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.queued, poolID)
 }

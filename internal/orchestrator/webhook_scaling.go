@@ -220,7 +220,7 @@ func (c *PoolController) HandleWorkflowJob(ctx context.Context, providerName str
 		// predecessors, or a burst would each observe the same warm runner and
 		// under-provision (docs/03 §4, warm-first provisioning).
 		c.demand.markQueued(targetPool.ID, event.WorkflowJob.ID, matchedTargetURL)
-		pendingDemand := int64(c.demand.pending(targetPool.ID))
+		pendingDemand := int64(c.demand.pendingOnTarget(targetPool.ID, matchedTargetURL))
 
 		// Fast capacity check before acquiring single-writer provisioning lock.
 		// Warm-runner-first: an idle runner registered against the matched
@@ -270,7 +270,7 @@ func (c *PoolController) HandleWorkflowJob(ctx context.Context, providerName str
 				"global_max", c.globalMaxRunners,
 				"job_id", event.WorkflowJob.ID,
 			)
-			c.enqueueRequest(*targetPool, matchedTargetURL)
+			c.enqueueBookedRequest(*targetPool, matchedTargetURL)
 			return nil
 		}
 
@@ -292,7 +292,7 @@ func (c *PoolController) HandleWorkflowJob(ctx context.Context, providerName str
 		}
 		// Another writer may have provisioned for the same demand while we
 		// waited on the lock; re-run the warm-first shortfall check too.
-		if int64(c.demand.pending(targetPool.ID)) <= idleOnTarget {
+		if int64(c.demand.pendingOnTarget(targetPool.ID, matchedTargetURL)) <= idleOnTarget {
 			c.logger.Info("queued webhook covered by warm idle runner under lock, skipping spawn",
 				"pool", targetPool.Name,
 				"job_id", event.WorkflowJob.ID,
@@ -314,7 +314,7 @@ func (c *PoolController) HandleWorkflowJob(ctx context.Context, providerName str
 				"global_active", c.TotalActiveRunners(),
 				"global_max", c.globalMaxRunners,
 			)
-			c.enqueueRequest(*targetPool, matchedTargetURL)
+			c.enqueueBookedRequest(*targetPool, matchedTargetURL)
 			return nil
 		}
 

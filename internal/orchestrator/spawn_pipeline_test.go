@@ -27,6 +27,15 @@ type perTargetPollProvider struct {
 	*mockGitProvider
 	mu     sync.Mutex
 	queued map[string]int
+	// tokenErrByTarget fails registration-token requests for specific targets.
+	tokenErrByTarget map[string]error
+}
+
+func (p *perTargetPollProvider) GetRegistrationToken(ctx context.Context, scope provider.RegistrationScope, targetURL string) (string, error) {
+	if err := p.tokenErrByTarget[targetURL]; err != nil {
+		return "", err
+	}
+	return p.mockGitProvider.GetRegistrationToken(ctx, scope, targetURL)
 }
 
 func (p *perTargetPollProvider) PollQueuedJobs(ctx context.Context, target provider.PollTarget) (int, error) {
@@ -49,6 +58,11 @@ type spawnPipelineHarness struct {
 }
 
 func setupSpawnPipelineHarness(t *testing.T, pool db.RunnerPool, targets []string, queued map[string]int, grace time.Duration) *spawnPipelineHarness {
+	t.Helper()
+	return setupSpawnPipelineHarnessGlobal(t, pool, targets, queued, grace, 10)
+}
+
+func setupSpawnPipelineHarnessGlobal(t *testing.T, pool db.RunnerPool, targets []string, queued map[string]int, grace time.Duration, globalMax int) *spawnPipelineHarness {
 	t.Helper()
 
 	prov := &perTargetPollProvider{
@@ -82,7 +96,17 @@ func setupSpawnPipelineHarness(t *testing.T, pool db.RunnerPool, targets []strin
 			if reconciler == nil {
 				return nil, nil
 			}
-			return reconciler.TrackedPoolRunners(pool.ID), nil
+			// Like a real engine audit: container-derived fields only, so
+			// the reconciler's merge of runtime state is genuinely exercised.
+			fresh := reconciler.TrackedPoolRunners(pool.ID)
+			for i := range fresh {
+				fresh[i].IsBusy = false
+				fresh[i].BusySince = time.Time{}
+				fresh[i].ForgeID = 0
+				fresh[i].OnDemand = false
+				fresh[i].SpawnedAt = time.Time{}
+			}
+			return fresh, nil
 		},
 		TerminateRunnerFn: func(ctx context.Context, containerID string) error {
 			h.mu.Lock()
@@ -100,7 +124,7 @@ func setupSpawnPipelineHarness(t *testing.T, pool db.RunnerPool, targets []strin
 		ContainerEngine:        mockEngine,
 		ProviderResolver:       resolver,
 		Reconciler:             reconciler,
-		GlobalMaxRunners:       10,
+		GlobalMaxRunners:       globalMax,
 		Interval:               time.Hour,
 		ScaleToZeroGracePeriod: grace,
 	})

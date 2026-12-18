@@ -81,6 +81,9 @@ type ProvisionRequest struct {
 	PoolName  string    `json:"pool_name,omitempty"` // logging aid; spawn identity is the DB row
 	TargetURL string    `json:"target_url,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+	// Booked marks requests queued to serve booked webhook demand (RUN-322);
+	// only these count as cover for bookings in the re-check.
+	Booked bool `json:"booked,omitempty"`
 }
 
 // JobHistoryRecorder records runner job execution statuses into the database (docs/03 §4, §7).
@@ -257,6 +260,9 @@ type PoolController struct {
 	queue []ProvisionRequest // internal provisioning queue for quota saturation (RUN-39)
 
 	demand        webhookDemandTracker // queued-webhook jobs awaiting a runner, per pool (warm-first provisioning)
+	bookedMu      sync.Mutex
+	bookedCapLog  map[int64]time.Time                // pool id -> last "booked demand capped" log (RUN-322)
+	bookedRounds  map[int64]map[string]recoveryRound // pool id -> target -> last recovery round (RUN-322)
 	state         ControllerState
 	lastHeartbeat time.Time
 	logger        *slog.Logger
@@ -2066,6 +2072,12 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 		}
 	}
 
+	// RUN-322: re-verify booked webhook demand still has covering runners
+	// (works for webhook-only pools, independent of polling) and spawn the
+	// shortfall. Runs after the drains so a runner removed this cycle is seen.
+	recoverySpawned, recoveryErr := c.recheckBookedDemand(ctx, p, gitProv)
+	activeCount += recoverySpawned
+
 	queuedForPool := int64(c.QueueLengthForPool(p.ID))
 	needed := effectiveTarget - (activeCount + queuedForPool)
 	if needed <= 0 {
@@ -2075,7 +2087,7 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 		} else {
 			intent = fmt.Sprintf("Warm pool satisfied (%d/%d idle runner(s))", len(idleRunners), p.MinIdleRunners)
 		}
-		c.setPoolHealthy(p.Name, p.ID, intent)
+		c.publishReconcileHealth(p, intent, recoveryErr)
 		return nil
 	}
 
@@ -2134,7 +2146,7 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 	} else {
 		intent = fmt.Sprintf("Warm pool satisfied (%d/%d idle runner(s))", len(idleRunners)+int(needed), p.MinIdleRunners)
 	}
-	c.setPoolHealthy(p.Name, p.ID, intent)
+	c.publishReconcileHealth(p, intent, recoveryErr)
 	return nil
 }
 
@@ -2317,6 +2329,29 @@ func (c *PoolController) setPoolProvisioning(poolName string, poolID int64, inte
 	c.diagnostics[poolID] = diag
 }
 
+// setPoolHealthyWithError applies the end-of-cycle state in one locked step:
+// the pool stays degraded with the given error (never visibly healthy in
+// between), and an unchanged error keeps its original timestamp.
+func (c *PoolController) setPoolHealthyWithError(poolName string, poolID int64, intent, code, msg string) {
+	c.diagMu.Lock()
+	defer c.diagMu.Unlock()
+
+	diag, ok := c.diagnostics[poolID]
+	if !ok {
+		diag = PoolDiagnosticState{PoolID: poolID, PoolName: poolName}
+	}
+	now := time.Now().UTC()
+	if diag.LastError != msg || diag.LastErrorCode != code || diag.LastErrorTimestamp.IsZero() {
+		diag.LastErrorTimestamp = now
+	}
+	diag.HealthStatus = HealthDegraded
+	diag.CurrentIntent = intent
+	diag.LastError = msg
+	diag.LastErrorCode = code
+	diag.LastReconciledAt = now
+	c.diagnostics[poolID] = diag
+}
+
 func (c *PoolController) setPoolHealthy(poolName string, poolID int64, intent string) {
 	c.diagMu.Lock()
 	defer c.diagMu.Unlock()
@@ -2402,6 +2437,21 @@ func (c *PoolController) QueueLengthForPool(poolID int64) int {
 		}
 	}
 	return count
+}
+
+// enqueueBookedRequest queues a provisioning request that serves booked
+// webhook demand (RUN-322): the re-check counts these as cover for bookings.
+func (c *PoolController) enqueueBookedRequest(pool db.RunnerPool, targetURL string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.queue = append(c.queue, ProvisionRequest{
+		PoolID:    pool.ID,
+		PoolName:  pool.Name,
+		TargetURL: targetURL,
+		CreatedAt: time.Now().UTC(),
+		Booked:    true,
+	})
 }
 
 func (c *PoolController) enqueueRequest(pool db.RunnerPool, targetURL string) {
@@ -2670,6 +2720,7 @@ func (c *PoolController) drainPool(ctx context.Context, poolID int64, poolName s
 	c.mu.Unlock()
 
 	c.removePoolDiagnostics(poolID)
+	c.purgeBookingState(poolID)
 
 	if !graceful {
 		c.logger.Info("pool drained (hard)", "pool", poolName, "pool_id", poolID)
