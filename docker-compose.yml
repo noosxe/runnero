@@ -10,6 +10,10 @@ services:
     image: ghcr.io/noosxe/runnero-supervisor:local
     container_name: runnero-supervisor
     restart: unless-stopped
+    # docker stop SIGKILLs after this long. 30s covers the default detach
+    # shutdown (10s daemon budget); with SUPERVISOR_SHUTDOWN_MODE=drain use
+    # at least 6m: shutdown_timeout_seconds (300s) + 10s (docs/03 §7).
+    stop_grace_period: ${SUPERVISOR_STOP_GRACE_PERIOD:-30s}
     ports:
       - "${SUPERVISOR_PORT:-8090}:8090"
     environment:
@@ -17,6 +21,9 @@ services:
       - SUPERVISOR_DB_ENCRYPTION_KEY=${SUPERVISOR_DB_ENCRYPTION_KEY:-dev-insecure-master-encryption-key-for-local-testing-32b}
       # Fixed internal container port; host port controlled by SUPERVISOR_PORT in ports mapping
       - SUPERVISOR_PORT=8090
+      # detach (default) | drain (docs/03 §7). drain needs a longer
+      # stop_grace_period above.
+      - SUPERVISOR_SHUTDOWN_MODE=${SUPERVISOR_SHUTDOWN_MODE:-detach}
       - SUPERVISOR_LOG_LEVEL=${SUPERVISOR_LOG_LEVEL:-debug}
       - SUPERVISOR_DOCKER_HOST=${SUPERVISOR_DOCKER_HOST:-unix:///var/run/docker.sock}
       - SUPERVISOR_DATA_DIR=${SUPERVISOR_DATA_DIR:-/data}
