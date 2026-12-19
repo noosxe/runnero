@@ -607,4 +607,16 @@ else
 	exit 1
 fi
 
+echo -n "Test 14: non-numeric timeout values fall back to defaults... "
+run_gh_stop_case "${TEST_TMP}/work_stop_badtimeout" "exit 0" RUNNER_STOP_WAIT=1.5 RUNNER_REMOVE_TIMEOUT=3s
+if grep -q "agent stopped" "${TEST_TMP}/work_stop_badtimeout/agent.log" &&
+	grep -q "remove --token stop_token" "${TEST_TMP}/work_stop_badtimeout/config.log" &&
+	grep -q "Runner de-registration complete." "${TEST_TMP}/work_stop_badtimeout/out.log"; then
+	echo "PASSED"
+else
+	echo "FAILED: invalid timeouts must not abort cleanup"
+	cat "${TEST_TMP}/work_stop_badtimeout/out.log" 2>/dev/null || true
+	exit 1
+fi
+
 echo "All entrypoint unit tests passed successfully!"
