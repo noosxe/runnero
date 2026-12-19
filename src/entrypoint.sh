@@ -91,6 +91,20 @@ RUNNER_LABELS="${RUNNER_LABELS:-self-hosted,linux}"
 CONFIG_PATH=""
 RUNNER_PID=""
 
+# How long cleanup() waits for the runner agent to exit after the stop signal,
+# and how long the (standalone-only) GitHub removal call may take. Both stay
+# well under docker's default 10s stop timeout (RUN-306).
+RUNNER_STOP_WAIT="${RUNNER_STOP_WAIT:-6}"
+RUNNER_REMOVE_TIMEOUT="${RUNNER_REMOVE_TIMEOUT:-3}"
+
+# wait_for_exit PID SECONDS: returns once PID is gone or SECONDS elapsed.
+wait_for_exit() {
+	local pid="$1" deadline=$((SECONDS + $2))
+	while kill -0 "${pid}" 2>/dev/null && [ "${SECONDS}" -lt "${deadline}" ]; do
+		sleep 0.1
+	done
+}
+
 # Graceful cleanup and deregistration handler (docs/04 §3)
 cleanup() {
 	echo ""
@@ -98,23 +112,31 @@ cleanup() {
 	echo "Shutting down ${PROVIDER_MODE} runner gracefully..."
 	echo "======================================================="
 	if [ -n "${RUNNER_PID:-}" ]; then
+		# GitHub: RUNNER_PID is run.sh, started with RUNNER_MANUALLY_TRAP_SIG=1
+		# so it turns TERM into SIGINT for the listener's process group (the
+		# listener's graceful stop) and waits for it. Without that, run.sh
+		# dies on TERM and orphans the listener (RUN-306).
 		kill -TERM "${RUNNER_PID}" 2>/dev/null || true
-		wait "${RUNNER_PID}" 2>/dev/null || true
+		wait_for_exit "${RUNNER_PID}" "${RUNNER_STOP_WAIT}"
 	fi
 	if [ "${PROVIDER_MODE}" = "github" ]; then
-		if [ -f "./config.sh" ]; then
+		# A supervisor-managed runner is deregistered by the supervisor
+		# through the provider API; `config.sh remove` needs a removal token
+		# (RUNNER_TOKEN is a registration token, expired after 1h), so it can
+		# only fail there. Standalone use keeps a bounded attempt.
+		if [ "${RUNNER_SUPERVISED:-}" != "1" ] && [ -f "./config.sh" ]; then
 			echo "De-registering GitHub Actions runner..."
-			./config.sh remove --token "${RUNNER_TOKEN}" 2>/dev/null || true
+			timeout "${RUNNER_REMOVE_TIMEOUT}" ./config.sh remove --token "${RUNNER_TOKEN}" 2>/dev/null || true
 		fi
 	elif [ "${PROVIDER_MODE}" = "gitea" ]; then
 		echo "De-registering Gitea act_runner..."
 		if [ -n "${CONFIG_PATH:-}" ] && [ -f "${CONFIG_PATH}" ]; then
-			act_runner unregister --config "${CONFIG_PATH}" 2>/dev/null || true
+			timeout "${RUNNER_REMOVE_TIMEOUT}" act_runner unregister --config "${CONFIG_PATH}" 2>/dev/null || true
 		fi
 	elif [ "${PROVIDER_MODE}" = "forgejo" ]; then
 		echo "De-registering Forgejo runner..."
 		if [ -n "${CONFIG_PATH:-}" ] && [ -f "${CONFIG_PATH}" ]; then
-			forgejo-runner unregister --config "${CONFIG_PATH}" 2>/dev/null || true
+			timeout "${RUNNER_REMOVE_TIMEOUT}" forgejo-runner unregister --config "${CONFIG_PATH}" 2>/dev/null || true
 		fi
 	fi
 	echo "Runner de-registration complete."
@@ -155,8 +177,15 @@ if [ "${PROVIDER_MODE}" = "github" ]; then
 		--ephemeral
 
 	echo "Starting GitHub Actions runner agent..."
-	./run.sh &
+	# RUNNER_MANUALLY_TRAP_SIG makes run.sh forward INT/TERM to the listener
+	# as SIGINT (its graceful stop) and wait for it (RUN-306).
+	# Job control (set -m) is needed so the background job keeps the default
+	# SIGINT disposition: a non-interactive shell starts `&` jobs with SIGINT
+	# ignored, which would swallow the listener's graceful-stop signal.
+	set -m
+	RUNNER_MANUALLY_TRAP_SIG=1 ./run.sh &
 	RUNNER_PID=$!
+	set +m
 	wait "${RUNNER_PID}"
 
 elif [ "${PROVIDER_MODE}" = "gitea" ]; then

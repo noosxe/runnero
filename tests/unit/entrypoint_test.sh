@@ -521,4 +521,90 @@ else
 	exit 1
 fi
 
+# ------------------------------------------------------------------------------
+# Tests 11-13: Graceful stop of the GitHub agent (RUN-306)
+# ------------------------------------------------------------------------------
+# run_gh_stop_case DIR REMOVE_CMD [ENV=VAL...]: runs the entrypoint against a
+# mock run.sh that, like the real one under RUNNER_MANUALLY_TRAP_SIG=1, takes
+# ~1s to stop after TERM, then sends the entrypoint TERM. Leaves the elapsed
+# whole seconds in STOP_ELAPSED and the logs in DIR.
+run_gh_stop_case() {
+	local dir="$1" remove_cmd="$2"
+	shift 2
+	mkdir -p "${dir}"
+	cat <<'MOCK' >"${dir}/run.sh"
+#!/usr/bin/env bash
+echo "manual_trap=${RUNNER_MANUALLY_TRAP_SIG:-unset}" >>"${AGENT_LOG}"
+# A background job of a non-interactive shell starts with SIGINT ignored,
+# which would swallow the listener's graceful-stop signal.
+if [ $((0x$(awk '/^SigIgn/ {print $2}' /proc/$$/status) & 2)) -ne 0 ]; then
+	echo "sigint=ignored" >>"${AGENT_LOG}"
+fi
+trap 'sleep 1; echo "agent stopped" >>"${AGENT_LOG}"; exit 0' SIGTERM SIGINT
+while :; do sleep 0.1; done
+MOCK
+	chmod +x "${dir}/run.sh"
+	printf '#!/usr/bin/env bash\necho "$@" >>"${MOCK_LOG_GH_CONFIG}"\n%s\n' "${remove_cmd}" >"${dir}/config.sh"
+	chmod +x "${dir}/config.sh"
+
+	# Job control keeps SIGINT at its default for the entrypoint, as under
+	# docker (a plain `&` job would start with it ignored).
+	set -m
+	(
+		cd "${dir}" &&
+			exec env -i PATH="${PATH}" \
+				RUNNER_DOCKER_SOCK="${TEST_TMP}/no-docker-sock" \
+				AGENT_LOG="${dir}/agent.log" \
+				MOCK_LOG_GH_CONFIG="${dir}/config.log" \
+				GITHUB_REPOSITORY_URL="https://github.com/my-org/my-repo" \
+				RUNNER_TOKEN="stop_token" \
+				RUNNER_REMOVE_TIMEOUT=1 \
+				"$@" \
+				bash "${ENTRYPOINT}" >"${dir}/out.log" 2>&1
+	) &
+	local pid=$!
+	set +m
+	for _ in {1..100}; do
+		grep -q "manual_trap" "${dir}/agent.log" 2>/dev/null && break
+		sleep 0.05
+	done
+	local start=$SECONDS
+	kill -TERM "${pid}" 2>/dev/null || true
+	wait "${pid}" 2>/dev/null || true
+	STOP_ELAPSED=$((SECONDS - start))
+}
+
+echo -n "Test 11: shutdown waits for the agent and enables run.sh signal forwarding... "
+run_gh_stop_case "${TEST_TMP}/work_stop_wait" "exit 0"
+if grep -q "manual_trap=1" "${TEST_TMP}/work_stop_wait/agent.log" &&
+	! grep -q "sigint=ignored" "${TEST_TMP}/work_stop_wait/agent.log" &&
+	grep -q "agent stopped" "${TEST_TMP}/work_stop_wait/agent.log" &&
+	grep -q "Runner de-registration complete." "${TEST_TMP}/work_stop_wait/out.log"; then
+	echo "PASSED"
+else
+	echo "FAILED: agent must be started with RUNNER_MANUALLY_TRAP_SIG=1 and be gone before cleanup completes"
+	cat "${TEST_TMP}/work_stop_wait/agent.log" "${TEST_TMP}/work_stop_wait/out.log" 2>/dev/null || true
+	exit 1
+fi
+
+echo -n "Test 12: supervised runner skips config.sh remove... "
+run_gh_stop_case "${TEST_TMP}/work_stop_supervised" "exit 0" RUNNER_SUPERVISED=1
+if ! grep -q "remove" "${TEST_TMP}/work_stop_supervised/config.log" &&
+	grep -q "agent stopped" "${TEST_TMP}/work_stop_supervised/agent.log"; then
+	echo "PASSED"
+else
+	echo "FAILED: RUNNER_SUPERVISED=1 must skip config.sh remove"
+	cat "${TEST_TMP}/work_stop_supervised/config.log" 2>/dev/null || true
+	exit 1
+fi
+
+echo -n "Test 13: standalone config.sh remove is time-bounded... "
+run_gh_stop_case "${TEST_TMP}/work_stop_hang" 'if [ "${1:-}" = "remove" ]; then sleep 30; fi'
+if grep -q "remove --token stop_token" "${TEST_TMP}/work_stop_hang/config.log" && [ "${STOP_ELAPSED}" -le 6 ]; then
+	echo "PASSED"
+else
+	echo "FAILED: hung removal must be cut off (elapsed=${STOP_ELAPSED}s)"
+	exit 1
+fi
+
 echo "All entrypoint unit tests passed successfully!"
