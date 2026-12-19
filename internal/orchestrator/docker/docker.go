@@ -320,6 +320,7 @@ func (c *Client) spawn(ctx context.Context, config orchestrator.RunnerConfig, ta
 				"RUNNER_WORKDIR=" + workDir,
 				"RUNNER_LABELS=" + strings.Join(config.Labels, ","),
 				"RUNNER_EPHEMERAL=true",
+				"RUNNER_SUPERVISED=1",
 			}
 			if config.RepoURL != "" {
 				if strings.Contains(config.RepoURL, "gitea") {
@@ -338,7 +339,11 @@ func (c *Client) spawn(ctx context.Context, config orchestrator.RunnerConfig, ta
 		}
 	}
 
-	hostConfig := &container.HostConfig{}
+	// Run a minimal init as PID 1 (RUN-306): it forwards SIGTERM to the
+	// entrypoint and reaps zombies, so a stop is not swallowed by PID 1's
+	// default signal handling.
+	initProc := true
+	hostConfig := &container.HostConfig{Init: &initProc}
 
 	if config.AllowDocker {
 		hostConfig.Binds = append(hostConfig.Binds, "/var/run/docker.sock:/var/run/docker.sock")
@@ -527,6 +532,12 @@ func isRemovalRace(err error) bool {
 	return cerrdefs.IsNotFound(err) || cerrdefs.IsConflict(err)
 }
 
+// runnerStopTimeoutSec is how long docker waits after SIGTERM before it
+// SIGKILLs a runner container (RUN-306). The entrypoint stops the agent in
+// 1-2s, so this is only a fallback; it is kept short so a drain shutdown of
+// idle runners fits well inside the supervisor's own stop grace period.
+const runnerStopTimeoutSec = 5
+
 // TerminateRunner gracefully stops and removes a runner container.
 // Concurrent-removal races are benign and return nil (RUN-121).
 func (c *Client) TerminateRunner(ctx context.Context, containerID string) error {
@@ -538,7 +549,7 @@ func (c *Client) TerminateRunner(ctx context.Context, containerID string) error 
 		return ErrNilClient
 	}
 
-	timeoutSec := 10
+	timeoutSec := runnerStopTimeoutSec
 	stopOpts := client.ContainerStopOptions{
 		Timeout: &timeoutSec,
 	}
