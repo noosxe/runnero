@@ -92,10 +92,15 @@ CONFIG_PATH=""
 RUNNER_PID=""
 
 # How long cleanup() waits for the runner agent to exit after the stop signal,
-# and how long the (standalone-only) GitHub removal call may take. Both stay
-# well under docker's default 10s stop timeout (RUN-306).
-RUNNER_STOP_WAIT="${RUNNER_STOP_WAIT:-6}"
-RUNNER_REMOVE_TIMEOUT="${RUNNER_REMOVE_TIMEOUT:-3}"
+# and how long the standalone-only removal calls may take (seconds). The
+# supervisor stops runner containers with a 5s timeout, so the stop wait stays
+# under it; standalone, stop wait + removal (4s + 2s) stays well under docker's
+# default 10s (RUN-306). A value that is not all digits falls back to the
+# default: an arithmetic error inside the trap would abort cleanup.
+RUNNER_STOP_WAIT="${RUNNER_STOP_WAIT:-4}"
+RUNNER_REMOVE_TIMEOUT="${RUNNER_REMOVE_TIMEOUT:-2}"
+case "${RUNNER_STOP_WAIT}" in '' | *[!0-9]*) RUNNER_STOP_WAIT=4 ;; esac
+case "${RUNNER_REMOVE_TIMEOUT}" in '' | *[!0-9]*) RUNNER_REMOVE_TIMEOUT=2 ;; esac
 
 # wait_for_exit PID SECONDS: returns once PID is gone or SECONDS elapsed.
 wait_for_exit() {
