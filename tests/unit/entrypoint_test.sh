@@ -619,4 +619,16 @@ else
 	exit 1
 fi
 
+echo -n "Test 15: leading-zero timeout values are read as decimal... "
+run_gh_stop_case "${TEST_TMP}/work_stop_octal" "exit 0" RUNNER_STOP_WAIT=08 RUNNER_REMOVE_TIMEOUT=02
+if grep -q "agent stopped" "${TEST_TMP}/work_stop_octal/agent.log" &&
+	grep -q "remove --token stop_token" "${TEST_TMP}/work_stop_octal/config.log" &&
+	grep -q "Runner de-registration complete." "${TEST_TMP}/work_stop_octal/out.log"; then
+	echo "PASSED"
+else
+	echo "FAILED: 08 must not be parsed as octal"
+	cat "${TEST_TMP}/work_stop_octal/out.log" 2>/dev/null || true
+	exit 1
+fi
+
 echo "All entrypoint unit tests passed successfully!"

@@ -94,13 +94,16 @@ RUNNER_PID=""
 # How long cleanup() waits for the runner agent to exit after the stop signal,
 # and how long the standalone-only removal calls may take (seconds). The
 # supervisor stops runner containers with a 5s timeout, so the stop wait stays
-# under it; standalone, stop wait + removal (4s + 2s) stays well under docker's
-# default 10s (RUN-306). A value that is not all digits falls back to the
+# under it; GitHub runners it manages skip the removal, while supervised
+# Gitea/Forgejo runners still unregister after the wait (4s + 2s = 6s). That
+# sum, also the standalone worst case, stays well under docker's default 10s
+# (RUN-306). A value that is not all digits falls back to the
 # default: an arithmetic error inside the trap would abort cleanup.
 RUNNER_STOP_WAIT="${RUNNER_STOP_WAIT:-4}"
 RUNNER_REMOVE_TIMEOUT="${RUNNER_REMOVE_TIMEOUT:-2}"
-case "${RUNNER_STOP_WAIT}" in '' | *[!0-9]*) RUNNER_STOP_WAIT=4 ;; esac
-case "${RUNNER_REMOVE_TIMEOUT}" in '' | *[!0-9]*) RUNNER_REMOVE_TIMEOUT=2 ;; esac
+# Digits are forced to base 10: a leading zero would read as octal.
+case "${RUNNER_STOP_WAIT}" in '' | *[!0-9]*) RUNNER_STOP_WAIT=4 ;; *) RUNNER_STOP_WAIT=$((10#${RUNNER_STOP_WAIT})) ;; esac
+case "${RUNNER_REMOVE_TIMEOUT}" in '' | *[!0-9]*) RUNNER_REMOVE_TIMEOUT=2 ;; *) RUNNER_REMOVE_TIMEOUT=$((10#${RUNNER_REMOVE_TIMEOUT})) ;; esac
 
 # wait_for_exit PID SECONDS: returns once PID is gone or SECONDS elapsed.
 wait_for_exit() {
