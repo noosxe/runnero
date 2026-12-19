@@ -67,6 +67,13 @@ func setupSpawnPipelineHarness(t *testing.T, pool db.RunnerPool, targets []strin
 
 func setupSpawnPipelineHarnessGlobal(t *testing.T, pool db.RunnerPool, targets []string, queued map[string]int, grace time.Duration, globalMax int) *spawnPipelineHarness {
 	t.Helper()
+	return setupSpawnPipelineHarnessPools(t, pool, nil, targets, queued, grace, globalMax)
+}
+
+// setupSpawnPipelineHarnessPools is the global-quota harness with extra pools
+// known to the database; every pool shares the same target list.
+func setupSpawnPipelineHarnessPools(t *testing.T, pool db.RunnerPool, extra []db.RunnerPool, targets []string, queued map[string]int, grace time.Duration, globalMax int) *spawnPipelineHarness {
+	t.Helper()
 
 	prov := &perTargetPollProvider{
 		mockGitProvider: &mockGitProvider{scalingMode: provider.ScalingWebhook},
@@ -76,14 +83,14 @@ func setupSpawnPipelineHarnessGlobal(t *testing.T, pool db.RunnerPool, targets [
 		providers: map[int64]provider.GitProvider{10: prov},
 	}
 
-	targetRows := make([]db.PoolTarget, 0, len(targets))
-	for _, u := range targets {
-		targetRows = append(targetRows, db.PoolTarget{PoolID: pool.ID, TargetUrl: u})
+	allPools := append([]db.RunnerPool{pool}, extra...)
+	targetMap := map[int64][]db.PoolTarget{}
+	for _, p := range allPools {
+		for _, u := range targets {
+			targetMap[p.ID] = append(targetMap[p.ID], db.PoolTarget{PoolID: p.ID, TargetUrl: u})
+		}
 	}
-	mockDB := &mockMultiTargetDB{
-		pools:   []db.RunnerPool{pool},
-		targets: map[int64][]db.PoolTarget{pool.ID: targetRows},
-	}
+	mockDB := &mockMultiTargetDB{pools: allPools, targets: targetMap}
 
 	h := &spawnPipelineHarness{prov: prov}
 
