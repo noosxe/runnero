@@ -11,7 +11,7 @@
 
 Runnero guarantees ephemeral runners: one job ↔ one container ↔ one registration. The guarantee is layered — `--ephemeral` self-deregistration, the entrypoint's `SIGTERM` trap, and the supervisor's API-driven `RunnerDeregistrar` — but ungraceful container deaths bypass **every** layer:
 
-1. **Ungraceful container death** (agent crash, OOM kill, `docker kill`, host power loss, Docker daemon restart): the entrypoint trap only fires on `SIGINT`/`SIGTERM`, so `config.sh remove` never runs. The supervisor's cleanup for dead containers — the die-event path (`reapContainer`) and the auditor's `Disappeared` handling — removes the container and untracks it, but **never calls the provider deregistration API**. The registration is orphaned; GitHub marks it `Offline` on lost heartbeat.
+1. **Ungraceful container death** (agent crash, OOM kill, `docker kill`, host power loss, Docker daemon restart): the entrypoint trap only fires on `SIGINT`/`SIGTERM`, so its graceful agent stop (and, for standalone runners, `config.sh remove`) never runs. The supervisor's cleanup for dead containers — the die-event path (`reapContainer`) and the auditor's `Disappeared` handling — removes the container and untracks it, but **never calls the provider deregistration API**. The registration is orphaned; GitHub marks it `Offline` on lost heartbeat.
 2. **Best-effort API failure**: managed drain paths tolerate deregistration failure (warn-only) and terminate the container regardless — a transient rate-limit leak leaves a ghost.
 3. **Supervisor down during the death**: `compose down` / host reboot with runners alive leaves registrations that nothing will ever clean up.
 

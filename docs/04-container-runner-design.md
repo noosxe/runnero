@@ -103,6 +103,8 @@ While the supervisor handles host-level cleanups, the container itself ensures i
 
 Traps are configured in `src/entrypoint.sh` to execute the appropriate deregistration action:
 
-- **For GitHub**: Runs `./config.sh remove --token "${RUNNER_TOKEN}"` to clear the runner from the repository's settings.
+- **For GitHub**: The agent is started as `RUNNER_MANUALLY_TRAP_SIG=1 ./run.sh`, so `run.sh` turns `SIGTERM` into `SIGINT` for the listener (its graceful stop) instead of dying and orphaning it. The entrypoint starts the job with job control (`set -m`), because a non-interactive shell otherwise starts background jobs with `SIGINT` ignored. The trap then waits (bounded by `RUNNER_STOP_WAIT`, default 6s) for the agent to exit; an idle runner stops in well under 2s. Standalone runners then run `./config.sh remove --token "${RUNNER_TOKEN}"`, bounded by `RUNNER_REMOVE_TIMEOUT` (default 3s). A GitHub *removal* token is a different credential from the registration token, and both expire after an hour, so this call can fail for a long-lived container; `--ephemeral` registrations clean themselves up. When the supervisor spawned the container (`RUNNER_SUPERVISED=1`) the removal is skipped: the supervisor deregisters the runner through the provider API, and a network call must not gate the container's exit (RUN-306).
 - **For Gitea**: `act_runner` cleans itself up automatically when running in ephemeral mode (`GITEA_RUNNER_EPHEMERAL=1`), or can be manually removed via `act_runner unregister`.
 - **For Forgejo**: `forgejo-runner` behaves similarly in ephemeral mode (`FORGEJO_RUNNER_EPHEMERAL=1`) or with `forgejo-runner unregister`.
+
+Supervisor-spawned runner containers also run with Docker's init (`HostConfig.Init`, the same as `init: true` on the standalone Compose service), so the stop signal reaches the entrypoint and zombies are reaped. The supervisor's own stop timeout for a runner container is 5s, only a SIGKILL fallback (RUN-306).
