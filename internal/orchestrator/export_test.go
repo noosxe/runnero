@@ -54,3 +54,8 @@ func (c *PoolController) QueueForTest() []ProvisionRequest {
 	defer c.mu.RUnlock()
 	return append([]ProvisionRequest(nil), c.queue...)
 }
+
+// PurgeQueueForPoolForTest drops a pool's queued requests, as pool removal does.
+func (c *PoolController) PurgeQueueForPoolForTest(poolID int64) {
+	c.purgeQueueForPool(poolID)
+}

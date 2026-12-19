@@ -52,6 +52,9 @@ type spawnPipelineHarness struct {
 	reconciler *orchestrator.Reconciler
 	prov       *perTargetPollProvider
 
+	// onSpawn, when set, runs inside every container spawn (no harness lock held).
+	onSpawn func(cfg orchestrator.RunnerConfig) error
+
 	mu             sync.Mutex
 	spawnedConfigs []orchestrator.RunnerConfig
 	terminated     []string
@@ -87,6 +90,11 @@ func setupSpawnPipelineHarnessGlobal(t *testing.T, pool db.RunnerPool, targets [
 	var reconciler *orchestrator.Reconciler
 	mockEngine := &orchestrator.MockContainerProvider{
 		SpawnRunnerFn: func(ctx context.Context, config orchestrator.RunnerConfig) (string, error) {
+			if h.onSpawn != nil {
+				if err := h.onSpawn(config); err != nil {
+					return "", err
+				}
+			}
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			h.spawnedConfigs = append(h.spawnedConfigs, config)

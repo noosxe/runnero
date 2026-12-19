@@ -84,6 +84,11 @@ type ProvisionRequest struct {
 	// Booked marks requests queued to serve booked webhook demand (RUN-322);
 	// only these count as cover for bookings in the re-check.
 	Booked bool `json:"booked,omitempty"`
+
+	// seq identifies the request inside the queue (RUN-330): drainQueue works
+	// on a snapshot without holding c.mu and uses it to tell requests it saw
+	// from requests enqueued or purged meanwhile.
+	seq uint64
 }
 
 // JobHistoryRecorder records runner job execution statuses into the database (docs/03 §4, §7).
@@ -257,7 +262,8 @@ type PoolController struct {
 	poolIDsMu     sync.RWMutex
 	poolIDsByName map[string]int64 // spawn-time name -> pool id; resolves legacy events/containers (RUN-126)
 
-	queue []ProvisionRequest // internal provisioning queue for quota saturation (RUN-39)
+	queue    []ProvisionRequest // internal provisioning queue for quota saturation (RUN-39); guarded by mu
+	queueSeq uint64             // last ProvisionRequest.seq handed out; guarded by mu
 
 	demand        webhookDemandTracker // queued-webhook jobs awaiting a runner, per pool (warm-first provisioning)
 	bookedMu      sync.Mutex
@@ -2445,7 +2451,7 @@ func (c *PoolController) enqueueBookedRequest(pool db.RunnerPool, targetURL stri
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.queue = append(c.queue, ProvisionRequest{
+	c.appendRequestLocked(ProvisionRequest{
 		PoolID:    pool.ID,
 		PoolName:  pool.Name,
 		TargetURL: targetURL,
@@ -2458,12 +2464,56 @@ func (c *PoolController) enqueueRequest(pool db.RunnerPool, targetURL string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.queue = append(c.queue, ProvisionRequest{
+	c.appendRequestLocked(ProvisionRequest{
 		PoolID:    pool.ID,
 		PoolName:  pool.Name,
 		TargetURL: targetURL,
 		CreatedAt: time.Now().UTC(),
 	})
+}
+
+// appendRequestLocked stamps req with the next queue sequence number and
+// appends it. The caller holds c.mu.
+func (c *PoolController) appendRequestLocked(req ProvisionRequest) {
+	c.queueSeq++
+	req.seq = c.queueSeq
+	c.queue = append(c.queue, req)
+}
+
+// requeueAfterDrainLocked builds the queue that replaces the snapshot a drain
+// worked on: the requests the drain left unconsumed (in their original order),
+// still present in the live queue, followed by every request enqueued since
+// the snapshot, in arrival order. A request purged meanwhile stays gone. The
+// caller holds c.mu.
+func (c *PoolController) requeueAfterDrainLocked(snapshotMax uint64, remaining []ProvisionRequest) []ProvisionRequest {
+	live := make(map[uint64]struct{}, len(c.queue))
+	var added []ProvisionRequest
+	for _, req := range c.queue {
+		if req.seq > snapshotMax {
+			added = append(added, req)
+		}
+		live[req.seq] = struct{}{}
+	}
+	var out []ProvisionRequest
+	for _, req := range remaining {
+		if _, ok := live[req.seq]; ok {
+			out = append(out, req)
+		}
+	}
+	return append(out, added...)
+}
+
+// purgeQueueForPool drops every queued request of a pool.
+func (c *PoolController) purgeQueueForPool(poolID int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var kept []ProvisionRequest
+	for _, req := range c.queue {
+		if req.PoolID != poolID {
+			kept = append(kept, req)
+		}
+	}
+	c.queue = kept
 }
 
 // drainQueue processes queued requests fairly when global capacity becomes available (docs/03 §4).
@@ -2474,6 +2524,7 @@ func (c *PoolController) drainQueue(ctx context.Context) {
 		return
 	}
 	queueCopy := append([]ProvisionRequest(nil), c.queue...)
+	snapshotMax := c.queueSeq // c.mu is released while spawning: later enqueues must survive (RUN-330)
 	c.mu.Unlock()
 
 	pools, err := c.loadPools(ctx)
@@ -2528,7 +2579,7 @@ func (c *PoolController) drainQueue(ctx context.Context) {
 	}
 
 	c.mu.Lock()
-	c.queue = remaining
+	c.queue = c.requeueAfterDrainLocked(snapshotMax, remaining)
 	c.mu.Unlock()
 }
 
@@ -2709,15 +2760,7 @@ func (c *PoolController) drainPool(ctx context.Context, poolID int64, poolName s
 
 	// Queue purge and diagnostics removal happen in both modes: the pool row
 	// is gone either way (docs/25 §4.2).
-	c.mu.Lock()
-	var remaining []ProvisionRequest
-	for _, req := range c.queue {
-		if req.PoolID != poolID {
-			remaining = append(remaining, req)
-		}
-	}
-	c.queue = remaining
-	c.mu.Unlock()
+	c.purgeQueueForPool(poolID)
 
 	c.removePoolDiagnostics(poolID)
 	c.purgeBookingState(poolID)
