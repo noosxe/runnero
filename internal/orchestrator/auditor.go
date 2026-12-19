@@ -199,6 +199,23 @@ func (r *Reconciler) TrackedPoolRunners(poolID int64) []RunnerStatus {
 	return runners
 }
 
+// TrackedRunnerNames returns the names of every tracked runner across all
+// pools, including runners whose pool id is unresolved.
+func (r *Reconciler) TrackedRunnerNames() map[string]struct{} {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	names := make(map[string]struct{})
+	for _, poolMap := range r.tracked {
+		for _, s := range poolMap {
+			if s.Name != "" {
+				names[s.Name] = struct{}{}
+			}
+		}
+	}
+	return names
+}
+
 // TrackedJobKeys returns the (pool id, runner name) identity of every tracked
 // container, whatever its state. Boot recovery keeps these runners' open job
 // rows (docs/21 §5.4): their containers survived the restart (docs/03 §7).

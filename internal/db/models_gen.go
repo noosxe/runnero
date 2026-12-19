@@ -70,6 +70,12 @@ type LoginRateFailure struct {
 	FailedAt time.Time `json:"failed_at"`
 }
 
+type PoolNameHistory struct {
+	PoolID    int64     `json:"pool_id"`
+	PoolName  string    `json:"pool_name"`
+	RenamedAt time.Time `json:"renamed_at"`
+}
+
 type PoolTarget struct {
 	ID        int64     `json:"id"`
 	PoolID    int64     `json:"pool_id"`

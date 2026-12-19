@@ -27,8 +27,8 @@ func TestInitialSchemaTablesAndSeeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Version failed: %v", err)
 	}
-	if ver != 13 {
-		t.Fatalf("database version = %d, want 13", ver)
+	if ver != 14 {
+		t.Fatalf("database version = %d, want 14", ver)
 	}
 
 	// Verify all 11 tables and their columns field-for-field per docs/07.
@@ -70,6 +70,9 @@ func TestInitialSchemaTablesAndSeeds(t *testing.T) {
 		},
 		"pool_tombstones": {
 			"pool_id", "pool_name", "deleted_at",
+		},
+		"pool_name_history": {
+			"pool_id", "pool_name", "renamed_at",
 		},
 		"login_rate_failures": {
 			"id", "rate_key", "failed_at",
@@ -165,8 +168,8 @@ func TestInitialSchemaUpDownIdempotent(t *testing.T) {
 
 	// Initial state: version 6
 	ver, err := database.Version(ctx, nil)
-	if err != nil || ver != 13 {
-		t.Fatalf("Version after boot = %d (err: %v), want 13", ver, err)
+	if err != nil || ver != 14 {
+		t.Fatalf("Version after boot = %d (err: %v), want 14", ver, err)
 	}
 
 	// Rollback all migrations down to version 0
@@ -188,7 +191,7 @@ func TestInitialSchemaUpDownIdempotent(t *testing.T) {
 	for _, table := range []string{
 		"admin_users", "sessions", "auth_profiles", "runner_pools", "pool_targets",
 		"renovate_configs", "renovate_runs", "job_history", "audit_logs", "app_settings",
-		"pool_tombstones", "login_rate_failures", "webauthn_credentials",
+		"pool_tombstones", "login_rate_failures", "webauthn_credentials", "pool_name_history",
 	} {
 		cols := getTableColumns(t, database, table)
 		if len(cols) > 0 {
@@ -202,8 +205,8 @@ func TestInitialSchemaUpDownIdempotent(t *testing.T) {
 	}
 
 	verUp, err := database.Version(ctx, nil)
-	if err != nil || verUp != 13 {
-		t.Fatalf("Version after Migrate up = %d (err: %v), want 13", verUp, err)
+	if err != nil || verUp != 14 {
+		t.Fatalf("Version after Migrate up = %d (err: %v), want 14", verUp, err)
 	}
 
 	// Verify app_settings seeded again

@@ -32,9 +32,23 @@ func (d *DB) UpdatePool(ctx context.Context, req PoolUpdate) (RunnerPool, error)
 	defer func() { _ = tx.Rollback() }()
 	q := d.WithTx(tx)
 
+	before, err := q.GetRunnerPoolById(ctx, req.Pool.ID)
+	if err != nil {
+		return RunnerPool{}, fmt.Errorf("loading runner pool: %w", err)
+	}
 	updated, err := q.UpdateRunnerPool(ctx, req.Pool)
 	if err != nil {
 		return RunnerPool{}, fmt.Errorf("updating runner pool: %w", err)
+	}
+	// Remember the name the pool is renamed away from (RUN-333): runners
+	// registered under it keep the old slug at the forge, and the ghost
+	// sweep needs it to keep recognising them (docs/20 §4.1).
+	if before.Name != updated.Name {
+		if err := q.InsertPoolNameHistory(ctx, InsertPoolNameHistoryParams{
+			PoolID: updated.ID, PoolName: before.Name,
+		}); err != nil {
+			return RunnerPool{}, fmt.Errorf("recording previous pool name: %w", err)
+		}
 	}
 
 	if req.Renovate != nil {
