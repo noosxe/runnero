@@ -231,3 +231,48 @@ func TestUpdatePoolNilLegsUntouched(t *testing.T) {
 		t.Errorf("nil Targets leg changed the rows: %d targets", len(targets))
 	}
 }
+
+// TestUpdatePoolRecordsNameHistory proves a rename records the old name in the
+// same transaction (RUN-333), an unchanged name records nothing, repeated
+// renames accumulate, and the history goes with the pool.
+func TestUpdatePoolRecordsNameHistory(t *testing.T) {
+	database, pool, _, cleanup := newPoolUpdateDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := database.UpdatePool(ctx, PoolUpdate{Pool: poolUpdateParams(pool, pool.Name)}); err != nil {
+		t.Fatalf("UpdatePool (same name) failed: %v", err)
+	}
+	rows, err := database.ListPoolNameHistory(ctx)
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("history after no-op update = %v, %v; want empty", rows, err)
+	}
+
+	for _, name := range []string{"renamed-once", "renamed-twice"} {
+		if _, err := database.UpdatePool(ctx, PoolUpdate{Pool: poolUpdateParams(pool, name)}); err != nil {
+			t.Fatalf("UpdatePool(%q) failed: %v", name, err)
+		}
+	}
+	rows, err = database.ListPoolNameHistory(ctx)
+	if err != nil {
+		t.Fatalf("ListPoolNameHistory failed: %v", err)
+	}
+	got := map[string]bool{}
+	for _, r := range rows {
+		if r.PoolID != pool.ID {
+			t.Fatalf("unexpected pool id %d in history", r.PoolID)
+		}
+		got[r.PoolName] = true
+	}
+	if len(got) != 2 || !got["pool-update-pool"] || !got["renamed-once"] {
+		t.Fatalf("history = %v, want pool-update-pool and renamed-once", got)
+	}
+
+	if err := database.DeleteRunnerPool(ctx, pool.ID); err != nil {
+		t.Fatalf("DeleteRunnerPool failed: %v", err)
+	}
+	rows, err = database.ListPoolNameHistory(ctx)
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("history after pool delete = %v, %v; want empty", rows, err)
+	}
+}

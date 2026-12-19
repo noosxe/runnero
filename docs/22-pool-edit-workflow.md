@@ -182,6 +182,10 @@ controller-side state by **pool database id**:
    requests), and provider deregistration matches a runner's `PoolID`, not
    its stale spawn-time `PoolName`. The name is only a fallback for legacy
    runners that carry no id.
+5. Runner registrations at the forge keep their spawn-time name
+   (`runnero-<old-slug>-<hex>`). `UpdatePool` records each old name in
+   `pool_name_history` so the ghost sweep still recognises a renamed pool's
+   older runners (RUN-333, docs/20 §4.1).
 
 The busy-guard race called out below is eliminated by construction.
 

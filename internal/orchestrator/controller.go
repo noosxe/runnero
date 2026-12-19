@@ -121,6 +121,14 @@ type PoolRepository interface {
 	ListRunnerPools(ctx context.Context) ([]db.RunnerPool, error)
 }
 
+// PoolNameHistoryReader lists the names pools were renamed away from
+// (RUN-333, docs/20 §4.1). It is an optional capability of the pool
+// repository: without it the ghost sweep only knows each pool's current
+// name, the pre-RUN-333 behaviour. *db.DB implements it.
+type PoolNameHistoryReader interface {
+	ListPoolNameHistory(ctx context.Context) ([]db.ListPoolNameHistoryRow, error)
+}
+
 // PoolTombstoneChecker reports whether a deleted pool left a tombstone
 // (RUN-239, docs/33 section 3.1). It is an optional capability of the pool
 // repository: without it (or without a repository at all) the controller has
@@ -1763,7 +1771,14 @@ func (c *PoolController) ghostSweep(ctx context.Context, gitProv provider.GitPro
 	for _, r := range c.reconciler.TrackedPoolRunners(p.ID) {
 		trackedNames[r.Name] = struct{}{}
 	}
-	prefix := "runnero-" + SlugifyPoolName(p.Name) + "-"
+	slugs := c.ghostSweepSlugs(ctx, p)
+	var allTracked map[string]struct{}
+	for _, s := range slugs {
+		if s.shared {
+			allTracked = c.reconciler.TrackedRunnerNames()
+			break
+		}
+	}
 
 	c.ghostMu.Lock()
 	defer c.ghostMu.Unlock()
@@ -1779,9 +1794,18 @@ func (c *PoolController) ghostSweep(ctx context.Context, gitProv provider.GitPro
 	for _, listing := range listings {
 		for _, rr := range listing.Runners {
 			seen[rr.Name] = struct{}{}
-			if rr.Online || rr.Busy || !strings.HasPrefix(rr.Name, prefix) {
+			matched, shared := matchRunnerSlug(rr.Name, slugs)
+			if rr.Online || rr.Busy || !matched {
 				delete(counters, rr.Name)
 				continue
+			}
+			if shared {
+				// Another pool may own runners under this slug: never touch
+				// one that any pool still tracks (RUN-333).
+				if _, tracked := allTracked[rr.Name]; tracked {
+					delete(counters, rr.Name)
+					continue
+				}
 			}
 			if _, isTracked := trackedNames[rr.Name]; isTracked {
 				// Tracked runners are owned by drain logic and the M23 offline
@@ -1821,6 +1845,105 @@ func (c *PoolController) ghostSweep(ctx context.Context, gitProv provider.GitPro
 	if len(counters) == 0 {
 		delete(c.ghostCounters, p.ID)
 	}
+}
+
+// ghostSlug is one pool-name slug the ghost sweep may match, and whether
+// another pool could also own runners under it.
+type ghostSlug struct {
+	slug   string
+	shared bool
+}
+
+// ghostSweepSlugs returns the pool-name slugs whose runnero-<slug>-<hex>
+// registrations the sweep may treat as pool p's own (RUN-333, docs/20 §4.1).
+// Runner names embed the slug of the pool name at spawn time, so after a
+// rename the registrations of older runners carry a previous slug. The set is
+// the current slug plus the slugs of the names p was renamed away from. Names
+// carry no pool id, so a slug that is another pool's current name or appears
+// in its rename history is marked shared: the sweep still deregisters
+// untracked runners under it (as it did before RUN-333 for current names) but
+// never one that any pool tracks. Without a history reader, or without any
+// history rows, the result is just the current slug, as before RUN-333.
+func (c *PoolController) ghostSweepSlugs(ctx context.Context, p db.RunnerPool) []ghostSlug {
+	current := SlugifyPoolName(p.Name)
+	legacy := []ghostSlug{{slug: current}}
+	reader, ok := c.db.(PoolNameHistoryReader)
+	if !ok {
+		return legacy
+	}
+	history, err := reader.ListPoolNameHistory(ctx)
+	if err != nil {
+		// Fail closed to the legacy behaviour: the current slug only, which
+		// cannot match more than before. Prior-name ghosts retry next cycle.
+		c.logger.Warn("ghost sweep: loading pool name history failed", "pool", p.Name, "err", err)
+		return legacy
+	}
+	if len(history) == 0 {
+		return legacy
+	}
+	pools, err := c.loadPools(ctx)
+	if err != nil {
+		c.logger.Warn("ghost sweep: loading pools failed", "pool", p.Name, "err", err)
+		return legacy
+	}
+
+	// claims: slug -> ids of the pools whose current name or history uses it.
+	claims := make(map[string]map[int64]struct{})
+	claim := func(name string, id int64) {
+		slug := SlugifyPoolName(name)
+		if claims[slug] == nil {
+			claims[slug] = make(map[int64]struct{})
+		}
+		claims[slug][id] = struct{}{}
+	}
+	for _, h := range history {
+		claim(h.PoolName, h.PoolID)
+	}
+	for _, other := range pools {
+		claim(other.Name, other.ID)
+	}
+	sharedSlug := func(slug string) bool {
+		for id := range claims[slug] {
+			if id != p.ID {
+				return true
+			}
+		}
+		return false
+	}
+
+	slugs := []ghostSlug{{slug: current, shared: sharedSlug(current)}}
+	seen := map[string]struct{}{current: {}}
+	for _, h := range history {
+		if h.PoolID != p.ID {
+			continue
+		}
+		slug := SlugifyPoolName(h.PoolName)
+		if _, dup := seen[slug]; dup {
+			continue
+		}
+		seen[slug] = struct{}{}
+		slugs = append(slugs, ghostSlug{slug: slug, shared: sharedSlug(slug)})
+	}
+	return slugs
+}
+
+// matchRunnerSlug reports whether name is runnero-<slug>-<suffix> for one of
+// the slugs, where the suffix is the single random token GenerateContainerName
+// appends (non-empty, no further dash), and whether the matching slug is
+// shared with another pool. Requiring the single token keeps pool "foo" from
+// claiming pool "foo-bar"'s runners.
+func matchRunnerSlug(name string, slugs []ghostSlug) (matched, shared bool) {
+	for _, s := range slugs {
+		rest, ok := strings.CutPrefix(name, "runnero-"+s.slug+"-")
+		if !ok || rest == "" || strings.Contains(rest, "-") {
+			continue
+		}
+		if !s.shared {
+			return true, false
+		}
+		matched, shared = true, true
+	}
+	return matched, shared
 }
 
 func (c *PoolController) reconcilePool(ctx context.Context, p db.RunnerPool) error {

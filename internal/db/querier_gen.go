@@ -114,6 +114,10 @@ type Querier interface {
 	// writes through on every failure, deletes a key's rows on successful login,
 	// and reloads in-window rows on boot so a restart cannot reset a lockout.
 	InsertLoginRateFailure(ctx context.Context, arg InsertLoginRateFailureParams) error
+	// Pool name history (RUN-333, docs/20 section 4.1): names a pool was renamed away
+	// from, so the ghost sweep still recognises runners registered under them.
+	// Idempotent: renaming back and forth records each old name once.
+	InsertPoolNameHistory(ctx context.Context, arg InsertPoolNameHistoryParams) error
 	// Pool tombstones (RUN-239, docs/33 section 3.1): ownership evidence left
 	// behind by pool deletions. The reconcile removed-pool drain only proceeds
 	// for pool ids that carry a tombstone; ids without one belong to a foreign
@@ -134,6 +138,7 @@ type Querier interface {
 	ListJobHistoryByPoolId(ctx context.Context, arg ListJobHistoryByPoolIdParams) ([]JobHistory, error)
 	ListLoginRateFailuresSince(ctx context.Context, failedAt time.Time) ([]ListLoginRateFailuresSinceRow, error)
 	ListOpenJobRows(ctx context.Context) ([]ListOpenJobRowsRow, error)
+	ListPoolNameHistory(ctx context.Context) ([]ListPoolNameHistoryRow, error)
 	ListPoolTargetsByPoolId(ctx context.Context, poolID int64) ([]PoolTarget, error)
 	ListPoolsByTargetUrl(ctx context.Context, targetUrl string) ([]RunnerPool, error)
 	ListRenovateConfigs(ctx context.Context) ([]RenovateConfig, error)

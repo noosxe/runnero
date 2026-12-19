@@ -39,11 +39,18 @@ Every audit cycle, per pool, for each runner in the `RunnerLister` listing:
 > Deregister if **all** hold:
 > 1. `Online == false` (GitHub reports the registration offline),
 > 2. `Busy == false` (never touch a runner that may be mid-job),
-> 3. name matches the runnero naming scheme prefix `runnero-<pool-slug>-` (`GenerateContainerName`, `naming.go:36`) — foreign runners (manual registrations, other automation, other runnero deployments) are never touched,
+> 3. name is `runnero-<pool-slug>-<suffix>` (`GenerateContainerName`, `naming.go`) for one of the pool's slugs (see *Pool renames* below), where the suffix is a single dash-free token — foreign runners (manual registrations, other automation) are never touched, and `foo` never claims the runners of a pool called `foo-bar`,
 > 4. the name is **not tracked locally** (drain logic and the offline guard own tracked runners; docs/19),
 > 5. the runner has been observed offline-and-untracked for **N consecutive audit cycles** (default 3 ≈ 30 s at the 10 s default interval).
 
 Condition 5 is the substitute for a grace timestamp: GitHub's runners listing carries no registration timestamp, so freshness is tracked in-memory — a per-pool map of `name → consecutive-offline-cycle count`. A runner that reappears online, becomes tracked, or turns busy resets its counter. Counters are dropped when the name disappears from the listing (GitHub removed it or it self-deregistered).
+
+**Pool renames (RUN-333).** A runner's registration name embeds the slug of the pool name *at spawn time*, and a rename does not rename registrations already at the forge. Matching on the current name alone would leak every pre-rename ghost. The `pool_name_history` table (migration 014) therefore records each name a pool is renamed away from, in the same transaction as the rename (`UpdatePool`); rows are removed with the pool. The sweep's slug set for a pool is its current slug plus the slugs of its history names. Names carry no pool id, so a slug that is also another pool's current name or appears in another pool's history is *shared*. Runners under a shared slug are still swept when untracked (the pool's own current slug is swept at least as before RUN-333), but a runner that **any** pool tracks is never touched, so a runner still owned by the other pool is safe. Consequences:
+
+- a pool whose new name equals another pool's old name (a new pool `ci` after `ci` was renamed to `ci2`) keeps sweeping untracked ghosts under that slug; only tracked runners are exempt, across all pools;
+- renames that happened before migration 014 are unknown, so their pre-rename ghosts are not swept (same as before RUN-333);
+- if the history cannot be read, the sweep falls back to the current slug only, which cannot match more than before;
+- no runner label or runner-name change was made: the forge listing exposes neither labels nor a pool id, and the registration naming scheme stays `runnero-<slug>-<hex>`. Two runnero instances on the same org or repo with equally named pools remain indistinguishable by name (unchanged from before).
 
 ### 4.2 Placement and data flow
 
@@ -127,10 +134,16 @@ Wiring the API into the death paths directly would close the window faster but d
   busy, and foreign-name entries are never swept; a single online cycle
   resets the counter (flap protection); deregistration failure keeps the
   counter and retries next cycle; busy sync + sweep share exactly one list
-  call per cycle.
+  call per cycle. RUN-333 adds rename tests: pre-rename ghosts are swept;
+  other slugs, longer slugs sharing a prefix, non-runnero names, online,
+  busy and tracked runners are not; a missing or failing history keeps the
+  current-name-only behaviour; shared slugs (a new name equal to another
+  pool's old name) sweep untracked ghosts but never a runner any pool
+  tracks.
 - **Config surface:** `ControllerOptions.GhostSweepOfflineCycles` (default
   3) and `GhostSweepMaxDeregistrations` (default 50); non-positive values
-  fall back to defaults. No DB schema change.
+  fall back to defaults. The only schema addition is `pool_name_history`
+  (RUN-333, §4.1; docs/07 `014`).
 - **Correction (post-merge defect found during verification):** the
   `RunnerDeregistrar` interface existed but the GitHub client never
   implemented it — every API-side deregistration path, including the

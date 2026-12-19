@@ -324,3 +324,29 @@ SET repository_url = COALESCE((
 ), '');
 -- +goose StatementEnd
 ```
+
+## `014_pool_name_history.sql`
+
+Names a pool was renamed away from (RUN-333, docs/20 section 4.1). Runner
+registrations at the forge are named `runnero-<pool-slug>-<hex>` from the pool
+name at spawn time, so the ghost sweep needs the earlier names to keep
+recognising a renamed pool's older runners. `UpdatePool` inserts the old name
+in the same transaction as the rename; rows are removed with the pool.
+
+```sql
+-- +goose Up
+-- +goose StatementBegin
+CREATE TABLE pool_name_history (
+    pool_id    INTEGER NOT NULL,
+    pool_name  TEXT NOT NULL,
+    renamed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (pool_id, pool_name),
+    FOREIGN KEY (pool_id) REFERENCES runner_pools(id) ON DELETE CASCADE
+);
+-- +goose StatementEnd
+
+-- +goose Down
+-- +goose StatementBegin
+DROP TABLE pool_name_history;
+-- +goose StatementEnd
+```
