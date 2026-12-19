@@ -176,6 +176,12 @@ controller-side state by **pool database id**:
    the database row, so the UI is never stale.
 3. Deleted pools are detected by id diff; a renamed pool keeps its id and is
    therefore never drained.
+4. Every lookup that resolves a pool from controller state uses the id: the
+   queue drain resolves each queued request's pool by `PoolID` (RUN-332; the
+   request's `PoolName` is a logging aid, so a rename never drops queued
+   requests), and provider deregistration matches a runner's `PoolID`, not
+   its stale spawn-time `PoolName`. The name is only a fallback for legacy
+   runners that carry no id.
 
 The busy-guard race called out below is eliminated by construction.
 

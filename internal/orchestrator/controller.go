@@ -1440,7 +1440,9 @@ func (c *PoolController) deregisterRunner(ctx context.Context, r RunnerStatus) e
 		return nil
 	}
 	for _, p := range pools {
-		if p.Name == r.PoolName {
+		// Match by id: r.PoolName is the spawn-time name and goes stale on a
+		// rename (RUN-332). Name is the legacy fallback for id-less runners.
+		if (r.PoolID != 0 && p.ID == r.PoolID) || (r.PoolID == 0 && p.Name == r.PoolName) {
 			gitProv, err := c.providerResolver.ResolveProvider(ctx, p.AuthProfileID)
 			if err != nil {
 				return nil
@@ -2543,9 +2545,11 @@ func (c *PoolController) drainQueue(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	poolMap := make(map[string]db.RunnerPool, len(pools))
+	// Key by the immutable pool id: a rename must not orphan queued requests
+	// (RUN-332, docs/22 §5.4). PoolName on the request is a logging aid only.
+	poolMap := make(map[int64]db.RunnerPool, len(pools))
 	for _, p := range pools {
-		poolMap[p.Name] = p
+		poolMap[p.ID] = p
 	}
 
 	var remaining []ProvisionRequest
@@ -2556,7 +2560,7 @@ func (c *PoolController) drainQueue(ctx context.Context) {
 			continue
 		}
 
-		p, exists := poolMap[req.PoolName]
+		p, exists := poolMap[req.PoolID]
 		if !exists {
 			// Pool no longer exists, discard request
 			continue
