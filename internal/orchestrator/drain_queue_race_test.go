@@ -216,3 +216,99 @@ func TestDrainPool_PurgesQueueBeforeTerminatingRunners(t *testing.T) {
 		t.Fatalf("queue must already be purged when runners are terminated, got %d (terminate not reached: %v)", queuedAtTerminate, queuedAtTerminate == -1)
 	}
 }
+
+// RUN-332: a pool renamed while it has queued requests keeps them; the drain
+// resolves the pool by id, not by the name stored at enqueue time.
+func TestDrainQueue_RenamedPoolKeepsQueuedRequests(t *testing.T) {
+	h, id, name := saturatedDrainHarness(t, 538)
+	h.ctrl.EnqueuePlainRequestForTest(id, name, drainTargetA)
+	h.ctrl.EnqueuePlainRequestForTest(id, name, drainTargetB)
+	h.renamePool(id, name+"-renamed")
+	h.reconciler.UntrackRunner(id, "hold")
+
+	recheckReconcile(t, h)
+
+	got := h.spawnTargets()
+	// Global quota is 1: the first request spawns and re-saturates it, so the
+	// second stays queued (it must not be dropped as "pool gone").
+	if h.spawnCount() != 1 || got[drainTargetA] != 1 {
+		t.Fatalf("first queued request must spawn for the renamed pool, got %v", got)
+	}
+	if q := h.ctrl.QueueForTest(); !equalStrings(queueTargets(q), []string{drainTargetB}) {
+		t.Fatalf("second request must stay queued, got %v", queueTargets(q))
+	}
+}
+
+// A rename landing while a drain is spawning must not drop the rest of the
+// drain's snapshot.
+func TestDrainQueue_RenameMidDrainKeepsRemainingRequests(t *testing.T) {
+	pool := recheckPool(539, 5)
+	h := setupSpawnPipelineHarness(t, pool, []string{drainTargetA}, nil, 5*time.Minute)
+	recheckBoot(t, h)
+	h.ctrl.EnqueuePlainRequestForTest(pool.ID, pool.Name, drainTargetA)
+	h.ctrl.EnqueuePlainRequestForTest(pool.ID, pool.Name, drainTargetB)
+	h.ctrl.EnqueuePlainRequestForTest(pool.ID, pool.Name, drainTargetC)
+
+	var calls atomic.Int32
+	h.onSpawn = func(orchestrator.RunnerConfig) error {
+		if calls.Add(1) == 1 {
+			h.renamePool(pool.ID, pool.Name+"-renamed")
+		}
+		return nil
+	}
+	recheckReconcile(t, h)
+	recheckReconcile(t, h) // a second cycle reloads the pools under the new name
+
+	got := h.spawnTargets()
+	if h.spawnCount() != 3 || got[drainTargetA] != 1 || got[drainTargetB] != 1 || got[drainTargetC] != 1 {
+		t.Fatalf("all three requests must spawn across the rename, got %v", got)
+	}
+	if q := h.ctrl.QueueForTest(); len(q) != 0 {
+		t.Fatalf("queue must be empty, got %v", queueTargets(q))
+	}
+}
+
+// A booked request queued before a rename still counts as cover afterwards:
+// the re-check must not queue a second one for the same booking.
+func TestDrainQueue_BookedRequestStillCoversAfterRename(t *testing.T) {
+	h, pool := bookThenLoseCoverUnderQuota(t, 540)
+	h.ctrl.ExpireRecoverySpawnIntervalForTest()
+	recheckReconcile(t, h) // quota saturated: queues one booked request
+	h.renamePool(pool.ID, pool.Name+"-renamed")
+	for i := 0; i < 3; i++ {
+		h.ctrl.ExpireRecoverySpawnIntervalForTest()
+		recheckReconcile(t, h)
+	}
+	q := h.ctrl.QueueForTest()
+	if len(q) != 1 || !q[0].Booked || q[0].PoolID != pool.ID {
+		t.Fatalf("booked request must stay queued exactly once, got %+v", q)
+	}
+}
+
+// Deleting a renamed pool still purges its queued requests.
+func TestDrainPool_RenamedPoolStillPurgesQueue(t *testing.T) {
+	h, id, name := saturatedDrainHarness(t, 541)
+	h.ctrl.EnqueuePlainRequestForTest(id, name, drainTargetA)
+	h.renamePool(id, name+"-renamed")
+	h.ctrl.PurgeQueueForPoolForTest(id)
+	if q := h.ctrl.QueueForTest(); len(q) != 0 {
+		t.Fatalf("purge must drop the renamed pool's requests, got %v", queueTargets(q))
+	}
+}
+
+// RUN-332: provider deregistration resolves the pool by id, so a runner that
+// still carries its spawn-time pool name is deregistered after a rename.
+func TestDeregisterRunner_ResolvesRenamedPoolByID(t *testing.T) {
+	pool := recheckPool(542, 5)
+	h := setupSpawnPipelineHarness(t, pool, []string{drainTargetA}, nil, 5*time.Minute)
+	recheckBoot(t, h)
+	recheckTrack(h, pool, "idle", drainTargetA, false) // carries the old PoolName
+	h.renamePool(pool.ID, pool.Name+"-renamed")
+
+	if err := h.ctrl.GracefulShutdown(context.Background()); err != nil {
+		t.Fatalf("GracefulShutdown: %v", err)
+	}
+	if h.prov.deregCalls != 1 {
+		t.Fatalf("idle runner must be deregistered via the provider, got %d calls", h.prov.deregCalls)
+	}
+}

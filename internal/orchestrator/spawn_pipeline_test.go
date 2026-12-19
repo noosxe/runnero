@@ -51,6 +51,7 @@ type spawnPipelineHarness struct {
 	ctrl       *orchestrator.PoolController
 	reconciler *orchestrator.Reconciler
 	prov       *perTargetPollProvider
+	db         *mockMultiTargetDB
 
 	// onSpawn, when set, runs inside every container spawn (no harness lock held).
 	onSpawn func(cfg orchestrator.RunnerConfig) error
@@ -94,7 +95,7 @@ func setupSpawnPipelineHarnessPools(t *testing.T, pool db.RunnerPool, extra []db
 	}
 	mockDB := &mockMultiTargetDB{pools: allPools, targets: targetMap}
 
-	h := &spawnPipelineHarness{prov: prov}
+	h := &spawnPipelineHarness{prov: prov, db: mockDB}
 
 	var reconciler *orchestrator.Reconciler
 	mockEngine := &orchestrator.MockContainerProvider{
@@ -417,5 +418,14 @@ func TestSpawnPipeline_PollFallback_IdleOnOtherTargetDoesNotMaskDemand(t *testin
 	got := h.spawnTargets()
 	if got[targetA] != 1 {
 		t.Fatalf("expected the spawn on the demanding target %s, got %v", targetA, got)
+	}
+}
+
+// renamePool renames a pool in the mock database, as UpdatePool does.
+func (h *spawnPipelineHarness) renamePool(id int64, name string) {
+	for i := range h.db.pools {
+		if h.db.pools[i].ID == id {
+			h.db.pools[i].Name = name
+		}
 	}
 }
