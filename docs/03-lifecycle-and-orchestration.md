@@ -366,7 +366,15 @@ The daemon's shutdown budget in drain mode is `shutdown_timeout_seconds` plus
 manager's stop timeout must cover it: the NixOS module raises
 `TimeoutStopSec` to 6 minutes in drain mode (docs/39 §3.4). Compose needs a
 `stop_grace_period` at least that long, or `docker stop` SIGKILLs the drain
-partway.
+partway. The reference `docker-compose.yml` sets `stop_grace_period` from
+`SUPERVISOR_STOP_GRACE_PERIOD` (default `30s`, enough for `detach` mode);
+with `SUPERVISOR_SHUTDOWN_MODE=drain` set it to `6m` or more.
+
+Idle runners are deregistered and stopped **in parallel** (at most 8 at a
+time), and each container stop waits at most 5s before SIGKILL, so draining
+idle runners costs about one stop, not one per runner. The runner entrypoint
+exits within 1–2s of `SIGTERM` (docs/04 §3), so the 5s is only a fallback
+(RUN-306).
 
 > **Note**: The per-pool `max_runner_lifetime_seconds` continues to apply independently during normal operation — a busy runner's job exceeding its lifetime is force-killed regardless of shutdown state (busy-anchored per docs/23). The `shutdown_timeout_seconds` setting only governs the maximum wait during a drain shutdown.
 
