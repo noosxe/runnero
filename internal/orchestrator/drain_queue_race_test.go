@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/noosxe/runnero/internal/db"
 	"github.com/noosxe/runnero/internal/orchestrator"
 )
 
@@ -137,5 +138,62 @@ func TestDrainQueue_BookedRequestsStillCoverAfterDrain(t *testing.T) {
 	}
 	if h.spawnCount() != 0 {
 		t.Fatalf("no spawn expected while quota is saturated, got %d", h.spawnCount())
+	}
+}
+
+// RUN-331: a pool deleted while a drain is spawning must not get a runner
+// from the drain's snapshot.
+func TestDrainQueue_DoesNotSpawnForPoolDeletedMidDrain(t *testing.T) {
+	pool := recheckPool(534, 5)
+	h := setupSpawnPipelineHarness(t, pool, []string{drainTargetA}, nil, 5*time.Minute)
+	recheckBoot(t, h)
+	h.ctrl.EnqueuePlainRequestForTest(pool.ID, pool.Name, drainTargetA)
+	h.ctrl.EnqueuePlainRequestForTest(pool.ID, pool.Name, drainTargetB)
+	h.ctrl.EnqueuePlainRequestForTest(pool.ID, pool.Name, drainTargetC)
+
+	var calls atomic.Int32
+	h.onSpawn = func(orchestrator.RunnerConfig) error {
+		if calls.Add(1) == 1 {
+			h.ctrl.PurgeQueueForPoolForTest(pool.ID) // pool deleted mid-drain
+		}
+		return nil
+	}
+	recheckReconcile(t, h)
+
+	if h.spawnCount() != 1 {
+		t.Fatalf("only the in-flight spawn may happen after the pool was purged, got %d: %v", h.spawnCount(), h.spawnTargets())
+	}
+	if q := h.ctrl.QueueForTest(); len(q) != 0 {
+		t.Fatalf("queue must stay empty, got %v", queueTargets(q))
+	}
+}
+
+// Purging one pool mid-drain drops only its requests; other pools' requests
+// still spawn, in order, and nothing is lost or duplicated.
+func TestDrainQueue_PurgedPoolSkippedOthersStillSpawn(t *testing.T) {
+	poolA := recheckPool(535, 5)
+	poolB := recheckPool(536, 5)
+	h := setupSpawnPipelineHarnessPools(t, poolA, []db.RunnerPool{poolB}, []string{drainTargetA}, nil, 5*time.Minute, 10)
+	recheckBoot(t, h)
+	h.ctrl.EnqueuePlainRequestForTest(poolA.ID, poolA.Name, drainTargetA)
+	h.ctrl.EnqueuePlainRequestForTest(poolB.ID, poolB.Name, drainTargetB)
+	h.ctrl.EnqueuePlainRequestForTest(poolA.ID, poolA.Name, drainTargetC)
+	h.ctrl.EnqueuePlainRequestForTest(poolB.ID, poolB.Name, drainTargetD)
+
+	var calls atomic.Int32
+	h.onSpawn = func(orchestrator.RunnerConfig) error {
+		if calls.Add(1) == 1 {
+			h.ctrl.PurgeQueueForPoolForTest(poolA.ID)
+		}
+		return nil
+	}
+	recheckReconcile(t, h)
+
+	got := h.spawnTargets()
+	if h.spawnCount() != 3 || got[drainTargetA] != 1 || got[drainTargetB] != 1 || got[drainTargetD] != 1 || got[drainTargetC] != 0 {
+		t.Fatalf("want spawns A (in flight), B, D and no C, got %v", got)
+	}
+	if q := h.ctrl.QueueForTest(); len(q) != 0 {
+		t.Fatalf("queue must be empty, got %v", queueTargets(q))
 	}
 }

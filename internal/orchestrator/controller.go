@@ -2503,6 +2503,19 @@ func (c *PoolController) requeueAfterDrainLocked(snapshotMax uint64, remaining [
 	return append(out, added...)
 }
 
+// requestStillQueued reports whether the request with the given seq is still
+// in the live queue.
+func (c *PoolController) requestStillQueued(seq uint64) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, req := range c.queue {
+		if req.seq == seq {
+			return true
+		}
+	}
+	return false
+}
+
 // purgeQueueForPool drops every queued request of a pool.
 func (c *PoolController) purgeQueueForPool(poolID int64) {
 	c.mu.Lock()
@@ -2538,6 +2551,14 @@ func (c *PoolController) drainQueue(ctx context.Context) {
 
 	var remaining []ProvisionRequest
 	for _, req := range queueCopy {
+		// The snapshot is stale once c.mu is released: skip a request removed
+		// from the live queue since (pool deleted, purged) so it is never
+		// spawned (RUN-331). A concurrent purge after this check is the
+		// unavoidable in-flight spawn; the pool's drain tears that down.
+		if !c.requestStillQueued(req.seq) {
+			continue
+		}
+
 		// Stop if global quota is saturated
 		if c.globalMaxRunners > 0 && c.TotalActiveRunners() >= c.globalMaxRunners {
 			remaining = append(remaining, req)
