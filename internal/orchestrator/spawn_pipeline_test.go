@@ -54,6 +54,8 @@ type spawnPipelineHarness struct {
 
 	// onSpawn, when set, runs inside every container spawn (no harness lock held).
 	onSpawn func(cfg orchestrator.RunnerConfig) error
+	// onTerminate, when set, runs inside every container termination.
+	onTerminate func(containerID string)
 
 	mu             sync.Mutex
 	spawnedConfigs []orchestrator.RunnerConfig
@@ -124,6 +126,9 @@ func setupSpawnPipelineHarnessPools(t *testing.T, pool db.RunnerPool, extra []db
 			return fresh, nil
 		},
 		TerminateRunnerFn: func(ctx context.Context, containerID string) error {
+			if h.onTerminate != nil {
+				h.onTerminate(containerID)
+			}
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			h.terminated = append(h.terminated, containerID)

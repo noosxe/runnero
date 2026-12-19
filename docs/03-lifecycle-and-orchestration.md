@@ -93,10 +93,10 @@ For providers that emit `workflow_job` webhook events, the supervisor exposes an
    The queue is first-in-first-out. Draining it never loses a request: one
    enqueued while a drain is spawning (the webhook path does not wait for the
    reconcile cycle) lands behind the requests the drain left queued, and a
-   request whose spawn failed stays queued for the next drain (RUN-330). A request removed from the queue
-   while a drain is running (its pool was deleted) is not spawned: the drain
-   re-checks each request against the live queue just before spawning it
-   (RUN-331).
+   request whose spawn failed stays queued for the next drain (RUN-330). A
+   request removed from the queue while a drain is running (its pool was
+   deleted) is not spawned: the drain re-checks each request against the live
+   queue just before spawning it (RUN-331).
 
 Each booking also records the (normalized) target its job matched. The
 excess-idle drain (§3, fixed-idle pools) reads these per-target bookings and

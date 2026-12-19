@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math/rand"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -2508,12 +2509,10 @@ func (c *PoolController) requeueAfterDrainLocked(snapshotMax uint64, remaining [
 func (c *PoolController) requestStillQueued(seq uint64) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	for _, req := range c.queue {
-		if req.seq == seq {
-			return true
-		}
-	}
-	return false
+	// The live queue is in ascending seq order (appends take the next seq and
+	// a drain write-back keeps old requests ahead of newer ones).
+	i := sort.Search(len(c.queue), func(i int) bool { return c.queue[i].seq >= seq })
+	return i < len(c.queue) && c.queue[i].seq == seq
 }
 
 // purgeQueueForPool drops every queued request of a pool.
@@ -2551,14 +2550,6 @@ func (c *PoolController) drainQueue(ctx context.Context) {
 
 	var remaining []ProvisionRequest
 	for _, req := range queueCopy {
-		// The snapshot is stale once c.mu is released: skip a request removed
-		// from the live queue since (pool deleted, purged) so it is never
-		// spawned (RUN-331). A concurrent purge after this check is the
-		// unavoidable in-flight spawn; the pool's drain tears that down.
-		if !c.requestStillQueued(req.seq) {
-			continue
-		}
-
 		// Stop if global quota is saturated
 		if c.globalMaxRunners > 0 && c.TotalActiveRunners() >= c.globalMaxRunners {
 			remaining = append(remaining, req)
@@ -2581,6 +2572,14 @@ func (c *PoolController) drainQueue(ctx context.Context) {
 		// Respect per-pool max_concurrency
 		if p.MaxConcurrency > 0 && poolActive >= p.MaxConcurrency {
 			remaining = append(remaining, req)
+			continue
+		}
+
+		// The snapshot is stale once c.mu is released: skip a request removed
+		// from the live queue since (pool deleted, purged) so it is never
+		// spawned (RUN-331). A concurrent purge after this check is the
+		// unavoidable in-flight spawn; the pool's drain tears that down.
+		if !c.requestStillQueued(req.seq) {
 			continue
 		}
 
@@ -2757,6 +2756,12 @@ func (c *PoolController) drainPool(ctx context.Context, poolID int64, poolName s
 		c.drainMu.Unlock()
 	}
 
+	// Purge the queue before terminating anything: a drainQueue already running
+	// re-checks the live queue before each spawn, so it can no longer start a
+	// runner for this pool while the teardown below is in progress (RUN-331).
+	// The check-to-spawn window itself is unavoidable.
+	c.purgeQueueForPool(poolID)
+
 	tracked := c.reconciler.TrackedPoolRunners(poolID)
 	busyLeft := 0
 	for _, r := range tracked {
@@ -2779,10 +2784,8 @@ func (c *PoolController) drainPool(ctx context.Context, poolID int64, poolName s
 		})
 	}
 
-	// Queue purge and diagnostics removal happen in both modes: the pool row
-	// is gone either way (docs/25 §4.2).
-	c.purgeQueueForPool(poolID)
-
+	// Diagnostics removal happens in both modes: the pool row is gone either
+	// way (docs/25 §4.2). The queue was purged first (above).
 	c.removePoolDiagnostics(poolID)
 	c.purgeBookingState(poolID)
 

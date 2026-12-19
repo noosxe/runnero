@@ -1,6 +1,7 @@
 package orchestrator_test
 
 import (
+	"context"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -195,5 +196,23 @@ func TestDrainQueue_PurgedPoolSkippedOthersStillSpawn(t *testing.T) {
 	}
 	if q := h.ctrl.QueueForTest(); len(q) != 0 {
 		t.Fatalf("queue must be empty, got %v", queueTargets(q))
+	}
+}
+
+// RUN-331: pool deletion purges the queue before it terminates runners, so a
+// drain running meanwhile cannot spawn for the deleted pool.
+func TestDrainPool_PurgesQueueBeforeTerminatingRunners(t *testing.T) {
+	pool := recheckPool(537, 5)
+	h := setupSpawnPipelineHarness(t, pool, []string{drainTargetA}, nil, 5*time.Minute)
+	recheckBoot(t, h)
+	recheckTrack(h, pool, "idle", drainTargetA, false)
+	h.ctrl.EnqueuePlainRequestForTest(pool.ID, pool.Name, drainTargetA)
+
+	var queuedAtTerminate = -1
+	h.onTerminate = func(string) { queuedAtTerminate = len(h.ctrl.QueueForTest()) }
+	h.ctrl.DrainPool(context.Background(), pool.ID, pool.Name, 0, false)
+
+	if queuedAtTerminate != 0 {
+		t.Fatalf("queue must already be purged when runners are terminated, got %d (terminate not reached: %v)", queuedAtTerminate, queuedAtTerminate == -1)
 	}
 }
