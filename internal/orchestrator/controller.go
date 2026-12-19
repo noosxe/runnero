@@ -1323,28 +1323,24 @@ func (c *PoolController) GracefulShutdown(ctx context.Context) error {
 		return nil
 	}
 
-	// 1. Terminate IDLE runners immediately; collect busy runners
-	var activeRunners []RunnerStatus
+	// 1. Terminate IDLE runners immediately (in parallel: each stop can take
+	// seconds, and the daemon's shutdown budget is shared); collect busy ones.
+	var activeRunners, idleRunners []RunnerStatus
 	c.reconciler.mu.RLock()
 	for _, poolMap := range c.reconciler.tracked {
 		for _, r := range poolMap {
 			if r.State != "running" {
 				continue
 			}
-			if !r.IsBusy {
-				c.logger.Info("terminating idle runner during graceful shutdown", "pool", r.PoolName, "id", r.ID, "name", r.Name)
-				// Shutdown is explicitly best-effort (docs/25): a busy veto here
-				// must not block teardown, the ghost sweep reconciles leftovers.
-				deregErr := c.deregisterRunner(ctx, r)
-				_, _ = c.terminateAndRecord(ctx, removalOpts{
-					r: r, reason: RemovalReasonShutdown, deregErr: deregErr,
-				})
-			} else {
+			if r.IsBusy {
 				activeRunners = append(activeRunners, r)
+			} else {
+				idleRunners = append(idleRunners, r)
 			}
 		}
 	}
 	c.reconciler.mu.RUnlock()
+	c.terminateIdleRunners(ctx, idleRunners)
 
 	// Clean untracked idle runners
 	c.reconciler.mu.Lock()
@@ -1409,6 +1405,33 @@ func (c *PoolController) GracefulShutdown(ctx context.Context) error {
 			c.logger.Info("active runners still in progress", "remaining", c.TotalActiveRunners())
 		}
 	}
+}
+
+// shutdownTerminateConcurrency bounds how many idle runner containers a
+// drain shutdown stops at once.
+const shutdownTerminateConcurrency = 8
+
+// terminateIdleRunners deregisters and terminates idle runners concurrently
+// during a drain shutdown, so the wall time is one stop, not one per runner.
+func (c *PoolController) terminateIdleRunners(ctx context.Context, idle []RunnerStatus) {
+	sem := make(chan struct{}, shutdownTerminateConcurrency)
+	var wg sync.WaitGroup
+	for _, r := range idle {
+		c.logger.Info("terminating idle runner during graceful shutdown", "pool", r.PoolName, "id", r.ID, "name", r.Name)
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(r RunnerStatus) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			// Shutdown is explicitly best-effort (docs/25): a busy veto here
+			// must not block teardown, the ghost sweep reconciles leftovers.
+			deregErr := c.deregisterRunner(ctx, r)
+			_, _ = c.terminateAndRecord(ctx, removalOpts{
+				r: r, reason: RemovalReasonShutdown, deregErr: deregErr,
+			})
+		}(r)
+	}
+	wg.Wait()
 }
 
 func (c *PoolController) forceTerminateRemaining(ctx context.Context) {
@@ -2315,6 +2338,9 @@ func (c *PoolController) spawnSingleRunner(ctx context.Context, p db.RunnerPool,
 		"RUNNER_LABELS=" + labels,
 		"RUNNER_WORKDIR=_work",
 		"RUNNER_EPHEMERAL=1",
+		// The supervisor deregisters runners through the provider API
+		// (RUN-306); the entrypoint must not attempt its own removal.
+		"RUNNER_SUPERVISED=1",
 	}
 	if strings.Contains(strings.ToLower(p.Provider), "gitea") {
 		env = append(env, "GITEA_INSTANCE_URL="+targetURL)

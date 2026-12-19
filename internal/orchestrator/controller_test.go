@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -195,6 +196,7 @@ func TestPoolController_BootAndMinIdleProvisioning(t *testing.T) {
 			}
 			hasToken := false
 			hasEphemeral := false
+			hasSupervised := false
 			for _, e := range config.Env {
 				if e == "RUNNER_TOKEN=reg-token-mock" {
 					hasToken = true
@@ -202,6 +204,12 @@ func TestPoolController_BootAndMinIdleProvisioning(t *testing.T) {
 				if e == "RUNNER_EPHEMERAL=1" {
 					hasEphemeral = true
 				}
+				if e == "RUNNER_SUPERVISED=1" {
+					hasSupervised = true
+				}
+			}
+			if !hasSupervised {
+				t.Errorf("expected RUNNER_SUPERVISED=1, got %v", config.Env)
 			}
 			if !hasToken {
 				t.Errorf("expected RUNNER_TOKEN injected, got %v", config.Env)
@@ -2196,5 +2204,66 @@ func TestPoolController_RenameDoesNotDisturbRunners(t *testing.T) {
 	}
 	if lastSpawnConfig.PoolName != "ci-race-renamed" || lastSpawnConfig.PoolID != 121 {
 		t.Errorf("respawn must carry new name and stable id, got name=%q id=%d", lastSpawnConfig.PoolName, lastSpawnConfig.PoolID)
+	}
+}
+
+// lockedGitProvider serializes the (unsynchronized) mock's deregistration
+// bookkeeping for tests that call it from several goroutines.
+type lockedGitProvider struct {
+	*mockGitProvider
+	mu sync.Mutex
+}
+
+func (l *lockedGitProvider) DeregisterRunner(ctx context.Context, scope provider.RegistrationScope, targetURL, runnerName string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.mockGitProvider.DeregisterRunner(ctx, scope, targetURL, runnerName)
+}
+
+// RUN-306: idle runners are stopped concurrently during a drain shutdown, so
+// N runners cost one stop, not N, against the daemon's shared budget.
+func TestPoolController_GracefulShutdown_StopsIdleRunnersInParallel(t *testing.T) {
+	const n = 4
+	repo := &mockPoolRepo{pools: []db.RunnerPool{{ID: 130, Name: "par-pool", Provider: "github", Scope: "repo", AuthProfileID: 1}}}
+	resolver := &mockGitProviderResolver{providers: map[int64]provider.GitProvider{1: &lockedGitProvider{mockGitProvider: &mockGitProvider{}}}}
+
+	var mu sync.Mutex
+	inFlight, maxInFlight := 0, 0
+	mockEngine := &orchestrator.MockContainerProvider{
+		TerminateRunnerFn: func(ctx context.Context, containerID string) error {
+			mu.Lock()
+			inFlight++
+			if inFlight > maxInFlight {
+				maxInFlight = inFlight
+			}
+			mu.Unlock()
+			time.Sleep(100 * time.Millisecond)
+			mu.Lock()
+			inFlight--
+			mu.Unlock()
+			return nil
+		},
+	}
+	reconciler := orchestrator.NewReconciler(mockEngine)
+	ctrl := orchestrator.NewPoolController(orchestrator.ControllerOptions{
+		DB: repo, ContainerEngine: mockEngine, ProviderResolver: resolver, Reconciler: reconciler,
+		ShutdownTimeout: time.Second, ShutdownPollInterval: 10 * time.Millisecond,
+	})
+	for i := 0; i < n; i++ {
+		reconciler.TrackRunner(orchestrator.RunnerStatus{
+			PoolID: 130, ID: fmt.Sprintf("idle-%d", i), Name: fmt.Sprintf("idle-%d", i),
+			PoolName: "par-pool", State: "running", SpawnedAt: time.Now().UTC(),
+		})
+	}
+
+	start := time.Now()
+	if err := ctrl.GracefulShutdown(context.Background()); err != nil {
+		t.Fatalf("GracefulShutdown failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Duration(n)*100*time.Millisecond {
+		t.Errorf("idle runners were stopped serially: took %v", elapsed)
+	}
+	if maxInFlight < 2 {
+		t.Errorf("expected concurrent stops, max in flight = %d", maxInFlight)
 	}
 }

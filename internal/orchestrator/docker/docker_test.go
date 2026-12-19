@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -527,10 +528,12 @@ func TestDockerClient_TerminateRunner(t *testing.T) {
 	var stoppedID string
 	var removedID string
 	var forceRemoved bool
+	var stopTimeout *int
 
 	mockAPI := &mockDockerAPI{
 		containerStopFn: func(ctx context.Context, containerID string, options client.ContainerStopOptions) (client.ContainerStopResult, error) {
 			stoppedID = containerID
+			stopTimeout = options.Timeout
 			return client.ContainerStopResult{}, nil
 		},
 		containerRemoveFn: func(ctx context.Context, containerID string, options client.ContainerRemoveOptions) (client.ContainerRemoveResult, error) {
@@ -550,6 +553,11 @@ func TestDockerClient_TerminateRunner(t *testing.T) {
 	}
 	if stoppedID != "cnt-to-terminate" || removedID != "cnt-to-terminate" || !forceRemoved {
 		t.Errorf("terminate failed: stopped=%q removed=%q force=%v", stoppedID, removedID, forceRemoved)
+	}
+	// RUN-306: a short SIGKILL fallback keeps a drain of idle runners inside
+	// the supervisor's own stop grace period.
+	if stopTimeout == nil || *stopTimeout != 5 {
+		t.Errorf("expected stop timeout 5s, got %v", stopTimeout)
 	}
 }
 
@@ -1247,4 +1255,33 @@ func TestDockerClient_SpawnRunner_PidsLimit(t *testing.T) {
 			t.Fatalf("expected PidsLimit unset, got %d", *(**hostCfg).PidsLimit)
 		}
 	})
+}
+
+// RUN-306: spawned runners run under docker's init so SIGTERM from a stop
+// reaches the entrypoint, and are flagged as supervisor-managed.
+func TestDockerClient_SpawnRunner_InitAndSupervisedEnv(t *testing.T) {
+	ctx := context.Background()
+	var created client.ContainerCreateOptions
+	mockAPI := &mockDockerAPI{
+		containerCreateFn: func(ctx context.Context, options client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
+			created = options
+			return client.ContainerCreateResult{ID: "c-init"}, nil
+		},
+		containerStartFn: func(ctx context.Context, id string, options client.ContainerStartOptions) (client.ContainerStartResult, error) {
+			return client.ContainerStartResult{}, nil
+		},
+	}
+	cli, err := docker.NewClient(ctx, docker.WithAPIClient(mockAPI))
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	if _, err := cli.SpawnRunner(ctx, orchestrator.RunnerConfig{PoolName: "init-pool", Token: "t"}); err != nil {
+		t.Fatalf("SpawnRunner failed: %v", err)
+	}
+	if created.HostConfig.Init == nil || !*created.HostConfig.Init {
+		t.Errorf("expected HostConfig.Init=true, got %v", created.HostConfig.Init)
+	}
+	if !slices.Contains(created.Config.Env, "RUNNER_SUPERVISED=1") {
+		t.Errorf("expected RUNNER_SUPERVISED=1 in env, got %v", created.Config.Env)
+	}
 }
