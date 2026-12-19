@@ -90,6 +90,10 @@ For providers that emit `workflow_job` webhook events, the supervisor exposes an
 3. Only the uncovered shortfall provisions a runner, subject to
    `max_concurrency`. If the global `Total Allowed Runners` limit is
    saturated, the request is queued internally until capacity is available.
+   The queue is first-in-first-out. Draining it never loses a request: one
+   enqueued while a drain is spawning (the webhook path does not wait for the
+   reconcile cycle) lands behind the requests the drain left queued, and a
+   request whose spawn failed stays queued for the next drain (RUN-330).
 
 Each booking also records the (normalized) target its job matched. The
 excess-idle drain (§3, fixed-idle pools) reads these per-target bookings and
