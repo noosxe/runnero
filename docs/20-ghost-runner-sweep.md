@@ -45,11 +45,11 @@ Every audit cycle, per pool, for each runner in the `RunnerLister` listing:
 
 Condition 5 is the substitute for a grace timestamp: GitHub's runners listing carries no registration timestamp, so freshness is tracked in-memory — a per-pool map of `name → consecutive-offline-cycle count`. A runner that reappears online, becomes tracked, or turns busy resets its counter. Counters are dropped when the name disappears from the listing (GitHub removed it or it self-deregistered).
 
-**Pool renames (RUN-333).** A runner's registration name embeds the slug of the pool name *at spawn time*, and a rename does not rename registrations already at the forge. Matching on the current name alone would leak every pre-rename ghost. The `pool_name_history` table (migration 014) therefore records each name a pool is renamed away from, in the same transaction as the rename (`UpdatePool`); rows are removed with the pool. The sweep's slug set for a pool is its current slug plus the slugs of its history names. Names carry no pool id, so a slug that is also another pool's current name or appears in another pool's history is *shared*. Runners under a shared slug are still swept when untracked (the pool's own current slug is swept at least as before RUN-333), but a runner that **any** pool tracks is never touched, so a runner still owned by the other pool is safe. Consequences:
+**Pool renames (RUN-333).** A runner's registration name embeds the slug of the pool name *at spawn time*, and a rename does not rename registrations already at the forge. Matching on the current name alone would leak every pre-rename ghost. The `pool_name_history` table (migration 014) therefore records each name a pool is renamed away from, in the same transaction as the rename (`UpdatePool`); rows are removed with the pool. The sweep's slug set for a pool is its current slug plus the slugs of its history names. Names carry no pool id, so a slug that is also another pool's current name (names that merely slugify alike, such as `Foo` and `foo!`, collide too — RUN-334; this holds even when no pool has any history) or appears in another pool's history is *shared*. Runners under a shared slug are still swept when untracked (the pool's own current slug is swept at least as before RUN-333), but a runner that **any** pool tracks is never touched, so a runner still owned by the other pool is safe. Consequences:
 
 - a pool whose new name equals another pool's old name (a new pool `ci` after `ci` was renamed to `ci2`) keeps sweeping untracked ghosts under that slug; only tracked runners are exempt, across all pools;
 - renames that happened before migration 014 are unknown, so their pre-rename ghosts are not swept (same as before RUN-333);
-- if the history cannot be read, the sweep falls back to the current slug only, which cannot match more than before;
+- if the history cannot be read, the sweep falls back to the current slug only, which cannot match more than before. The same applies when the pool list cannot be loaded. Deciding whether a slug is shared costs one pool listing per pool per cycle;
 - no runner label or runner-name change was made: the forge listing exposes neither labels nor a pool id, and the registration naming scheme stays `runnero-<slug>-<hex>`. Two runnero instances on the same org or repo with equally named pools remain indistinguishable by name (unchanged from before).
 
 ### 4.2 Placement and data flow
@@ -139,7 +139,7 @@ Wiring the API into the death paths directly would close the window faster but d
   busy and tracked runners are not; a missing or failing history keeps the
   current-name-only behaviour; shared slugs (a new name equal to another
   pool's old name) sweep untracked ghosts but never a runner any pool
-  tracks.
+  tracks; pools whose current names slugify alike (`Foo`, `foo!`) are shared even without history (RUN-334).
 - **Config surface:** `ControllerOptions.GhostSweepOfflineCycles` (default
   3) and `GhostSweepMaxDeregistrations` (default 50); non-positive values
   fall back to defaults. The only schema addition is `pool_name_history`

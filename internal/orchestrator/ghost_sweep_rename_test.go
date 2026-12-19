@@ -205,3 +205,22 @@ func TestGhostSweep_NewPoolReusingOldNameSweepsItsOwnGhosts(t *testing.T) {
 	sweepCycles(h, 6)
 	assertSwept(t, h, ghost)
 }
+
+// TestGhostSweep_CollidingCurrentSlugsWithoutHistory is the RUN-334
+// regression: pools "Foo" and "foo!" both slugify to "foo". With no history
+// rows at all, pool A must still never deregister a runner pool B tracks
+// (offline at the forge), while untracked ghosts under the slug are swept.
+func TestGhostSweep_CollidingCurrentSlugsWithoutHistory(t *testing.T) {
+	a := busySyncPool("Foo", 0, 5)
+	b := busySyncPool("foo!", 0, 5)
+	b.ID = 2
+	h := renameHarness(t, []db.RunnerPool{a, b}, nil)
+
+	ghost := ghostName("foo", "111111")
+	trackedByB := ghostName("foo", "222222")
+	h.injectRunner(b, trackedByB, true)
+	h.mockProv.remoteRunners = offlineRunners(ghost, trackedByB)
+
+	sweepCycles(h, 6)
+	assertSwept(t, h, ghost)
+}

@@ -1863,24 +1863,25 @@ type ghostSlug struct {
 // in its rename history is marked shared: the sweep still deregisters
 // untracked runners under it (as it did before RUN-333 for current names) but
 // never one that any pool tracks. Without a history reader, or without any
-// history rows, the result is just the current slug, as before RUN-333.
+// history rows, only the current names of the pools decide whether the
+// current slug is shared (RUN-334). When the history or the pools cannot be
+// loaded, the result is just the current slug, unshared, as before RUN-333.
 func (c *PoolController) ghostSweepSlugs(ctx context.Context, p db.RunnerPool) []ghostSlug {
 	current := SlugifyPoolName(p.Name)
 	legacy := []ghostSlug{{slug: current}}
-	reader, ok := c.db.(PoolNameHistoryReader)
-	if !ok {
-		return legacy
+	var history []db.ListPoolNameHistoryRow
+	if reader, ok := c.db.(PoolNameHistoryReader); ok {
+		var err error
+		history, err = reader.ListPoolNameHistory(ctx)
+		if err != nil {
+			// Fail closed to the legacy behaviour: the current slug only, which
+			// cannot match more than before. Prior-name ghosts retry next cycle.
+			c.logger.Warn("ghost sweep: loading pool name history failed", "pool", p.Name, "err", err)
+			return legacy
+		}
 	}
-	history, err := reader.ListPoolNameHistory(ctx)
-	if err != nil {
-		// Fail closed to the legacy behaviour: the current slug only, which
-		// cannot match more than before. Prior-name ghosts retry next cycle.
-		c.logger.Warn("ghost sweep: loading pool name history failed", "pool", p.Name, "err", err)
-		return legacy
-	}
-	if len(history) == 0 {
-		return legacy
-	}
+	// The pools are loaded even without history: two pools whose current
+	// names slugify alike (RUN-334) share a slug too.
 	pools, err := c.loadPools(ctx)
 	if err != nil {
 		c.logger.Warn("ghost sweep: loading pools failed", "pool", p.Name, "err", err)
