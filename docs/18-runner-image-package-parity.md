@@ -208,6 +208,45 @@ container-local `docker-sock` with the socket's host GID, the final process
 ran as `runner` with that supplementary group and read/write access to the
 socket, and the runner configuration environment survived the re-entry.
 
+### 3.8 GitHub CLI (`gh`)
+
+GitHub-hosted runners ship the GitHub CLI preinstalled, so workflow steps that
+call `gh` work there but would fail with `command not found` on `runnero`. The
+runner image installs `gh` from the official release `.deb`:
+
+- **Download and verification (downloader stage):** the
+  `gh_<version>_linux_<arch>.deb` asset is fetched from the `cli/cli` GitHub
+  release and checked against a per-architecture sha256 pinned in the
+  Dockerfile (`GH_CLI_SHA256`, one value in the amd64 branch, one in the arm64
+  branch), the same way the runner binaries are verified. A mismatch fails the
+  build.
+- **Install (final stage):** the verified `.deb` is bind-mounted (not copied, so
+  it adds no image layer) and installed with `apt-get install`, with the apt
+  lists cleaned in the same layer. No apt source or signing keyring for
+  `cli.github.com` is configured, and the install leaves no GnuPG state.
+- **Why not the apt repository:** `cli.github.com/packages` only lists the
+  latest release, so a pinned `gh=<version>` stops resolving as soon as
+  upstream ships the next version and every fresh build breaks.
+- **No credentials in the image:** `gh` is not authenticated. As on hosted
+  runners, a workflow step must supply a token itself, for example
+  `env: { GH_TOKEN: "${{ github.token }}" }`.
+- **Guard:** `tests/unit/gh_cli_test.sh` asserts the version ARG, both
+  architecture checksums, and that the checksum is verified after the download
+  and before the install.
+
+**Bumping `gh`** is manual — Dependabot has no ecosystem for this ARG (the
+runner-binary versions in the same stage are bumped the same way):
+
+1. Find the new version on <https://github.com/cli/cli/releases>.
+2. Set `ARG GH_CLI_VERSION` in the downloader stage of the `Dockerfile`.
+3. From that release's `gh_<version>_checksums.txt`, copy the sha256 of
+   `gh_<version>_linux_amd64.deb` and `gh_<version>_linux_arm64.deb` into the
+   `GH_CLI_SHA256` assignments of the matching architecture branches. Both
+   architectures must be updated; optionally cross-check with `sha256sum` on
+   the downloaded files.
+4. Run `bash tests/unit/gh_cli_test.sh`, build the image and check
+   `gh --version`.
+
 ## 4. Security Review
 
 | Concern | Assessment |
