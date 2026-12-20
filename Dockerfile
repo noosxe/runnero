@@ -25,7 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 ARG TARGETARCH
-ARG GH_RUNNER_VERSION=2.337.0
+ARG GH_RUNNER_VERSION=2.339.1
 ARG ACT_RUNNER_VERSION=0.2.11
 ARG FORGEJO_RUNNER_VERSION=6.2.2
 # GitHub CLI. To bump (docs/18 §3.8): set the new version here, then copy the
@@ -42,7 +42,7 @@ WORKDIR /build
 RUN set -ex; \
     if [ "${TARGETARCH}" = "amd64" ] || [ -z "${TARGETARCH}" ]; then \
         GH_ARCH="x64"; \
-        GH_SHA256="70920811a4f8ad4328818682bca5c6469c1c942fab52448868071d0063816613"; \
+        GH_SHA256="54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f"; \
         GITEA_ARCH="amd64"; \
         GITEA_SHA256="7a5e833793286bbfd9b59ce682bd41fc3f1c096bae1bb2a09b66ab2f6dacf90c"; \
         FORGEJO_ARCH="amd64"; \
@@ -50,7 +50,7 @@ RUN set -ex; \
         GH_CLI_SHA256="76a64c047e63e296c7dc193ec56918dd852b6da8f1dbeeab5e60eb1faed01b7f"; \
     elif [ "${TARGETARCH}" = "arm64" ]; then \
         GH_ARCH="arm64"; \
-        GH_SHA256="9b1dc70626422526e3c94767cf024896beb15da5342a3f4819bf2feac13e0393"; \
+        GH_SHA256="e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0"; \
         GITEA_ARCH="arm64"; \
         GITEA_SHA256="32207183f1fb6f28d0df1532fe326c2e4571a5fbd3d088f72f5e5593ae86bfc2"; \
         FORGEJO_ARCH="arm64"; \

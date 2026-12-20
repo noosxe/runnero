@@ -74,7 +74,7 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        - GH_RUNNER_VERSION=2.337.0
+        - GH_RUNNER_VERSION=2.339.1
     # :local matches `make build-image-runner` (see supervisor note above)
     image: ghcr.io/noosxe/runnero:local
     container_name: runnero
