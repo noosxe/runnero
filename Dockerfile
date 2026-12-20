@@ -28,6 +28,13 @@ ARG TARGETARCH
 ARG GH_RUNNER_VERSION=2.337.0
 ARG ACT_RUNNER_VERSION=0.2.11
 ARG FORGEJO_RUNNER_VERSION=6.2.2
+# GitHub CLI. To bump (docs/18 §3.8): set the new version here, then copy the
+# two `gh_<version>_linux_{amd64,arm64}.deb` hashes from the release's
+# `gh_<version>_checksums.txt` into GH_CLI_SHA256 in BOTH architecture branches
+# below (and ideally cross-check them with sha256sum on the downloaded
+# files). Dependabot does not track this ARG; the runner versions above are
+# likewise bumped by hand with their hashes.
+ARG GH_CLI_VERSION=2.108.0
 
 WORKDIR /build
 
@@ -40,6 +47,7 @@ RUN set -ex; \
         GITEA_SHA256="7a5e833793286bbfd9b59ce682bd41fc3f1c096bae1bb2a09b66ab2f6dacf90c"; \
         FORGEJO_ARCH="amd64"; \
         FORGEJO_SHA256="b35e79d1bbe71df51eaef2e5b436572c77258bc5d271992fd786f6148294637f"; \
+        GH_CLI_SHA256="76a64c047e63e296c7dc193ec56918dd852b6da8f1dbeeab5e60eb1faed01b7f"; \
     elif [ "${TARGETARCH}" = "arm64" ]; then \
         GH_ARCH="arm64"; \
         GH_SHA256="9b1dc70626422526e3c94767cf024896beb15da5342a3f4819bf2feac13e0393"; \
@@ -47,6 +55,7 @@ RUN set -ex; \
         GITEA_SHA256="32207183f1fb6f28d0df1532fe326c2e4571a5fbd3d088f72f5e5593ae86bfc2"; \
         FORGEJO_ARCH="arm64"; \
         FORGEJO_SHA256="c6f6738b57be1608a645d3a201cf37840703f56dcda43abc5d802564c47d8bb4"; \
+        GH_CLI_SHA256="dc79baf37de1cd59e48ea51176ab2e2f86822da14fc1f7aec7a9c5f6792843ac"; \
     else \
         echo "ERROR: Unsupported Target Architecture: ${TARGETARCH}" >&2; exit 1; \
     fi; \
@@ -63,7 +72,10 @@ RUN set -ex; \
     # 3. Forgejo forgejo-runner \
     curl -o /build/bin/forgejo-runner -L "https://code.forgejo.org/forgejo/runner/releases/download/v${FORGEJO_RUNNER_VERSION}/forgejo-runner-${FORGEJO_RUNNER_VERSION}-linux-${FORGEJO_ARCH}"; \
     echo "${FORGEJO_SHA256}  /build/bin/forgejo-runner" | sha256sum -c -; \
-    chmod +x /build/bin/forgejo-runner
+    chmod +x /build/bin/forgejo-runner; \
+    # 4. GitHub CLI (.deb, installed in the final stage) \
+    curl -fsSL -o /build/gh.deb "https://github.com/cli/cli/releases/download/v${GH_CLI_VERSION}/gh_${GH_CLI_VERSION}_linux_${TARGETARCH:-amd64}.deb"; \
+    echo "${GH_CLI_SHA256}  /build/gh.deb" | sha256sum -c -
 
 # ------------------------------------------------------------------------------
 # Stage 2: Final Runtime Image
@@ -116,6 +128,17 @@ RUN mkdir -p /etc/apt/keyrings \
     docker-ce-cli \
     docker-buildx-plugin \
     docker-compose-plugin \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install the GitHub CLI (gh), preinstalled on GitHub-hosted runners. The .deb
+# is downloaded and sha256-verified in the downloader stage (the apt repository
+# at cli.github.com only ever lists the latest release, so a pinned apt version
+# would stop resolving on the next upstream release). It is bind-mounted rather
+# than copied, so it never lands in an image layer. gh is not authenticated and
+# no token is baked in: workflows supply GH_TOKEN themselves.
+RUN --mount=type=bind,from=downloader,source=/build/gh.deb,target=/tmp/gh.deb \
+    apt-get update && apt-get install -y --no-install-recommends /tmp/gh.deb \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
