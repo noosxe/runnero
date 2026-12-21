@@ -247,6 +247,55 @@ runner-binary versions in the same stage are bumped the same way):
 4. Run `bash tests/unit/gh_cli_test.sh`, build the image and check
    `gh --version`.
 
+### 3.9 Stopping a runner that has a job (RUN-319)
+
+Line references are to `actions/runner` v2.339.1, under `src/`.
+
+**What the agent does on the stop signal.** `run.sh` turns `TERM` into
+`SIGINT` for the process group of the agent (`Misc/layoutroot/run.sh:36`), so
+the listener, the worker and the processes of the running step all receive it.
+The listener shuts down (`Runner.Listener/Runner.cs:359-388`), cancels the job
+and waits for the worker to exit
+(`Runner.Listener/JobDispatcher.cs:206-250`), telling it that the runner is
+shutting down (`JobDispatcher.cs:628-640`). The worker ignores the `SIGINT`
+itself (`Runner.Common/Terminal.cs:40-43`) and acts on that message
+(`Runner.Worker/Worker.cs:127-129`):
+
+- the running step is cancelled: `SIGINT`, after 7.5s `SIGTERM`, after another
+  2.5s the process tree is killed (`Runner.Sdk/ProcessInvoker.cs:32-33`,
+  `443-465`);
+- **all remaining steps are skipped, `if: always()` and post steps included**
+  (`Runner.Worker/StepsRunner.cs:205-208`);
+- the job gets the error annotation "The runner has received a shutdown
+  signal" (`Runner.Worker/JobRunner.cs:125-143`) and concludes as **failed**,
+  not cancelled (`StepsRunner.cs:152-154`);
+- the worker uploads the logs and reports completion, retrying a failed report
+  up to 5 times, 5s apart (`Runner.Worker/JobRunner.cs:295-357`).
+
+The listener then deletes its session (`Runner.cs:878-890`) and exits. On this
+path it has no timeout of its own for the worker: `ShutdownAsync` cancels
+without arming the kill timer (`JobDispatcher.cs:243-250`, compare
+`1269-1286`).
+
+**Timeouts.** A step that honours `SIGINT` ends at once, and the report takes a
+few seconds; a step that ignores both signals takes 10s before it is killed.
+The entrypoint therefore waits up to 25s for a runner with a job, and the
+container stop timeout is 30s, leaving room for a standalone runner's removal
+call. An idle runner keeps the 4s cap (RUN-306). A job that is not reported in
+time is killed with the container, and GitHub fails it once it loses contact
+with the runner, as for any killed runner.
+
+| Stop path | Stop timeout |
+|---|---|
+| Supervisor stop: idle drain, recycle, manual termination, lifetime limit, pool deletion, drain shutdown | 30s (`orchestrator.RunnerStopTimeout`) |
+| `docker stop`, Docker daemon shutdown, host reboot | the container's `StopTimeout`, 30s. The daemon raises its own shutdown timeout to the longest container timeout plus 5s |
+| Standalone Compose service | `stop_grace_period: 30s` |
+| Plain `docker run` without `--stop-timeout` | Docker's default 10s: an idle runner is unaffected, a job may be cut off |
+
+A host shutdown therefore takes as long as cancelling the running jobs: a few
+seconds as a rule, 25s at most. Gitea and Forgejo agents have no
+`Runner.Worker` process and keep the 4s cap.
+
 ## 4. Security Review
 
 | Concern | Assessment |

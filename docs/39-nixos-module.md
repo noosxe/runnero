@@ -196,8 +196,8 @@ restores of `/var/lib/runnero` simple.
   daemon bounds its own shutdown at 10 s (`daemonShutdownTimeout` in
   `cmd/runnero-supervisor/daemon.go`), and 30 s leaves margin before systemd
   escalates to SIGKILL. With `settings.shutdown-mode = "drain"` it becomes
-  `"6min"`: the default 300 s `shutdown_timeout_seconds` plus the 10 s
-  budget, with margin (docs/03 §7). Both are `mkDefault`. An operator who
+  `"6min"`: the default 300 s `shutdown_timeout_seconds` plus 40 s for the
+  final runner stops and the HTTP stop, with margin (docs/03 §7). Both are `mkDefault`. An operator who
   raises `shutdown_timeout_seconds` raises `TimeoutStopSec` with it.
 - `KillMode` stays the default `control-group`. That is safe because runner
   containers are children of the Docker engine and live in Docker's cgroups,

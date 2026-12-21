@@ -12,7 +12,7 @@ services:
     restart: unless-stopped
     # docker stop SIGKILLs after this long. 30s covers the default detach
     # shutdown (10s daemon budget); with SUPERVISOR_SHUTDOWN_MODE=drain use
-    # at least 6m: shutdown_timeout_seconds (300s) + 10s (docs/03 §7).
+    # at least 6m: shutdown_timeout_seconds (300s) + 40s (docs/03 §7).
     stop_grace_period: ${SUPERVISOR_STOP_GRACE_PERIOD:-30s}
     ports:
       - "${SUPERVISOR_PORT:-8090}:8090"
@@ -80,6 +80,9 @@ services:
     container_name: runnero
     init: true
     restart: unless-stopped
+    # Time to cancel and report a running job; an idle runner stops in 1-2s
+    # (docs/18 §3.9).
+    stop_grace_period: 30s
     environment:
       - GITHUB_REPOSITORY_URL=${GITHUB_REPOSITORY_URL:-}
       - RUNNER_TOKEN=${RUNNER_TOKEN:-}

@@ -223,8 +223,9 @@ in
         # Detach (the default) bounds its own shutdown at 10s
         # (daemonShutdownTimeout); runner containers live in Docker's cgroups,
         # not this unit's, so stopping the unit never kills them. Drain waits
-        # for busy runners up to shutdown_timeout_seconds (default 300s) plus
-        # the same 10s: raise this if you raise that setting (docs/39 §3.4).
+        # for busy runners up to shutdown_timeout_seconds (default 300s), then
+        # up to 30s to stop those still busy and the same 10s: raise this if
+        # you raise that setting (docs/39 §3.4).
         TimeoutStopSec = lib.mkDefault (if cfg.settings.shutdown-mode == "drain" then "6min" else "30s");
 
         AmbientCapabilities = lib.optional privilegedPort "CAP_NET_BIND_SERVICE";
