@@ -149,7 +149,7 @@ function ShellMain() {
           {/* Active / Idle Runners Counter. Hidden below sm: with the sidebar
               trigger, breadcrumb and theme switcher it is wider than a 360px
               viewport, which widened the whole page (RUN-328). */}
-          <div className="hidden items-center gap-2 sm:flex text-xs text-muted-foreground">
+          <div className="hidden items-center gap-2 text-xs text-muted-foreground sm:flex">
             <span className="hidden font-medium text-foreground sm:inline">Runners:</span>
             <Badge variant="secondary" className="h-auto gap-1 py-1">
               <Activity className="text-success" />
