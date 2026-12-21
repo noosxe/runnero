@@ -790,7 +790,7 @@ export function PoolWizardModal({
         if (!open) onClose();
       }}
     >
-      <DialogContent className="max-h-[calc(100dvh-2rem)] gap-4 overflow-y-auto p-6 text-xs sm:max-w-2xl">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] gap-4 overflow-y-auto p-6 text-xs sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
             <Server className="size-5 text-link" />
@@ -921,7 +921,7 @@ export function PoolWizardModal({
                 </div>
               </Field>
             </FieldGroup>
-            <div className="flex justify-end gap-2 pt-4 border-t border-border/60 ">
+            <div className="flex flex-wrap justify-end gap-2 pt-4 border-t border-border/60 ">
               <Button variant="outline" onClick={onClose}>
                 Cancel
               </Button>
@@ -1215,7 +1215,7 @@ export function PoolWizardModal({
                   })}
               </div>
             </FieldGroup>
-            <div className="flex justify-between items-center pt-4 border-t border-border/60 ">
+            <div className="flex flex-wrap justify-between items-center gap-2 pt-4 border-t border-border/60 ">
               <Button variant="outline" onClick={() => setCurrentStep(1)}>
                 <ChevronLeft data-icon="inline-start" />
                 <span>Back</span>
@@ -1503,7 +1503,7 @@ export function PoolWizardModal({
                 )}
               </div>
             </FieldGroup>
-            <div className="flex justify-between items-center pt-4 border-t border-border/60 ">
+            <div className="flex flex-wrap justify-between items-center gap-2 pt-4 border-t border-border/60 ">
               <Button variant="outline" onClick={() => setCurrentStep(2)}>
                 <ChevronLeft data-icon="inline-start" />
                 <span>Back</span>
@@ -1649,7 +1649,7 @@ export function PoolWizardModal({
               </div>
             </div>
 
-            <div className="flex justify-between items-center pt-4 border-t border-border/60 ">
+            <div className="flex flex-wrap justify-between items-center gap-2 pt-4 border-t border-border/60 ">
               <Button variant="outline" onClick={() => setCurrentStep(3)}>
                 <ChevronLeft data-icon="inline-start" />
                 <span>Back</span>
