@@ -203,16 +203,27 @@ Forgejo does not support `workflow_job` webhooks. For Forgejo pools, the existin
 
 **Demand-directed placement & startup grace (RUN-151, RUN-156):** polling computes the deficit **per target** — `max(0, queued_target − idle_target)` — instead of pool-wide, so queued demand on one repo is neither masked by idle runners registered elsewhere nor served by round-robin misplacement: deficit spawns are directed at the target holding the queued jobs (falls back to round-robin only for plain min-idle replenishment with no demand signal). On the drain side, fixed-idle pools (`min_idle > 0`) now spare on-demand runners during the same startup grace period the scale-to-zero branch uses (RUN-71): a reconcile tick landing between a demand spawn and the runner's first job pickup no longer deregisters it as "excess idle". Stale on-demand runners past the grace period, and all standby runners, drain as before.
 
-**Provider busy-veto on idle drains (RUN-182):** idle drain decisions are only as good as the local busy classification, which can be stale in one specific window — a supervisor restart closes in-flight job rows during startup recovery, so a runner that is **mid-job on the forge** briefly looks idle, and the first reconcile tick's scale-down (excess-idle, scale-to-zero, or max-concurrency prune) could deregister and terminate it. To make restarts safe, the provider gets the final word: every idle-drain deregistration is checked, and a `422 "currently running a job"` refusal — surfaced by the GitHub provider as `provider.ErrRunnerBusy` — **vetoes the termination**. The vetoed runner is kept alive and locally re-marked busy (with a job-history transition row, docs/21), so classification converges on the next sync and the runner finishes its job; remaining excess is drained from other, non-vetoed candidates. Among failures of the deregistration call itself, only the typed busy error vetoes: any other one keeps the legacy best-effort termination, with the ghost sweep (docs/20) reconciling the orphaned registration. Shutdown, pool-deletion, and hung-runner paths are explicitly exempt — those are destructive by contract and stay best-effort.
+**Provider busy-veto on idle drains (RUN-182):** idle drain decisions are only as good as the local busy classification, which can be stale in one specific window — a supervisor restart closes in-flight job rows during startup recovery, so a runner that is **mid-job on the forge** briefly looks idle, and the first reconcile tick's scale-down (excess-idle, scale-to-zero, or max-concurrency prune) could deregister and terminate it. To make restarts safe, the provider gets the final word: every idle-drain deregistration is checked, and a `422 "currently running a job"` refusal — surfaced by the GitHub provider as `provider.ErrRunnerBusy` — **vetoes the termination**. The vetoed runner is kept alive and locally re-marked busy (with a job-history transition row, docs/21), so classification converges on the next sync and the runner finishes its job; remaining excess is drained from other, non-vetoed candidates. Shutdown, pool-deletion, manual-termination and hung-runner paths are exempt — those are destructive by contract and terminate whatever deregistration does.
 
-**Skipped deregistration (RUN-323):** the veto only works if the provider is asked, so a deregistration that never reaches it is treated by cause, and every such skip is logged at WARN with the reason, the runner and the pool:
+**Failed or skipped deregistration (RUN-323):** the veto only works if the provider answers, so a discretionary idle removal (excess idle, scale-to-zero, max-concurrency prune, idle recycle) goes ahead only when the registration is confirmed gone or deregistration can never succeed. Every skip and failure is logged at WARN with the reason, the runner and the pool:
 
-| Cause | Discretionary idle removal (excess idle, scale-to-zero, max-concurrency prune, idle recycle) | Removal that must complete (shutdown, pool deletion) |
+| Outcome | Discretionary idle removal | Removal that must complete (shutdown, pool deletion) |
 |---|---|---|
-| Loading pools, resolving the provider (auth profile) or listing pool targets failed — possibly transient | Runner is **kept**; a later reconcile cycle tries again | Terminated; the error is recorded as `dereg_error` in the removal record |
-| No provider resolver, pool gone, or provider without `RunnerDeregistrar` — can never succeed | Terminated | Terminated |
+| Registration deleted, or already absent | Terminated | Terminated |
+| Busy veto | **Kept** and re-marked busy | Terminated |
+| Never asked: loading pools, resolving the provider (auth profile) or listing pool targets failed | **Kept**, retried later | Terminated, `dereg_error` recorded |
+| Call failed and may work later: 5xx, timeout, cancellation, rate limit, `401`, `403`, any other status | **Kept**, retried later | Terminated, `dereg_error` recorded |
+| Call can never succeed (`provider.ErrDeregistrationImpossible`) | Terminated, `dereg_error` recorded | Terminated, `dereg_error` recorded |
+| Does not apply: no provider resolver, pool gone, provider without `RunnerDeregistrar` | Terminated | Terminated |
 
-A kept runner stays idle and tracked: it holds its capacity slot and can still take a job. Manual termination and the lifetime limit never deregister first, so neither is affected.
+The GitHub provider treats as never able to succeed: a target URL or scope that cannot name a runners endpoint, an App that is not installed for the target (every installation lookup returns `404`), and a `404` on the runners listing (the repository or organization is gone, or hidden from the credential). `401` and `403` are not in the set: credentials, permissions, suspensions and rate limits can all be fixed later.
+
+A kept runner stays idle and tracked: it holds its capacity slot, counts as a standby and can still take a job. So that an outage costs neither a request per runner per cycle nor a long stay under the provisioning lock:
+
+- after a failure, the target is left alone for 1 minute and the failed runner for 2, so the next attempt tries a different runner and one runner's own failure cannot starve the rest;
+- runners left alone are not attempted and produce no log lines;
+- one discretionary deregistration is bounded at 30 seconds, rate-limit backoffs included.
+
 Both scaling paths converge into the same Target Pool Replenisher and Quota Saturation logic described in Section 4.
 
 ## 3c. Pool Deletion & Graceful Drain (docs/25, RUN-127)

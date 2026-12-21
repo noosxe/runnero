@@ -129,35 +129,6 @@ func TestScaleToZeroDrain_VetoPreservesBusyRunner(t *testing.T) {
 	}
 }
 
-// TestExcessIdleDrain_GenericDeregisterErrorKeepsLegacyTermination locks the
-// boundary of the veto: only ErrRunnerBusy preserves a runner; any other
-// deregistration failure keeps the legacy best-effort termination (the ghost
-// sweep reconciles the orphaned registration afterwards, docs/20 §4).
-func TestExcessIdleDrain_GenericDeregisterErrorKeepsLegacyTermination(t *testing.T) {
-	ctx := context.Background()
-
-	ctrl, engine, _, gitProv := newVetoHarness(t, 1, vetoFleet())
-	gitProv.deregErrByName = map[string]error{
-		"runnero-veto-pool-a": fmt.Errorf("failed to delete registered runner %q (status 403): forbidden", "runnero-veto-pool-a"),
-	}
-
-	gitProv.deregErrByName = map[string]error{
-		"runnero-veto-pool-a": fmt.Errorf("failed to delete registered runner %q (status 403): forbidden", "runnero-veto-pool-a"),
-	}
-
-	if err := ctrl.Boot(ctx); err != nil {
-		t.Fatalf("ctrl.Boot failed: %v", err)
-	}
-
-	terminated := terminatedIDSet(engine)
-	if !terminated["r-a"] || !terminated["r-b"] {
-		t.Fatalf("generic deregister errors must not veto the drain (legacy behavior), terminated=%v", terminated)
-	}
-	if terminated["r-c"] {
-		t.Fatal("excess is 2: the third runner must be spared once excess is satisfied")
-	}
-}
-
 // TestRecycleIdleRunners_VetoPreservesBusyRunner verifies the recycle path
 // (docs/22 §6.2) also respects the provider veto: a runner whose local idle
 // state is stale is preserved and re-marked busy instead of being recycled.

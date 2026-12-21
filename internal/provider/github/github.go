@@ -458,20 +458,28 @@ func (c *Client) RunnerLatestJobs(ctx context.Context, scope provider.Registrati
 // registration flow already uses. A name absent from the listing and a 404 on
 // delete both count as success — the ghost sweep re-runs every cycle and must
 // tolerate a forge that removed the registration concurrently.
+//
+// Errors that no retry can fix wrap provider.ErrDeregistrationImpossible: an
+// unusable target URL or scope, an App that is not installed for the target, and
+// a 404 on the runners listing (the target is gone or hidden from the
+// credential). Anything else, 401 and 403 included, may be fixed later.
 func (c *Client) DeregisterRunner(ctx context.Context, scope provider.RegistrationScope, targetURL, runnerName string) error {
 	owner, repo, err := parseTargetURL(targetURL)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", provider.ErrDeregistrationImpossible, err)
 	}
 
 	authToken, err := c.getAuthBearerToken(ctx, owner, repo)
+	if errors.Is(err, ErrInstallationNotFound) {
+		return fmt.Errorf("%w: %w", provider.ErrDeregistrationImpossible, err)
+	}
 	if err != nil {
 		return err
 	}
 
 	endpoint, err := runnersEndpoint(c.baseURL, scope, owner, repo)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", provider.ErrDeregistrationImpossible, err)
 	}
 
 	const perPage = 100
@@ -497,7 +505,11 @@ func (c *Client) DeregisterRunner(ctx context.Context, scope provider.Registrati
 		if resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
-			return fmt.Errorf("failed to list registered runners (status %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			listErr := fmt.Errorf("failed to list registered runners (status %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			if resp.StatusCode == http.StatusNotFound {
+				return fmt.Errorf("%w: %w", provider.ErrDeregistrationImpossible, listErr)
+			}
+			return listErr
 		}
 
 		var listResp struct {
