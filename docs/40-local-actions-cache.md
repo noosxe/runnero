@@ -357,6 +357,13 @@ for one hour, then two, up to 24. A job can use this to turn off the cache of
 its own pool. That is the better outcome: without the limit, it could disturb
 the logs of the pool's other jobs again and again.
 
+An admin can end a pause early with **Retry now** on the Cache tab (§9.5). It
+clears the pause, the backoff and the failure count of that pool, and the next
+reconcile, which it triggers, starts a container under the usual checks. If the
+container keeps failing, the pool is paused again, beginning with one hour.
+Nothing is deleted. Without this action, only a restart of the supervisor would
+end a pause, or turning the cache off and on, which deletes it.
+
 **What a gap costs.** The runner treats uploads to the results service as best
 effort
 ([`JobServerQueue.cs`](https://github.com/actions/runner/blob/v2.339.1/src/Runner.Common/JobServerQueue.cs)):
@@ -436,7 +443,8 @@ in §9.5, whatever is running. For a paused pool, containers that are left are
 removed, the volume stays, and nothing starts until the pause ends. Every start
 of a container also waits for the backoff of the last failure, and a failed
 check counts as a failure. Both timers are kept in memory, so a restart of the
-supervisor clears them.
+supervisor clears them. After it, the Cache tab shows no "paused until" time but
+the state of the new attempt.
 
 | Found | Action |
 | :--- | :--- |
@@ -877,7 +885,7 @@ The attacker is a job with root in its own container.
 | Fill the disk or use up inodes | Bounded per upload, repository and pool, plus free-space and free-inode floors (§9.2) |
 | Exhaust connections or memory | Limits per client address, bounded buffers, container memory and PID limits |
 | Provoke failures so that the container is restarted all the time | Liveness does not depend on load or disk; the flap limit bypasses the pool (§5.5) |
-| Use the flap limit to turn off the cache of its own pool | Possible for up to 24 h at a time. Jobs use GitHub's cache; the Cache tab shows the reason |
+| Use the flap limit to turn off the cache of its own pool | Possible for up to 24 h at a time. Jobs use GitHub's cache; the Cache tab shows the reason, and an admin can end the pause early |
 | Use up the rate limit of the pool's credential with unknown repository IDs | One lookup per ID, remembered rejections and a fixed budget (§8.1) |
 | Use the cache container as a gateway to other networks | IP forwarding is off (§5.2) |
 | Attack the supervisor through statistics or cache keys | Strict decoding, size limits, plain-text rendering (§5.7) |
@@ -948,8 +956,8 @@ Structured logs on stdout, collected by Docker:
   and ref, query strings, request or response bodies, key material. The
   leakage tests (docs/05 §5) are extended to the CA key and to this log.
 
-Enabling, disabling, changing limits, purging and rotating the CA write entries
-to `audit_logs`.
+Enabling, disabling, changing limits, purging, rotating the CA and ending a pause
+early write entries to `audit_logs`.
 
 ## 9. Storage and configuration
 
@@ -1060,9 +1068,9 @@ container ID, §5.5).
 
 ### 9.5 API and UI
 
-New RPCs: `GetPoolCacheStatus` (viewer), `PurgePoolCache` and
-`RotatePoolCacheCA` (admin). The `Pool` message gains the two fields. Statistics
-come from `cache-proxy stats` during the reconcile cycle.
+New RPCs: `GetPoolCacheStatus` (viewer), `PurgePoolCache`, `RotatePoolCacheCA`
+and `RetryPoolCache` (admin). The `Pool` message gains the two fields.
+Statistics come from `cache-proxy stats` during the reconcile cycle.
 
 **An omitted field never turns the cache off.** `UpdatePool` replaces the whole
 pool (docs/22 §5.1), and a plain proto3 `bool` cannot tell "off" from "not
@@ -1112,8 +1120,12 @@ cache and its CA by accident. So:
   size and last use. It has loading, starting and empty states. While the cache
   is off, the tab is disabled with a hint, like the Renovate tab. Admins can
   purge the pool, one repository or one entry, and rotate the CA. These actions
-  ask for confirmation and name the effect. Viewers see the same data without
-  them (docs/35).
+  ask for confirmation and name the effect. While the pool is paused by the flap
+  limit, the tab shows when the next attempt is due, and admins get a **Retry
+  now** button (§5.5). It needs no confirmation because it deletes nothing. The
+  audit log records who used it. `RetryPoolCache` is refused when the cache is
+  off and changes nothing when there is no pause or backoff. Viewers see the
+  same data without any of these actions (docs/35).
 - **Settings, Global Constraints:** default pool size, repository size and
   retention, and a list of all pools with their cache state and usage.
 - **"No cache traffic" hint:** shown when a healthy cache saw no request to the
@@ -1163,11 +1175,11 @@ label.
 | Level | Covers |
 | :--- | :--- |
 | Unit | Matching order, scopes and permission bits, token checks with a test key set (wrong issuer or audience, expired, `none` and HS256, missing or unknown `kid`, a key without `use=sig`, missing or malformed `ac`, a repository outside the pool, **an OIDC ID token**), capabilities, quotas and eviction, block IDs with path parts, repeated blocks, crash recovery and hostile content of the volume (changed schema, triggers, oversized files, damaged write-ahead log, wrong block sizes, time limit reached), CA constraints **including IP addresses**, signing requests with extra names, exact routing, no added headers, log redaction. Fuzz tests for the block list, range headers, Twirp bodies and control answers |
-| Orchestrator, mocked Docker API | Spawn with and without the link for each condition in §5.4, the pool network's creation, exhaustion, repair and removal, enabling and disabling in quick succession, repository lookups (budget per credential, both kinds of rejection, owner check, several organizations, a recreated repository, a refresh with 500 repositories, purge), the CA probe, attach only when healthy, kill, flap limit, the order of the handover, including an old container that does not answer (the volume is opened only after the engine reports it stopped), a supervisor stop after every single step of it and of a first start, every row of the recovery table, also with the cache off, paused and in backoff (no start), and that no run ever has two holders, adoption after a restart, ownership rules, turning the cache off and on with a runner alive, image cleanup, no new API calls while no pool uses the cache |
+| Orchestrator, mocked Docker API | Spawn with and without the link for each condition in §5.4, the pool network's creation, exhaustion, repair and removal, enabling and disabling in quick succession, repository lookups (budget per credential, both kinds of rejection, owner check, several organizations, a recreated repository, a refresh with 500 repositories, purge), the CA probe, attach only when healthy, kill, flap limit, the order of the handover, including an old container that does not answer (the volume is opened only after the engine reports it stopped), a supervisor stop after every single step of it and of a first start, every row of the recovery table, also with the cache off, paused and in backoff (no start), an early retry, and that no run ever has two holders, adoption after a restart, ownership rules, turning the cache off and on with a runner alive, image cleanup, no new API calls while no pool uses the cache |
 | Server and import | `UpdatePool` and YAML without the cache fields leave the cache on; only a stored change from on to off deletes |
 | Entrypoint, `make test-scripts` | CA installation, the probe, an existing `NODE_EXTRA_CA_CERTS`, no-op without the variable, exit before registration on rejection, no exit on a connection error |
 | Integration, real Docker, new `make test-cache` | The real runner image, the `cache-proxy` binary and a fake results host. Runs the unmodified `@actions/cache` for save, restore, miss and restore keys, the runner's connection check for .NET trust, a WebSocket through the proxy, the failure table in §7.3, including a frozen container, a replacement under constant log traffic without a failed request, blob requests during the handover, no route between two pools or through the cache container, and memory and liveness under full load |
-| E2E, Playwright | Toggle, deletion text in the Review step, a form opened before the cache was turned on and saved afterwards (the cache stays on), Cache tab, purge and viewer restrictions against the mock Docker engine, which gains the exec, volume, image-load and network calls. It cannot test DNS or TLS, which is why the integration level exists |
+| E2E, Playwright | Toggle, deletion text in the Review step, a form opened before the cache was turned on and saved afterwards (the cache stays on), Cache tab, purge, retry and viewer restrictions against the mock Docker engine, which gains the exec, volume, image-load and network calls. It cannot test DNS or TLS, which is why the integration level exists |
 | NixOS VM test | Image load from the packaged binary, the container reaching the attached state offline, and the "no route" test again, with the host firewall on and once with nftables, because Docker's isolation depends on the firewall backend |
 
 **Simulating GitHub.** The fake results host implements the passthrough side:
