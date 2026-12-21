@@ -147,6 +147,8 @@ The authenticated layout (`_authenticated.tsx`) consists of a fixed sidebar navi
 +---------------------------------+-------------------------------------------------------------+
 ```
 
+Below the `sm` breakpoint (640px) the runner counter collapses to the bare counts (e.g. `3/5`, active/idle) with an `sr-only` label ("Runners: 3 active, 5 idle"), so the header fits a 360px viewport; from `sm` up it shows the full "Runners: N active / N idle" label.
+
 ### 3.1 Sidebar Navigation Spec
 - **Collapsible**: Toggles between expanded (240px) and icon-only rail (64px) on desktop; full drawer on mobile.
 - **Active State**: High-contrast indicator with tinted accent background (`bg-blue-500/10 text-blue-600 dark:text-blue-400 font-semibold`).

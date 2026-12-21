@@ -146,16 +146,23 @@ function ShellMain() {
             </span>
           </Badge>
 
-          {/* Active / Idle Runners Counter. Hidden below sm: with the sidebar
-              trigger, breadcrumb and theme switcher it is wider than a 360px
-              viewport, which widened the whole page (RUN-328). */}
-          <div className="hidden items-center gap-2 text-xs text-muted-foreground sm:flex">
+          {/* Active / Idle Runners Counter. Below sm only the counts are shown
+              ("3/5"): the full label plus the sidebar trigger, breadcrumb and
+              theme switcher is wider than a 360px viewport, which widened the
+              whole page (RUN-328). The sr-only text keeps the meaning. */}
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <span className="hidden font-medium text-foreground sm:inline">Runners:</span>
             <Badge variant="secondary" className="h-auto gap-1 py-1">
-              <Activity className="text-success" />
-              <span>{activeRunners} active</span>
-              <span className="text-muted-foreground">/</span>
-              <span>{idleRunners} idle</span>
+              <Activity className="hidden text-success sm:block" />
+              <span className="sr-only sm:hidden">
+                Runners: {activeRunners} active, {idleRunners} idle
+              </span>
+              <span aria-hidden="true" className="sm:hidden">
+                {activeRunners}/{idleRunners}
+              </span>
+              <span className="hidden sm:inline">{activeRunners} active</span>
+              <span className="hidden text-muted-foreground sm:inline">/</span>
+              <span className="hidden sm:inline">{idleRunners} idle</span>
             </Badge>
           </div>
 
