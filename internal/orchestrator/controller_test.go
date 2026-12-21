@@ -2268,67 +2268,95 @@ func TestPoolController_GracefulShutdown_StopsIdleRunnersInParallel(t *testing.T
 	}
 }
 
-// RUN-335: the force pass stops remaining busy runners concurrently (bounded)
-// and still terminates and untracks every one of them.
-func TestPoolController_GracefulShutdown_ForcePassStopsBusyRunnersInParallel(t *testing.T) {
-	const n = 20
-	repo := &mockPoolRepo{pools: []db.RunnerPool{{ID: 131, Name: "force-pool", Provider: "github", Scope: "repo", AuthProfileID: 1}}}
+// shutdownStopHarness builds a controller whose TerminateRunner signals on
+// started and blocks until release is closed.
+func shutdownStopHarness(t *testing.T, poolID int64, name string, n int, busy bool, drain time.Duration) (*orchestrator.PoolController, chan string, chan struct{}, *sync.Map) {
+	t.Helper()
+	repo := &mockPoolRepo{pools: []db.RunnerPool{{ID: poolID, Name: name, Provider: "github", Scope: "repo", AuthProfileID: 1}}}
 	resolver := &mockGitProviderResolver{providers: map[int64]provider.GitProvider{1: &lockedGitProvider{mockGitProvider: &mockGitProvider{}}}}
-
-	var mu sync.Mutex
-	inFlight, maxInFlight := 0, 0
-	terminated := map[string]bool{}
+	started := make(chan string, n)
+	release := make(chan struct{})
+	done := &sync.Map{}
 	mockEngine := &orchestrator.MockContainerProvider{
-		TerminateRunnerFn: func(ctx context.Context, containerID string) error {
-			mu.Lock()
-			inFlight++
-			if inFlight > maxInFlight {
-				maxInFlight = inFlight
-			}
-			mu.Unlock()
-			time.Sleep(100 * time.Millisecond)
-			mu.Lock()
-			inFlight--
-			terminated[containerID] = true
-			mu.Unlock()
+		TerminateRunnerFn: func(ctx context.Context, id string) error {
+			started <- id
+			<-release
+			done.Store(id, true)
 			return nil
 		},
 	}
 	reconciler := orchestrator.NewReconciler(mockEngine)
 	ctrl := orchestrator.NewPoolController(orchestrator.ControllerOptions{
 		DB: repo, ContainerEngine: mockEngine, ProviderResolver: resolver, Reconciler: reconciler,
-		ShutdownTimeout: 30 * time.Millisecond, ShutdownPollInterval: 5 * time.Millisecond,
+		ShutdownTimeout: drain, ShutdownPollInterval: 5 * time.Millisecond,
 	})
-	var busy []orchestrator.RunnerStatus
+	var all []orchestrator.RunnerStatus
 	for i := 0; i < n; i++ {
 		r := orchestrator.RunnerStatus{
-			PoolID: 131, ID: fmt.Sprintf("busy-%d", i), Name: fmt.Sprintf("busy-%d", i),
-			PoolName: "force-pool", State: "running", IsBusy: true, SpawnedAt: time.Now().UTC(),
+			PoolID: poolID, ID: fmt.Sprintf("%s-%d", name, i), Name: fmt.Sprintf("%s-%d", name, i),
+			PoolName: name, State: "running", IsBusy: busy, SpawnedAt: time.Now().UTC(),
 		}
-		busy = append(busy, r)
+		all = append(all, r)
 		reconciler.TrackRunner(r)
 	}
-	mockEngine.AuditRunnersFn = func(ctx context.Context) ([]orchestrator.RunnerStatus, error) {
-		return busy, nil
-	}
+	mockEngine.AuditRunnersFn = func(ctx context.Context) ([]orchestrator.RunnerStatus, error) { return all, nil }
+	return ctrl, started, release, done
+}
 
-	start := time.Now()
-	if err := ctrl.GracefulShutdown(context.Background()); err != nil {
+func awaitStarts(t *testing.T, started chan string, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d of %d stops started", i, n)
+		}
+	}
+}
+
+// RUN-335: the force pass stops every remaining busy runner at once (no
+// bound), so it fits the post-drain shutdown headroom.
+func TestPoolController_GracefulShutdown_ForcePassStopsAllBusyRunnersConcurrently(t *testing.T) {
+	const n = 20
+	ctrl, started, release, done := shutdownStopHarness(t, 131, "force-pool", n, true, 30*time.Millisecond)
+	errCh := make(chan error, 1)
+	go func() { errCh <- ctrl.GracefulShutdown(context.Background()) }()
+
+	awaitStarts(t, started, n) // all n in flight simultaneously, past the idle bound of 8
+	close(release)
+	if err := <-errCh; err != nil {
 		t.Fatalf("GracefulShutdown failed: %v", err)
 	}
-	// Serial would take n*100ms = 2s; bounded-8 parallel takes ~3 batches.
-	if elapsed := time.Since(start); elapsed >= time.Second {
-		t.Errorf("force pass looks serial: took %v", elapsed)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if maxInFlight < 2 || maxInFlight > 8 {
-		t.Errorf("max in flight = %d, want within [2, 8]", maxInFlight)
-	}
-	if len(terminated) != n {
-		t.Errorf("terminated %d runners, want %d", len(terminated), n)
+	count := 0
+	done.Range(func(_, _ any) bool { count++; return true })
+	if count != n {
+		t.Errorf("terminated %d runners, want %d", count, n)
 	}
 	if got := ctrl.TotalActiveRunners(); got != 0 {
 		t.Errorf("tracked busy runners after shutdown = %d, want 0", got)
+	}
+}
+
+// RUN-306: the idle pass stays bounded at exactly 8 concurrent stops.
+func TestPoolController_GracefulShutdown_IdlePassBoundedAtEight(t *testing.T) {
+	const n = 12
+	ctrl, started, release, done := shutdownStopHarness(t, 132, "idle-pool", n, false, time.Second)
+	errCh := make(chan error, 1)
+	go func() { errCh <- ctrl.GracefulShutdown(context.Background()) }()
+
+	awaitStarts(t, started, 8)
+	select {
+	case <-started:
+		t.Fatal("a 9th stop started while 8 were still blocked")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("GracefulShutdown failed: %v", err)
+	}
+	count := 0
+	done.Range(func(_, _ any) bool { count++; return true })
+	if count != n {
+		t.Errorf("terminated %d runners, want %d", count, n)
 	}
 }
