@@ -296,7 +296,10 @@ pool. Properties:
   standby, and the pool health says it is waiting to be recycled. 10 minutes
   after the first failed attempt it is terminated without deregistration, with
   a warning and `dereg_error` in the removal record; only a busy veto keeps it
-  longer. A supervisor restart forgets the mark.
+  longer. While the pool's provider (auth profile) cannot be resolved, the reconcile
+  stops before the recycle, so the limit is applied only once it resolves again;
+  no replacement could spawn in the meantime. A supervisor restart forgets the
+  mark.
 - **Best-effort.** Failures (deregistration, removal, deadline) are logged
   by the controller with the pool id and never surface to the finished RPC.
 - **Observable.** While a pass sweeps, the pool's diagnostics carry

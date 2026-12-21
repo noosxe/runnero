@@ -66,3 +66,6 @@ func (c *PoolController) SetClockForTest(now func() time.Time) { c.now = now }
 
 // SetDeregisterBudgetForTest shortens the per-cycle deregistration budget.
 func (c *PoolController) SetDeregisterBudgetForTest(d time.Duration) { c.deregisterBudget = d }
+
+// WaitForRecyclesForTest blocks until every scheduled idle recycle has finished.
+func (c *PoolController) WaitForRecyclesForTest() { c.recycleWG.Wait() }

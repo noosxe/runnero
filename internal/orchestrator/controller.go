@@ -1638,12 +1638,17 @@ func (c *PoolController) deregisterIdleRunner(ctx context.Context, r RunnerStatu
 	if *remaining <= 0 {
 		return idleDeregDeferred, nil
 	}
-	first := *remaining == c.deregisterBudget
-	callCtx, cancel := context.WithTimeout(ctx, *remaining)
+	granted := *remaining
+	first := granted == c.deregisterBudget
+	callCtx, cancel := context.WithTimeout(ctx, granted)
 	defer cancel()
-	start := time.Now()
+	start := c.now()
 	err := c.deregisterRunner(callCtx, r)
-	*remaining -= time.Since(start)
+	*remaining -= c.now().Sub(start)
+	cut := errors.Is(callCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+	if cut {
+		*remaining = 0
+	}
 
 	switch {
 	case errors.Is(err, provider.ErrRunnerBusy):
@@ -1654,6 +1659,11 @@ func (c *PoolController) deregisterIdleRunner(ctx context.Context, r RunnerStatu
 	// rest of the cycle had left no time for, or the caller canceled.
 	case overdue && ctx.Err() == nil && (first || *remaining > 0):
 		return idleDeregRemove, err
+	// Cut off by what earlier calls left of the budget: that says nothing about
+	// this target. A call given at least half the budget is held like any
+	// other, so a hanging target cannot stay unheld by never being first.
+	case cut && !first && granted < c.deregisterBudget/2:
+		return idleDeregDeferred, err
 	default:
 		c.holdDeregister(r)
 		return idleDeregDeferred, err
@@ -2163,6 +2173,11 @@ func (c *PoolController) reconcilePool(ctx context.Context, p db.RunnerPool) err
 func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.RunnerPool, gitProv provider.GitProvider) error {
 	if c.engine == nil || c.reconciler == nil {
 		return nil
+	}
+	// Reconcile and Boot share one budget across pools; any other caller (the
+	// container die event) gets one for this pool.
+	if _, ok := ctx.Value(deregisterBudgetKey{}).(*time.Duration); !ok {
+		ctx = c.withDeregisterBudget(ctx)
 	}
 
 	// Fetch the provider's registered-runner listing once per cycle and feed
