@@ -336,15 +336,16 @@ The attachment to the pool network is the switch: the name resolves to the cache
 container only while it is attached.
 
 **Start.** The supervisor creates the container on the egress network, installs
-its certificate (§5.6) and list of repositories (§8.1), and waits until all
-checks below pass. Then it connects the container to the pool network.
+its certificate (§5.6) and list of repositories (§8.1), and waits until the
+liveness and upstream checks below pass. Then it connects the container to the
+pool network and tells it to open the volume (§9.1).
 
 **Checks.**
 
 | Check | How | On failure |
 | :--- | :--- | :--- |
 | Liveness | Every 10 s, `cache-proxy health` over exec: a TLS request over loopback, answered without touching the index, the disk or GitHub, on a reserved connection slot. 5 s timeout | After 3 failures in a row, the container is killed, so that clients see closed connections and not a silent hang. A hung container is out of the path after 30–45 s |
-| Cache | Reported with liveness: index readable, volume writable | **No kill.** The container switches to passthrough only: cache calls are forwarded to GitHub, logs keep flowing |
+| Cache | Reported with liveness: index readable, volume writable. "Not opened yet" is a normal state and not a failure: a new container has it until the supervisor tells it to open the volume | **No kill.** The container switches to passthrough only: cache calls are forwarded to GitHub, logs keep flowing |
 | Upstream | Every 30 s, a request to the results host from inside the container. **Any HTTP response** over a verified TLS connection counts as success, whatever its status, because the check is about the path and not about GitHub's health. It asks for `/health`, which the runner's own connection check uses and which answers 200 today, but does not depend on it | After 3 failures, the container is detached if the supervisor itself can reach the host. If neither can, GitHub or the connection is down and detaching would not help |
 
 A watchdog inside the process runs the liveness check too and exits when it
@@ -381,37 +382,65 @@ rotation):
 2. The new container starts on the egress network in **passthrough-only** mode.
    It does not open the volume. It has to pass the liveness and upstream checks.
 3. It is connected to the pool network. Both containers now hold the alias, and
-   both forward everything that is not a cache call.
-4. The supervisor asks the old container to stop its cache work and finish its
-   requests. After at most 10 s, **whatever the old process answers**, it
-   disconnects the old container from the pool network, kills it, and waits
-   until the engine reports it as stopped.
-5. Only then does the supervisor tell the new container to open the volume. It
-   validates the content as untrusted input (§8.3) and starts to serve.
+   a new connection can reach either. The old one works **unchanged**, cache
+   included. The new one passes everything through and has no cache yet.
+4. Right after that, the supervisor sends the old container `quiesce`. From this
+   moment it starts no new cache work, finishes the transfers that are running,
+   and writes the index out completely. After at most 10 s, **whatever the old
+   process answers**, the supervisor disconnects it from the pool network, kills
+   it, and waits until the engine reports it as stopped.
+5. Only then does the supervisor record the new container as the holder of the
+   volume and send it `open`. It takes over the content as untrusted input
+   (§9.1) and starts to serve.
 6. The old container is removed.
 
 The engine, not the old process, is the proof that nobody else has the volume
 open. A compromised container can therefore not change files behind the back of
-the validation. It also means that the SQLite index only ever has **one
-process** using it, so no locking between containers is needed. A write-ahead
-log that a killed process left behind is replayed by SQLite when the index is
-opened, before the validation.
+the new one. It also means that the SQLite index only ever has **one process**
+using it, so no locking between containers is needed.
 
-**Cache calls between steps 3 and 5:**
+**Cache calls during the switch.** The old container serves the cache until
+step 4, the new one from the end of step 5:
 
-| Call | Handling |
-| :--- | :--- |
-| Lookup or create | Forwarded to GitHub: usually a miss, and the save goes to GitHub |
-| Finalize | Forwarded. For an upload that began locally this fails, and the cache is not saved |
-| Blob request | **Never forwarded.** Paths under `/_runnero/` are always answered by the cache container. While the volume is closed the answer is a 503 with `Retry-After`. The toolkit tries a download once more after 5 s. Capabilities are stored in the index, so the new container honors those that the old one issued |
+| Call | Old container, step 3 | Old container, from `quiesce` | New container, until the volume is open |
+| :--- | :--- | :--- | :--- |
+| Lookup, create | Served | Forwarded to GitHub | Forwarded to GitHub |
+| Finalize | Served | Served for an upload that is still running here, otherwise forwarded | Forwarded. If the upload began locally, this fails and the cache is not saved |
+| Blob request | Served | Running transfers finish, new ones get a 503 | 503 with `Retry-After` |
+
+Paths under `/_runnero/` are never forwarded. The toolkit tries a download once
+more after 5 s. Capabilities are stored in the index, so the new container
+honors those that the old one issued.
 
 Step 1 makes such requests rare: there is no transfer in progress when the
 replacement starts. In the worst case, one lookup becomes a miss or one cache is
-not saved.
+not saved. The switch from step 4 to the end of step 5 takes at most 10 s for
+the old container and at most 30 s for opening the volume (§9.1), and normally a
+second or two.
 
 New connections find a working container at every point. A request that is still
 running on the old container after 10 s is cut, and so is a live-log WebSocket.
 The runner reconnects the WebSocket and tries the request again.
+
+**If the supervisor stops in the middle**, jobs are not affected: every
+container that is attached passes logs through, and at worst the cache stays
+closed until the supervisor is back. The state is then rebuilt from two sources:
+the engine's list of containers with this pool's labels, and the **holder**, the
+container ID that the supervisor writes to its database *before* it sends
+`open`. What a container says about itself is not used. At every start, and in
+every reconcile cycle, under the pool's lock:
+
+| Found | Action |
+| :--- | :--- |
+| Only the holder is running, with the current configuration | Adopt it and send `open` again, which does nothing if the volume is open |
+| Only the holder is running, with an old configuration | Start a replacement at step 1 |
+| The holder and one other container with the current configuration (stopped in step 2, 3 or 4) | Check the new one and continue at step 3. If it does not pass, remove it; the holder stays |
+| The holder is stopped or gone, one other container is running (stopped in step 4 or 5) | Remove the old one and continue at step 5 |
+| Anything else: more containers, or a running one while no holder is known, as after a database restore | Kill all of them and start a new one |
+
+Every action can be repeated. `open` is sent only while the engine reports every
+other container of this pool as stopped, so there is never a second process on
+the volume.
 
 **Unplanned failure.** When the process dies, its endpoint disappears and the
 name resolves to GitHub at once. The supervisor sees the engine's `die` event
@@ -431,7 +460,7 @@ a path length of 0 and a **critical name constraint**:
 - permitted DNS name: `results-receiver.actions.githubusercontent.com`;
 - excluded IP ranges: `0.0.0.0/0` and `::/0`. A DNS constraint says nothing
   about IP addresses. Without the exclusion, both Go and OpenSSL accepted a leaf
-  for `10.0.0.1` from the prototype CA; with it, both rejected IPv4 and IPv6
+  for an IP address from the prototype CA; with it, both rejected IPv4 and IPv6
   leaves.
 
 Even with the CA key, nobody can impersonate another host to a runner: a leaf
@@ -727,8 +756,11 @@ be taken over by a new repository with the same name.
 A pool targets either repositories or organizations, never both, but it can have
 several of either (docs/14).
 
-- **Repository pools:** the IDs of all targets, resolved when the targets
-  change. An unknown ID is rejected without any lookup.
+- **Repository pools:** the IDs of all targets, resolved when the targets change
+  and refreshed as below, so a repository that was deleted and created again
+  with the same name is picked up with its new ID. An unknown ID is not looked
+  up. It only brings the next refresh of this pool forward, at most once every
+  10 minutes.
 - **Organization pools:** the list starts empty and grows on demand. When the
   container sees an unknown ID, it forwards the call and reports the ID. The
   supervisor looks up **that one ID** (`GET /repositories/{id}`, which returned
@@ -742,21 +774,34 @@ rate limit the pool also needs to register runners. An attacker can report any
 number of IDs, through a compromised container or with tokens of repositories
 they own.
 
-- A rejected ID is remembered for 24 h and not looked up again. The supervisor
-  keeps the last 1,000 of them per pool, and the container the last 64.
-- At most 10 lookups per minute and 60 per hour for each pool.
+- A rejected ID is remembered, and for how long depends on the reason. **Another
+  owner**: 24 h. **Not found** (404): 10 minutes, doubled each time up to 2 h,
+  because the repository may just not be part of the App installation yet. The
+  supervisor keeps the last 1,000 rejections per pool, and the container the
+  last 64.
+- At most 10 lookups per minute and 60 per hour **for each credential**, shared
+  by all pools that use it.
 - No lookups while less than half of the credential's rate limit is left, or
   while GitHub is limiting it. An error is not a rejection: the ID may be
   reported again later.
 - Accepted IDs are stored in the supervisor's database, so a restart or a new
   container does not repeat the lookups.
 
-**Refresh.** Once an hour, accepted IDs that have entries are checked again with
-a conditional request, which does not count against the rate limit if nothing
-changed. A repository that was deleted, transferred to another owner or removed
-from the pool leaves the list at once, and is no longer served. Its entries are
-purged 24 h later, so a short loss of access does not empty the cache. At most
-500 repositories can be on one pool's list.
+**Refresh.** The IDs on the lists of both kinds of pools are checked again, the
+one that has waited longest first. The goal is once an hour for each. The checks
+have their own limit of 120 per hour and credential, and the same floor of half
+the rate limit. They are conditional requests, but in an active organization
+most of them count anyway, because a repository's data changes with every push.
+When the budget is not enough, **the interval grows and no repository is
+skipped**: with 500 repositories, each is checked about every four hours. While
+the floor is reached, checks pause and then go on where they stopped.
+
+A repository that was deleted, transferred to another owner or removed from the
+pool leaves the list with the check that finds this, and is no longer served. A
+target that is removed in runnero leaves at once. Entries are purged 24 h later,
+so a short loss of access does not empty the cache. Until the check, a
+transferred repository can still use its own namespace in this pool, and nothing
+else. At most 500 repositories can be on one pool's list.
 
 **Permission.** The lookup needs only read access to repository metadata, which
 every GitHub App has. The credential must be able to see the repository: an App
@@ -855,10 +900,9 @@ following belongs to the design:
 - **The volume is untrusted at start.** File names are numbers that the server
   chose, files are opened relative to the data directory without following
   symbolic links (`os.Root`), and anything that does not fit is deleted. The
-  index has to match the expected schema exactly, with triggers and views
-  refused, and sizes are checked against the files. The previous container has
-  been stopped by the engine before this begins (§5.5). This protects the new
-  process. It cannot recognize a poisoned entry.
+  index is copied row by row into a fresh database (§9.1). The previous
+  container has been stopped by the engine before this begins (§5.5). This
+  protects the new process. It cannot recognize a poisoned entry.
 - **Reset.** The purge dialog has an option that also replaces the container and
   rotates the CA. It starts over with an empty volume. This is the documented
   answer to a suspected compromise, and **the only thing that clears a poisoned
@@ -901,7 +945,7 @@ to `audit_logs`.
 Each pool's volume holds an SQLite index and the blobs:
 
 ```
-index.db              entries, uploads, access times
+index.db              entries, blocks, uploads, access times
 blobs/<id>/<n>        blocks of finished entries
 uploads/<id>/<n>      blocks of running uploads
 ```
@@ -916,10 +960,46 @@ All names in the volume are numbers that the server assigns. No key material is
 stored there.
 
 The index lives next to the blobs, not in the supervisor's database, so the two
-cannot get out of step and the cache works while the supervisor is down. On
-start, the volume is checked as untrusted input (§8.3): blobs without an index
-row and rows without matching blobs are removed. A corrupt or unexpected index
-is deleted together with the blobs, and the cache starts empty.
+cannot get out of step and the cache works while the supervisor is down.
+
+**Opening the volume.** The files come from a previous process that may have
+been compromised (§8.3). That includes the bytes that SQLite itself parses: the
+database and its write-ahead log. The old index is therefore never used in
+place. Its rows are **copied into a fresh database**:
+
+1. Only regular files with the expected names are considered. An index over
+   512 MiB or a write-ahead log over 64 MiB is refused. The `-shm` file is
+   deleted; SQLite builds it again.
+2. The old index is opened with `_defensive=1` (a setting of the SQLite driver
+   that runnero uses), `trusted_schema=OFF`, `cell_size_check=ON` and
+   `mmap_size=0`. After a clean `quiesce` there is no write-ahead log. After a
+   crash there is one, and SQLite replays it here.
+3. **Before any table is read**, the content of `sqlite_schema` has to match the
+   expected text exactly. Views, triggers, virtual tables or anything unknown
+   mean that the index is refused.
+4. Rows are read with fixed queries, checked for type, range and length, and
+   written to a new database. The caps from §9.2 apply. A bad row is dropped.
+5. The new database replaces the old one, and the cache starts to serve.
+
+**This has a time limit of 30 s.** No blob is touched in it, so the time depends
+on the number of rows and not on the size of the cache. In a test with the same
+driver, copying 50,000 entries with 500,000 blocks took 0.6 s on a fast disk. If
+the limit is reached or the index is refused, the old files are moved aside and
+deleted in the background, and the cache **starts empty**. That costs one miss
+per key, and the Cache tab says so. Passthrough works all the time.
+
+Everything that depends on the files happens after that:
+
+- **On use:** before a hit is returned, the entry's block files are checked for
+  existence, type and size. If one is wrong, the entry is dropped and the lookup
+  is a miss.
+- **In the background**, at a limited rate: files without a row are deleted.
+  Until this pass is complete, the free-space floor protects the disk, because
+  the quota does not know these files yet.
+
+What remains is a flaw in SQLite's own parser. The settings above are SQLite's
+recommendation for untrusted files. An attacker who has one would gain what they
+had before, a cache container without privileges (§8.3).
 
 ### 9.2 Quotas and eviction
 
@@ -932,6 +1012,7 @@ is deleted together with the blobs, and the cache starts empty.
 | Free floor | 10 % of space and 10 % of inodes | Fixed. The inode part is skipped on filesystems that report no inode count |
 | Smallest charge | 64 KiB | Every block counts as at least this much, so many tiny blocks use up the quota and not the inodes |
 | Entries | 20,000 per repository, 50,000 per pool | Fixed; the least recently used are evicted |
+| Blocks | 500,000 per pool | Fixed; bounds the time to open the volume (§9.1). The least recently used entries are evicted |
 | Running uploads | 128 per repository, 512 per pool | Fixed; further saves are refused |
 | Keys | 512 characters, 10 per lookup | Fixed; the toolkit's own limits |
 
@@ -960,14 +1041,33 @@ refused.
 They are ordinary database settings, edited in the UI and covered by the YAML
 export and import. There are no new environment variables. One migration adds
 the two pool columns, a `pool_cache_ca` table (pool, activation ID, certificate,
-encrypted key, created, expires) and a `pool_cache_repositories` table (pool,
-repository ID, state, last checked).
+encrypted key, created, expires), a `pool_cache_repositories` table (pool,
+repository ID, state, last checked) and the holder of each volume (pool,
+container ID, §5.5).
 
 ### 9.5 API and UI
 
 New RPCs: `GetPoolCacheStatus` (viewer), `PurgePoolCache` and
-`RotatePoolCacheCA` (admin). The pool create and update messages gain the two
-fields. Statistics come from `cache-proxy stats` during the reconcile cycle.
+`RotatePoolCacheCA` (admin). The `Pool` message gains the two fields. Statistics
+come from `cache-proxy stats` during the reconcile cycle.
+
+**An omitted field never turns the cache off.** `UpdatePool` replaces the whole
+pool (docs/22 §5.1), and a plain proto3 `bool` cannot tell "off" from "not
+sent". An older browser tab, a script or an old YAML file would then delete the
+cache and its CA by accident. So:
+
+- Both fields are `optional` in the protocol. Not set means unchanged in
+  `UpdatePool`, and off with the default size in `CreatePool`. Responses always
+  set them.
+- In YAML they are pointers, like `pids_limit` today. When an import updates an
+  existing pool, a missing key means unchanged. The export always writes them.
+  An import in replace mode deletes all pools first, and with them their caches.
+- Only an **explicit change of the stored value from on to off** leads to a
+  deletion. The supervisor carries it out after the transaction has committed.
+  If it is interrupted, or if the change came from the import command, the next
+  reconcile finds a pool with the cache stored as off and resources that still
+  exist, and finishes the job. A missing row or a failed read deletes nothing.
+  The audit log records who made the change and how much was deleted.
 
 - **Pool wizard, Runner Specs step:** a "Local Actions cache" checkbox with the
   size limit, next to Docker access. When it is ticked, the text says that job
@@ -975,7 +1075,11 @@ fields. Statistics come from `cache-proxy stats` during the reconcile cycle.
   runners do not see these entries (§7.4), and, for pools with Docker access,
   what that means. It is disabled, with the reason, for pools that are not on
   GitHub.com and when the engine cannot run the cache (architecture, missing API
-  permission, no free network).
+  permission, no free network). When it is unticked for a pool that has a cache,
+  it says how many entries and how much data saving will delete.
+- **Pool wizard, Review step:** the cache is listed among the changed fields and
+  in the summary. Turning it off shows the same deletion text again as a warning
+  above the summary, because this is the last step before saving.
 - **Pool detail, new "Cache" tab:** state (serving; starting; bypassed, with the
   reason; updating, during a replacement), usage against the limit, hit rate and
   bytes served in the last 24 h, usage per repository, and the entries with ref,
@@ -991,10 +1095,10 @@ fields. Statistics come from `cache-proxy stats` during the reconcile cycle.
   that the runner image is too old.
 
 Disabling the cache detaches and removes the container at once, for running jobs
-too, and **deletes the CA key and the volume**. The form says how much is
-deleted before it is saved. Nothing is kept for a later re-enable: it would
-bring back entries that may be the reason for turning the cache off, and all it
-would save is one miss per key. Deleting the pool does the same.
+too, and **deletes the CA key and the volume**. Nothing is kept for a later
+re-enable: it would bring back entries that may be the reason for turning the
+cache off, and all it would save is one miss per key. Deleting the pool does the
+same.
 
 ## 10. Rollout and testing
 
@@ -1032,11 +1136,12 @@ label.
 
 | Level | Covers |
 | :--- | :--- |
-| Unit | Matching order, scopes and permission bits, token checks with a test key set (wrong issuer or audience, expired, `none` and HS256, missing or unknown `kid`, a key without `use=sig`, missing or malformed `ac`, a repository outside the pool, **an OIDC ID token**), capabilities, quotas and eviction, block IDs with path parts, repeated blocks, crash recovery and hostile content of the volume, CA constraints **including IP addresses**, signing requests with extra names, exact routing, no added headers, log redaction. Fuzz tests for the block list, range headers, Twirp bodies and control answers |
-| Orchestrator, mocked Docker API | Spawn with and without the link for each condition in §5.4, the pool network's creation, exhaustion, repair and removal, enabling and disabling in quick succession, repository lookups (budget, remembered rejections, owner check, several organizations, purge), the CA probe, attach only when healthy, kill, flap limit, the order of the handover, including an old container that does not answer (the volume is opened only after the engine reports it stopped), adoption after a restart, ownership rules, turning the cache off and on with a runner alive, image cleanup, no new API calls while no pool uses the cache |
+| Unit | Matching order, scopes and permission bits, token checks with a test key set (wrong issuer or audience, expired, `none` and HS256, missing or unknown `kid`, a key without `use=sig`, missing or malformed `ac`, a repository outside the pool, **an OIDC ID token**), capabilities, quotas and eviction, block IDs with path parts, repeated blocks, crash recovery and hostile content of the volume (changed schema, triggers, oversized files, damaged write-ahead log, wrong block sizes, time limit reached), CA constraints **including IP addresses**, signing requests with extra names, exact routing, no added headers, log redaction. Fuzz tests for the block list, range headers, Twirp bodies and control answers |
+| Orchestrator, mocked Docker API | Spawn with and without the link for each condition in §5.4, the pool network's creation, exhaustion, repair and removal, enabling and disabling in quick succession, repository lookups (budget per credential, both kinds of rejection, owner check, several organizations, a recreated repository, a refresh with 500 repositories, purge), the CA probe, attach only when healthy, kill, flap limit, the order of the handover, including an old container that does not answer (the volume is opened only after the engine reports it stopped), a supervisor stop after every single step of it, and that no run ever has two holders, adoption after a restart, ownership rules, turning the cache off and on with a runner alive, image cleanup, no new API calls while no pool uses the cache |
+| Server and import | `UpdatePool` and YAML without the cache fields leave the cache on; only a stored change from on to off deletes |
 | Entrypoint, `make test-scripts` | CA installation, the probe, an existing `NODE_EXTRA_CA_CERTS`, no-op without the variable, exit before registration on rejection, no exit on a connection error |
 | Integration, real Docker, new `make test-cache` | The real runner image, the `cache-proxy` binary and a fake results host. Runs the unmodified `@actions/cache` for save, restore, miss and restore keys, the runner's connection check for .NET trust, a WebSocket through the proxy, the failure table in §7.3, including a frozen container, a replacement under constant log traffic without a failed request, blob requests during the handover, no route between two pools or through the cache container, and memory and liveness under full load |
-| E2E, Playwright | Toggle, Cache tab, purge and viewer restrictions against the mock Docker engine, which gains the exec, volume, image-load and network calls. It cannot test DNS or TLS, which is why the integration level exists |
+| E2E, Playwright | Toggle, deletion text in the Review step, Cache tab, purge and viewer restrictions against the mock Docker engine, which gains the exec, volume, image-load and network calls. It cannot test DNS or TLS, which is why the integration level exists |
 | NixOS VM test | Image load from the packaged binary, the container reaching the attached state offline, and the "no route" test again, with the host firewall on and once with nftables, because Docker's isolation depends on the firewall backend |
 
 **Simulating GitHub.** The fake results host implements the passthrough side:
