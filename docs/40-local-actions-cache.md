@@ -430,13 +430,21 @@ container ID that the supervisor writes to its database *before* it sends
 `open`. What a container says about itself is not used. At every start, and in
 every reconcile cycle, under the pool's lock:
 
+**The table applies only to pools whose stored cache setting is on and that are
+not paused by the flap limit.** A pool with the setting off goes to the deletion
+in §9.5, whatever is running. For a paused pool, containers that are left are
+removed, the volume stays, and nothing starts until the pause ends. Every start
+of a container also waits for the backoff of the last failure, and a failed
+check counts as a failure. Both timers are kept in memory, so a restart of the
+supervisor clears them.
+
 | Found | Action |
 | :--- | :--- |
 | Only the holder is running, with the current configuration | Adopt it and send `open` again, which does nothing if the volume is open |
 | Only the holder is running, with an old configuration | Start a replacement at step 1 |
 | The holder and one other container with the current configuration (stopped in step 2, 3 or 4) | Check the new one and continue at step 3. If it does not pass, remove it; the holder stays |
-| The holder is stopped or gone, one other container is running (stopped in step 4 or 5) | Remove the old one, check the new one, connect it if step 3 had not done so, and continue at step 5 |
-| No cache container is running, whether a holder is recorded or not (first start, unplanned failure, host reboot) | Remove stopped ones. Start a new container as in step 2, connect it, and continue at step 5 |
+| The holder is stopped or gone, one other container is running (stopped in step 4 or 5) | Remove the old one, check the new one, connect it if step 3 had not done so, and continue at step 5. If it does not pass, remove it and act as in the next row |
+| No cache container is running, whether a holder is recorded or not (first start, unplanned failure, host reboot) | Remove stopped ones. Once the backoff has passed, start a new container as in step 2, connect it, and continue at step 5 |
 | Anything else: more containers, or a running one while no holder is known, as after a database restore | Kill all of them, then act as in the row above |
 
 **The first start follows the same rule:** the container is recorded as the
@@ -1155,7 +1163,7 @@ label.
 | Level | Covers |
 | :--- | :--- |
 | Unit | Matching order, scopes and permission bits, token checks with a test key set (wrong issuer or audience, expired, `none` and HS256, missing or unknown `kid`, a key without `use=sig`, missing or malformed `ac`, a repository outside the pool, **an OIDC ID token**), capabilities, quotas and eviction, block IDs with path parts, repeated blocks, crash recovery and hostile content of the volume (changed schema, triggers, oversized files, damaged write-ahead log, wrong block sizes, time limit reached), CA constraints **including IP addresses**, signing requests with extra names, exact routing, no added headers, log redaction. Fuzz tests for the block list, range headers, Twirp bodies and control answers |
-| Orchestrator, mocked Docker API | Spawn with and without the link for each condition in §5.4, the pool network's creation, exhaustion, repair and removal, enabling and disabling in quick succession, repository lookups (budget per credential, both kinds of rejection, owner check, several organizations, a recreated repository, a refresh with 500 repositories, purge), the CA probe, attach only when healthy, kill, flap limit, the order of the handover, including an old container that does not answer (the volume is opened only after the engine reports it stopped), a supervisor stop after every single step of it and of a first start, every row of the recovery table, and that no run ever has two holders, adoption after a restart, ownership rules, turning the cache off and on with a runner alive, image cleanup, no new API calls while no pool uses the cache |
+| Orchestrator, mocked Docker API | Spawn with and without the link for each condition in §5.4, the pool network's creation, exhaustion, repair and removal, enabling and disabling in quick succession, repository lookups (budget per credential, both kinds of rejection, owner check, several organizations, a recreated repository, a refresh with 500 repositories, purge), the CA probe, attach only when healthy, kill, flap limit, the order of the handover, including an old container that does not answer (the volume is opened only after the engine reports it stopped), a supervisor stop after every single step of it and of a first start, every row of the recovery table, also with the cache off, paused and in backoff (no start), and that no run ever has two holders, adoption after a restart, ownership rules, turning the cache off and on with a runner alive, image cleanup, no new API calls while no pool uses the cache |
 | Server and import | `UpdatePool` and YAML without the cache fields leave the cache on; only a stored change from on to off deletes |
 | Entrypoint, `make test-scripts` | CA installation, the probe, an existing `NODE_EXTRA_CA_CERTS`, no-op without the variable, exit before registration on rejection, no exit on a connection error |
 | Integration, real Docker, new `make test-cache` | The real runner image, the `cache-proxy` binary and a fake results host. Runs the unmodified `@actions/cache` for save, restore, miss and restore keys, the runner's connection check for .NET trust, a WebSocket through the proxy, the failure table in §7.3, including a frozen container, a replacement under constant log traffic without a failed request, blob requests during the handover, no route between two pools or through the cache container, and memory and liveness under full load |
