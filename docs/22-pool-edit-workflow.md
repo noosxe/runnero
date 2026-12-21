@@ -287,6 +287,11 @@ pool. Properties:
   back-to-back edits yield exactly one follow-up pass, which picks up runners
   spawned under the intermediate configuration. Different pools recycle
   independently (still serialized by `provisionMu` for the sweep itself).
+- **Retried when deregistration could not be attempted (RUN-323).** A runner
+  whose pool, auth profile or target lookup failed is kept (docs/03 §3.5), and
+  its id is remembered in memory. Every following reconcile of the pool retries
+  those runners only, until each is recycled or no longer idle; runners spawned
+  since are never touched. A supervisor restart forgets the list.
 - **Best-effort.** Failures (deregistration, removal, deadline) are logged
   by the controller with the pool id and never surface to the finished RPC.
 - **Observable.** While a pass sweeps, the pool's diagnostics carry
