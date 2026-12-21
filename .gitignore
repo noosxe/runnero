@@ -39,3 +39,6 @@ node_modules/
 /result
 /result-*
 /.scratch/
+
+# Stray `go build ./tests/e2e/mock/docker` output (default binary name)
+/docker
