@@ -2267,3 +2267,68 @@ func TestPoolController_GracefulShutdown_StopsIdleRunnersInParallel(t *testing.T
 		t.Errorf("expected concurrent stops, max in flight = %d", maxInFlight)
 	}
 }
+
+// RUN-335: the force pass stops remaining busy runners concurrently (bounded)
+// and still terminates and untracks every one of them.
+func TestPoolController_GracefulShutdown_ForcePassStopsBusyRunnersInParallel(t *testing.T) {
+	const n = 20
+	repo := &mockPoolRepo{pools: []db.RunnerPool{{ID: 131, Name: "force-pool", Provider: "github", Scope: "repo", AuthProfileID: 1}}}
+	resolver := &mockGitProviderResolver{providers: map[int64]provider.GitProvider{1: &lockedGitProvider{mockGitProvider: &mockGitProvider{}}}}
+
+	var mu sync.Mutex
+	inFlight, maxInFlight := 0, 0
+	terminated := map[string]bool{}
+	mockEngine := &orchestrator.MockContainerProvider{
+		TerminateRunnerFn: func(ctx context.Context, containerID string) error {
+			mu.Lock()
+			inFlight++
+			if inFlight > maxInFlight {
+				maxInFlight = inFlight
+			}
+			mu.Unlock()
+			time.Sleep(100 * time.Millisecond)
+			mu.Lock()
+			inFlight--
+			terminated[containerID] = true
+			mu.Unlock()
+			return nil
+		},
+	}
+	reconciler := orchestrator.NewReconciler(mockEngine)
+	ctrl := orchestrator.NewPoolController(orchestrator.ControllerOptions{
+		DB: repo, ContainerEngine: mockEngine, ProviderResolver: resolver, Reconciler: reconciler,
+		ShutdownTimeout: 30 * time.Millisecond, ShutdownPollInterval: 5 * time.Millisecond,
+	})
+	var busy []orchestrator.RunnerStatus
+	for i := 0; i < n; i++ {
+		r := orchestrator.RunnerStatus{
+			PoolID: 131, ID: fmt.Sprintf("busy-%d", i), Name: fmt.Sprintf("busy-%d", i),
+			PoolName: "force-pool", State: "running", IsBusy: true, SpawnedAt: time.Now().UTC(),
+		}
+		busy = append(busy, r)
+		reconciler.TrackRunner(r)
+	}
+	mockEngine.AuditRunnersFn = func(ctx context.Context) ([]orchestrator.RunnerStatus, error) {
+		return busy, nil
+	}
+
+	start := time.Now()
+	if err := ctrl.GracefulShutdown(context.Background()); err != nil {
+		t.Fatalf("GracefulShutdown failed: %v", err)
+	}
+	// Serial would take n*100ms = 2s; bounded-8 parallel takes ~3 batches.
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Errorf("force pass looks serial: took %v", elapsed)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if maxInFlight < 2 || maxInFlight > 8 {
+		t.Errorf("max in flight = %d, want within [2, 8]", maxInFlight)
+	}
+	if len(terminated) != n {
+		t.Errorf("terminated %d runners, want %d", len(terminated), n)
+	}
+	if got := ctrl.TotalActiveRunners(); got != 0 {
+		t.Errorf("tracked busy runners after shutdown = %d, want 0", got)
+	}
+}
