@@ -2270,13 +2270,16 @@ func TestPoolController_GracefulShutdown_StopsIdleRunnersInParallel(t *testing.T
 
 // shutdownStopHarness builds a controller whose TerminateRunner signals on
 // started and blocks until release is closed.
-func shutdownStopHarness(t *testing.T, poolID int64, name string, n int, busy bool, drain time.Duration) (*orchestrator.PoolController, chan string, chan struct{}, *sync.Map) {
+func shutdownStopHarness(t *testing.T, poolID int64, name string, n int, busy bool, drain time.Duration) (*orchestrator.PoolController, chan string, func(), *sync.Map) {
 	t.Helper()
 	repo := &mockPoolRepo{pools: []db.RunnerPool{{ID: poolID, Name: name, Provider: "github", Scope: "repo", AuthProfileID: 1}}}
 	resolver := &mockGitProviderResolver{providers: map[int64]provider.GitProvider{1: &lockedGitProvider{mockGitProvider: &mockGitProvider{}}}}
 	started := make(chan string, n)
 	release := make(chan struct{})
 	done := &sync.Map{}
+	var once sync.Once
+	releaseAll := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseAll) // never leave stop goroutines blocked after a failure
 	mockEngine := &orchestrator.MockContainerProvider{
 		TerminateRunnerFn: func(ctx context.Context, id string) error {
 			started <- id
@@ -2300,7 +2303,7 @@ func shutdownStopHarness(t *testing.T, poolID int64, name string, n int, busy bo
 		reconciler.TrackRunner(r)
 	}
 	mockEngine.AuditRunnersFn = func(ctx context.Context) ([]orchestrator.RunnerStatus, error) { return all, nil }
-	return ctrl, started, release, done
+	return ctrl, started, releaseAll, done
 }
 
 func awaitStarts(t *testing.T, started chan string, n int) {
@@ -2323,7 +2326,7 @@ func TestPoolController_GracefulShutdown_ForcePassStopsAllBusyRunnersConcurrentl
 	go func() { errCh <- ctrl.GracefulShutdown(context.Background()) }()
 
 	awaitStarts(t, started, n) // all n in flight simultaneously, past the idle bound of 8
-	close(release)
+	release()
 	if err := <-errCh; err != nil {
 		t.Fatalf("GracefulShutdown failed: %v", err)
 	}
@@ -2350,7 +2353,7 @@ func TestPoolController_GracefulShutdown_IdlePassBoundedAtEight(t *testing.T) {
 		t.Fatal("a 9th stop started while 8 were still blocked")
 	case <-time.After(50 * time.Millisecond):
 	}
-	close(release)
+	release()
 	if err := <-errCh; err != nil {
 		t.Fatalf("GracefulShutdown failed: %v", err)
 	}
