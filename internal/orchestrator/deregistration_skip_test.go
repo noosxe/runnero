@@ -1,6 +1,6 @@
 package orchestrator_test
 
-// Deregistration skips (docs/03 §3.5): every skip is logged, discretionary
+// Deregistration skips (docs/03 §3b): every skip is logged, discretionary
 // idle drains keep a runner whose deregistration could not be attempted, and
 // removals that must complete go ahead regardless.
 
@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -169,6 +170,7 @@ func TestIdleDrain_DeferredRunnerDrainedAfterRecovery(t *testing.T) {
 
 	h.gitProv.onList = nil
 	h.resolver.err = nil
+	h.ctrl.ExpireDeregisterHolds()
 	if err := h.ctrl.Reconcile(ctx); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
@@ -219,6 +221,7 @@ func TestIdleRecycle_DeferredAndRetried(t *testing.T) {
 			}
 
 			tc.fix(h)
+			h.ctrl.ExpireDeregisterHolds()
 			if err := h.ctrl.Reconcile(ctx); err != nil {
 				t.Fatalf("Reconcile: %v", err)
 			}
@@ -275,5 +278,178 @@ func TestForcedRemovals_ProceedWhenDeregistrationCannotBeAttempted(t *testing.T)
 			t.Fatalf("shutdown must terminate every runner, got %v", got)
 		}
 		h.assertWarn(t, "resolving provider failed")
+	})
+}
+
+// apiFailures are failures of the deregistration call itself. Only one that can
+// never succeed lets a discretionary removal go ahead.
+var apiFailures = []struct {
+	name    string
+	err     error
+	removed bool
+}{
+	{name: "5xx", err: errors.New("failed to list registered runners (status 502): bad gateway")},
+	{name: "timeout", err: fmt.Errorf("deleting registered runner: %w", context.DeadlineExceeded)},
+	{name: "rate limit", err: errors.New("failed to delete registered runner (status 429): secondary rate limit")},
+	{name: "forbidden", err: errors.New("failed to list registered runners (status 403): forbidden")},
+	{name: "permanent", err: fmt.Errorf("%w: status 404", provider.ErrDeregistrationImpossible), removed: true},
+}
+
+func TestIdleDrain_DeregistrationCallFails(t *testing.T) {
+	for _, minIdle := range []int64{0, 1} {
+		for _, tc := range apiFailures {
+			t.Run(tc.name+map[int64]string{0: "/scale to zero", 1: "/excess idle"}[minIdle], func(t *testing.T) {
+				h := newSkipHarness(t, minIdle)
+				h.gitProv.deregErr = tc.err
+				if err := h.ctrl.Boot(context.Background()); err != nil {
+					t.Fatalf("Boot: %v", err)
+				}
+				h.assertWarn(t, "failed to deregister runner")
+				want := 0
+				if tc.removed {
+					want = 2 - int(minIdle)
+				}
+				if got := len(h.engine.TerminatedIDs); got != want {
+					t.Fatalf("terminated %v, want %d runner(s)", h.engine.TerminatedIDs, want)
+				}
+			})
+		}
+	}
+}
+
+func TestIdleRecycle_DeregistrationCallFails(t *testing.T) {
+	for _, tc := range apiFailures {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSkipHarness(t, 2)
+			ctx := context.Background()
+			h.bootSettled(t)
+			h.gitProv.deregErr = tc.err
+			if err := h.ctrl.RecycleIdleRunners(ctx, skipPoolID); err != nil {
+				t.Fatalf("RecycleIdleRunners: %v", err)
+			}
+			if tc.removed {
+				if len(h.engine.TerminatedIDs) != 2 {
+					t.Fatalf("want both recycled, got %v", h.engine.TerminatedIDs)
+				}
+				return
+			}
+			if len(h.engine.TerminatedIDs) != 0 {
+				t.Fatalf("recycle must keep the runners, terminated %v", h.engine.TerminatedIDs)
+			}
+
+			h.gitProv.deregErr = nil
+			h.ctrl.ExpireDeregisterHolds()
+			if err := h.ctrl.Reconcile(ctx); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			if got := terminatedIDSet(h.engine); !got["r-a"] || !got["r-b"] {
+				t.Fatalf("reconcile must retry the deferred recycle, got %v", got)
+			}
+		})
+	}
+}
+
+// During an outage a target is tried once per retry interval, not once per
+// runner per cycle, and nothing is logged for the runners left alone.
+func TestIdleRemovals_NoRetryStorm(t *testing.T) {
+	for _, minIdle := range []int64{0, 1} {
+		h := newSkipHarness(t, minIdle)
+		ctx := context.Background()
+		h.gitProv.deregErr = errors.New("status 502")
+		if err := h.ctrl.Boot(ctx); err != nil {
+			t.Fatalf("Boot: %v", err)
+		}
+		h.logs.Reset()
+		for range 3 {
+			if err := h.ctrl.Reconcile(ctx); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+		}
+		if h.gitProv.deregCalls != 1 {
+			t.Errorf("min_idle %d: deregistration calls = %d, want 1", minIdle, h.gitProv.deregCalls)
+		}
+		for _, noise := range []string{"deregister", "draining"} {
+			if strings.Contains(h.logs.String(), noise) {
+				t.Errorf("min_idle %d: held runners must not be logged each cycle:\n%s", minIdle, h.logs.String())
+			}
+		}
+
+		// Once the interval passes, the runner that has not failed yet is next.
+		h.ctrl.ExpireDeregisterHolds()
+		h.gitProv.deregErr = nil
+		if err := h.ctrl.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if got, want := len(h.engine.TerminatedIDs), 2-int(minIdle); got != want {
+			t.Errorf("min_idle %d: terminated %v after recovery, want %d", minIdle, h.engine.TerminatedIDs, want)
+		}
+	}
+}
+
+// A runner the provider reports busy on retry is busy for the rest of that
+// cycle: no drain asks again, and its standby slot is backfilled.
+func TestIdleRecycle_VetoOnRetryCountsAsBusy(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		minIdle int64
+		spawned int
+	}{
+		{name: "scale to zero", minIdle: 0, spawned: 0},
+		{name: "standby backfill", minIdle: 2, spawned: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSkipHarness(t, tc.minIdle)
+			ctx := context.Background()
+			h.gitProv.deregErr = errors.New("status 502")
+			h.bootSettled(t)
+			if err := h.ctrl.RecycleIdleRunners(ctx, skipPoolID); err != nil {
+				t.Fatalf("RecycleIdleRunners: %v", err)
+			}
+
+			h.gitProv.deregErr = nil
+			h.gitProv.deregErrByName = map[string]error{"runnero-skip-a": busyDeregErr("runnero-skip-a")}
+			h.gitProv.deregCalls = 0
+			h.ctrl.ExpireDeregisterHolds()
+			if err := h.ctrl.Reconcile(ctx); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+
+			if h.gitProv.deregCalls != 2 {
+				t.Errorf("deregistration calls = %d, want one per runner", h.gitProv.deregCalls)
+			}
+			if got := terminatedIDSet(h.engine); got["r-a"] || !got["r-b"] {
+				t.Errorf("want only r-b recycled, got %v", got)
+			}
+			if got := len(h.engine.SpawnedRunners); got != tc.spawned {
+				t.Errorf("spawned %d runner(s), want %d", got, tc.spawned)
+			}
+		})
+	}
+}
+
+func TestForcedRemovals_ProceedWhenDeregistrationCallFails(t *testing.T) {
+	t.Run("hard pool drain", func(t *testing.T) {
+		h := newSkipHarness(t, 2)
+		h.bootSettled(t)
+		h.gitProv.deregErr = errors.New("status 502")
+		h.ctrl.DrainPool(context.Background(), skipPoolID, "skip-pool", 0, false)
+		if len(h.engine.TerminatedIDs) != 2 {
+			t.Fatalf("want both terminated, got %v", h.engine.TerminatedIDs)
+		}
+	})
+
+	t.Run("shutdown idle and force passes", func(t *testing.T) {
+		h := newSkipHarness(t, 2)
+		h.bootSettled(t)
+		h.rec.MarkRunnerBusy("runnero-skip-b", true)
+		h.gitProv.deregErr = errors.New("status 502")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := h.ctrl.GracefulShutdown(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("GracefulShutdown = %v, want context.Canceled", err)
+		}
+		if got := terminatedIDSet(h.engine); !got["r-a"] || !got["r-b"] {
+			t.Fatalf("shutdown must terminate every runner, got %v", got)
+		}
 	})
 }

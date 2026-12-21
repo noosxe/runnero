@@ -59,3 +59,11 @@ func (c *PoolController) QueueForTest() []ProvisionRequest {
 func (c *PoolController) PurgeQueueForPoolForTest(poolID int64) {
 	c.purgeQueueForPool(poolID)
 }
+
+// ExpireDeregisterHolds lets the next cycle retry failed deregistrations
+// without waiting for the retry interval.
+func (c *PoolController) ExpireDeregisterHolds() {
+	c.recycleMu.Lock()
+	defer c.recycleMu.Unlock()
+	clear(c.deregisterHolds)
+}

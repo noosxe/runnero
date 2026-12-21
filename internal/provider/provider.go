@@ -75,6 +75,12 @@ var ErrPollingScopeUnsupported = errors.New("provider does not support demand po
 // draining idle runners must treat it as a veto and preserve the runner (RUN-182).
 var ErrRunnerBusy = errors.New("runner is currently running a job")
 
+// ErrDeregistrationImpossible is wrapped by DeregisterRunner errors that no
+// retry can fix (for example the target no longer exists for the credential).
+// Every other error may be transient: callers removing idle runners keep the
+// runner and try again.
+var ErrDeregistrationImpossible = errors.New("runner deregistration can never succeed")
+
 // GitProvider is the unified interface decoupling the supervisor from VCS APIs (docs/02 §3.2).
 type GitProvider interface {
 	// GetRegistrationToken retrieves a short-lived runner registration token for the target URL and scope.
