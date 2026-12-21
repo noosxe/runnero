@@ -554,10 +554,9 @@ func TestDockerClient_TerminateRunner(t *testing.T) {
 	if stoppedID != "cnt-to-terminate" || removedID != "cnt-to-terminate" || !forceRemoved {
 		t.Errorf("terminate failed: stopped=%q removed=%q force=%v", stoppedID, removedID, forceRemoved)
 	}
-	// RUN-306: a short SIGKILL fallback keeps a drain of idle runners inside
-	// the supervisor's own stop grace period.
-	if stopTimeout == nil || *stopTimeout != 5 {
-		t.Errorf("expected stop timeout 5s, got %v", stopTimeout)
+	// RUN-319: long enough for a runner with a job to cancel and report it.
+	if stopTimeout == nil || *stopTimeout != 30 {
+		t.Errorf("expected stop timeout 30s, got %v", stopTimeout)
 	}
 }
 
@@ -1283,5 +1282,40 @@ func TestDockerClient_SpawnRunner_InitAndSupervisedEnv(t *testing.T) {
 	}
 	if !slices.Contains(created.Config.Env, "RUNNER_SUPERVISED=1") {
 		t.Errorf("expected RUNNER_SUPERVISED=1 in env, got %v", created.Config.Env)
+	}
+}
+
+// RUN-319: runner containers carry the stop timeout, so `docker stop` and a
+// daemon shutdown wait for a job to be cancelled. Task containers keep the
+// engine default.
+func TestDockerClient_Spawn_StopTimeout(t *testing.T) {
+	ctx := context.Background()
+	var created client.ContainerCreateOptions
+	mockAPI := &mockDockerAPI{
+		containerCreateFn: func(ctx context.Context, options client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
+			created = options
+			return client.ContainerCreateResult{ID: "c-stop"}, nil
+		},
+		containerStartFn: func(ctx context.Context, id string, options client.ContainerStartOptions) (client.ContainerStartResult, error) {
+			return client.ContainerStartResult{}, nil
+		},
+	}
+	cli, err := docker.NewClient(ctx, docker.WithAPIClient(mockAPI))
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	if _, err := cli.SpawnRunner(ctx, orchestrator.RunnerConfig{PoolName: "stop-pool", Token: "t"}); err != nil {
+		t.Fatalf("SpawnRunner failed: %v", err)
+	}
+	if got := created.Config.StopTimeout; got == nil || *got != 30 {
+		t.Errorf("expected runner StopTimeout 30s, got %v", got)
+	}
+
+	if _, err := cli.SpawnTask(ctx, orchestrator.RunnerConfig{PoolName: "stop-pool", Token: "t"}); err != nil {
+		t.Fatalf("SpawnTask failed: %v", err)
+	}
+	if got := created.Config.StopTimeout; got != nil {
+		t.Errorf("expected no task StopTimeout, got %d", *got)
 	}
 }

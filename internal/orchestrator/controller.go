@@ -253,7 +253,8 @@ type PoolController struct {
 	ghostOfflineCycles      int
 	ghostMaxDeregistrations int
 	enrichConclusions       bool
-	engineOwnership         string // cross-instance safety mode (RUN-241, docs/33 §3.5): strict default, adopt-all escape hatch
+	engineOwnership         string   // cross-instance safety mode (RUN-241, docs/33 §3.5): strict default, adopt-all escape hatch
+	stopping                sync.Map // container id -> lifetime stop in flight
 	drainMu                 sync.Mutex
 	drainingPools           map[int64]drainEntry // pool id -> drain metadata for gracefully deleted pools (docs/25 §4.2)
 	ghostMu                 sync.Mutex
@@ -577,7 +578,16 @@ func (c *PoolController) Boot(ctx context.Context) error {
 
 // Reconcile executes a single reconciliation cycle across all pools:
 // audits running containers, detects exited containers, reaps them, and provisions replacements (docs/03 §1, §4).
+// Runners over their lifetime limit are stopped last, without provisionMu.
 func (c *PoolController) Reconcile(ctx context.Context) error {
+	hung, err := c.reconcileCycle(ctx)
+	c.terminateHungRunners(ctx, hung)
+	return err
+}
+
+// reconcileCycle is the part of Reconcile that holds provisionMu. It returns
+// the runners to lifetime-terminate.
+func (c *PoolController) reconcileCycle(ctx context.Context) (hung []hungRunner, err error) {
 	c.provisionMu.Lock()
 	defer c.provisionMu.Unlock()
 	ctx = c.withDeregisterBudget(ctx)
@@ -587,7 +597,7 @@ func (c *PoolController) Reconcile(ctx context.Context) error {
 	c.mu.RUnlock()
 
 	if state == StatePaused || state == StateStopped {
-		return nil
+		return nil, nil
 	}
 
 	// 1. Audit containers across all pools
@@ -618,7 +628,7 @@ func (c *PoolController) Reconcile(ctx context.Context) error {
 	// 4. Load active pools from DB
 	pools, err := c.loadPools(ctx)
 	if err != nil {
-		return fmt.Errorf("loading pools for reconcile: %w", err)
+		return nil, fmt.Errorf("loading pools for reconcile: %w", err)
 	}
 	c.refreshPoolIDs(pools)
 
@@ -678,8 +688,8 @@ func (c *PoolController) Reconcile(ctx context.Context) error {
 		c.drainPool(ctx, removed.id, removed.name, 0, true)
 	}
 
-	// 6. Force-terminate busy runners whose job exceeds max_runner_lifetime_seconds (docs/03 §4, §7; docs/23)
-	c.checkHungRunners(ctx, pools)
+	// 6. Pick the busy runners whose job exceeds max_runner_lifetime_seconds (docs/03 §4, §7; docs/23)
+	hung = c.checkHungRunners(ctx, pools)
 
 	// 7. Reconcile pool targets (converges up or down to live targets)
 	for _, p := range pools {
@@ -692,7 +702,7 @@ func (c *PoolController) Reconcile(ctx context.Context) error {
 	c.lastHeartbeat = time.Now()
 	c.mu.Unlock()
 
-	return nil
+	return hung, nil
 }
 
 // CheckHungRunners inspects all pools and force-terminates busy runners whose
@@ -700,21 +710,42 @@ func (c *PoolController) Reconcile(ctx context.Context) error {
 // assignment (docs/03 §4, §7; docs/23). Idle standbys are never terminated; the
 // kill records a job_history 'timeout' row for the mid-job runner.
 func (c *PoolController) CheckHungRunners(ctx context.Context) error {
+	hung, err := c.findHungRunners(ctx)
+	if err != nil {
+		return err
+	}
+	c.terminateHungRunners(ctx, hung)
+	return nil
+}
+
+func (c *PoolController) findHungRunners(ctx context.Context) ([]hungRunner, error) {
 	c.provisionMu.Lock()
 	defer c.provisionMu.Unlock()
 
 	pools, err := c.loadPools(ctx)
 	if err != nil {
-		return fmt.Errorf("loading pools for hung check: %w", err)
+		return nil, fmt.Errorf("loading pools for hung check: %w", err)
 	}
 
-	c.checkHungRunners(ctx, pools)
-	return nil
+	return c.checkHungRunners(ctx, pools), nil
 }
 
-func (c *PoolController) checkHungRunners(ctx context.Context, pools []db.RunnerPool) {
+// hungRunner is a busy runner picked for lifetime termination.
+type hungRunner struct {
+	poolID   int64
+	poolName string
+	r        RunnerStatus
+	anchor   time.Time
+	now      time.Time
+}
+
+// checkHungRunners picks the runners to lifetime-terminate and marks them as
+// stopping. The caller holds provisionMu and must pass the result to
+// terminateHungRunners after releasing it: stopping a runner waits for its job
+// to be cancelled (RUN-319), which must not delay spawning.
+func (c *PoolController) checkHungRunners(ctx context.Context, pools []db.RunnerPool) (hung []hungRunner) {
 	if c.engine == nil || c.reconciler == nil {
-		return
+		return nil
 	}
 
 	now := time.Now().UTC()
@@ -759,7 +790,9 @@ func (c *PoolController) checkHungRunners(ctx context.Context, pools []db.Runner
 					"anchor_source", anchorSrc,
 				)
 
-				c.terminateHungRunner(ctx, p.ID, p.Name, r, anchor, now)
+				if c.markStopping(r.ID) {
+					hung = append(hung, hungRunner{poolID: p.ID, poolName: p.Name, r: r, anchor: anchor, now: now})
+				}
 			}
 		}
 	}
@@ -803,7 +836,9 @@ func (c *PoolController) checkHungRunners(ctx context.Context, pools []db.Runner
 					"anchor", anchor,
 				)
 
-				c.terminateHungRunner(ctx, poolID, entry.name, r, anchor, now)
+				if c.markStopping(r.ID) {
+					hung = append(hung, hungRunner{poolID: poolID, poolName: entry.name, r: r, anchor: anchor, now: now})
+				}
 			}
 		}
 
@@ -814,6 +849,7 @@ func (c *PoolController) checkHungRunners(ctx context.Context, pools []db.Runner
 			c.logger.Info("graceful drain complete", "pool", entry.name, "pool_id", poolID)
 		}
 	}
+	return hung
 }
 
 // busyAnchor returns the docs/23 lifetime clock for a busy runner: BusySince
@@ -837,29 +873,46 @@ func (c *PoolController) busyAnchor(poolName string, r RunnerStatus) (time.Time,
 	return anchor, src, true
 }
 
+// terminateHungRunners stops the picked runners in parallel, then lets queued
+// requests use the freed capacity. It must be called without provisionMu.
+func (c *PoolController) terminateHungRunners(ctx context.Context, hung []hungRunner) {
+	if len(hung) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, h := range hung {
+		wg.Add(1)
+		go func(h hungRunner) {
+			defer wg.Done()
+			defer c.unmarkStopping(h.r.ID)
+			c.terminateHungRunner(ctx, h.poolID, h.poolName, h.r, h.anchor, h.now)
+		}(h)
+	}
+	wg.Wait()
+
+	c.provisionMu.Lock()
+	defer c.provisionMu.Unlock()
+	c.drainQueue(ctx)
+}
+
 // terminateHungRunner force-terminates a busy runner that exceeded its
 // lifetime limit — shared by the per-pool lifetime check (docs/23 §4.3) and
 // the graceful-drain backstop (docs/25 §4.4). anchor is the docs/23 busy
 // clock the elapsed time was measured from; job-history rows for deleted
 // pools are already cascade-gone, making the timeout record a benign no-op
 // (docs/25 §4.3).
+//
+// The row is recorded before the stop: the runner reports the cancelled job
+// while it stops, and that webhook must find the row already closed as
+// 'timeout'.
 func (c *PoolController) terminateHungRunner(ctx context.Context, poolID int64, poolName string, r RunnerStatus, anchor, now time.Time) {
-	// Capture, terminate, untrack, and record via the RUN-186 choke point;
-	// logPath feeds the job_history timeout row below.
-	logPath, termErr := c.terminateAndRecord(ctx, removalOpts{
-		poolID:  poolID,
-		r:       r,
-		reason:  RemovalReasonLifetimeLimit,
-		untrack: true,
-	})
-	if termErr != nil {
-		c.logger.Error("failed to force terminate hung runner", "id", r.ID, "err", termErr)
-	}
-
 	// Record timeout in job_history (docs/21 §5.2, docs/23 §4.3): every
 	// lifetime termination is mid-job (busy-only switch, docs/23 §4.3); the
 	// row anchors at the same clock that fired the kill, not at spawn.
-	if c.jobRecorder != nil {
+	recordTimeout := func(logPath string) {
+		if c.jobRecorder == nil {
+			return
+		}
 		runnerName := r.Name
 		if runnerName == "" {
 			runnerName = r.ID
@@ -869,8 +922,17 @@ func (c *PoolController) terminateHungRunner(ctx context.Context, poolID int64, 
 		}
 	}
 
-	// Capacity freed up, drain internal queue.
-	c.drainQueue(ctx)
+	// Capture, terminate, untrack, and record via the RUN-186 choke point.
+	_, termErr := c.terminateAndRecord(ctx, removalOpts{
+		poolID:     poolID,
+		r:          r,
+		reason:     RemovalReasonLifetimeLimit,
+		untrack:    true,
+		beforeStop: recordTimeout,
+	})
+	if termErr != nil {
+		c.logger.Error("failed to force terminate hung runner", "id", r.ID, "err", termErr)
+	}
 }
 
 // removalOpts carries the per-path context for terminateAndRecord.
@@ -882,6 +944,8 @@ type removalOpts struct {
 	deregErr    error  // deregisterRunner result (nil = ok or does not apply)
 	untrack     bool   // remove the runner from reconciler tracking after termination
 	skipCapture string // non-empty: capture is skipped and this reason is recorded
+	// beforeStop, when set, runs between the log capture and the stop.
+	beforeStop func(logPath string)
 }
 
 // terminateAndRecord is the RUN-186 removal choke point (docs/28 §5.2):
@@ -919,6 +983,10 @@ func (c *PoolController) terminateAndRecord(ctx context.Context, o removalOpts) 
 		capture.Skipped = "capture disabled"
 	}
 
+	if o.beforeStop != nil {
+		o.beforeStop(capture.File)
+	}
+
 	termErr := error(nil)
 	if c.engine != nil {
 		termErr = c.engine.TerminateRunner(ctx, o.r.ID)
@@ -947,6 +1015,20 @@ func (c *PoolController) terminateAndRecord(ctx context.Context, o removalOpts) 
 		Capture:      capture,
 	})
 	return capture.File, termErr
+}
+
+// markStopping records that a lifetime stop of the container is in flight. It
+// returns false when one already is.
+func (c *PoolController) markStopping(containerID string) bool {
+	_, loaded := c.stopping.LoadOrStore(containerID, struct{}{})
+	return !loaded
+}
+
+func (c *PoolController) unmarkStopping(containerID string) { c.stopping.Delete(containerID) }
+
+func (c *PoolController) isStopping(containerID string) bool {
+	_, ok := c.stopping.Load(containerID)
+	return ok
 }
 
 // markEngineRemoved records that the supervisor itself just removed a
@@ -1065,6 +1147,12 @@ func (c *PoolController) reapContainer(ctx context.Context, containerID string, 
 	// untracks the runner, and the close below must still know which open
 	// job row belongs to this container (RUN-252).
 	runnerName, forgeID := c.trackedJobRunner(poolID, containerID)
+
+	if c.isStopping(containerID) {
+		// A lifetime stop is in flight: it captures, removes and records the
+		// runner itself, and has closed the job row.
+		return
+	}
 
 	if c.wasRemovedByUs(containerID) {
 		// Echo branch: the removal that already happened captured the logs and
@@ -3125,6 +3213,9 @@ func (c *PoolController) drainPool(ctx context.Context, poolID int64, poolName s
 
 	tracked := c.reconciler.TrackedPoolRunners(poolID)
 	busyLeft := 0
+	// A hard drain stops busy runners, each of which can take seconds to
+	// cancel its job (RUN-319): stop them all at once.
+	var wg sync.WaitGroup
 	for _, r := range tracked {
 		if r.State != "running" {
 			continue
@@ -3139,11 +3230,23 @@ func (c *PoolController) drainPool(ctx context.Context, poolID int64, poolName s
 		}
 		// Pool deletion is destructive by definition (docs/25 §4.2): a busy veto
 		// must not block hard cleanup, the removed-pool fallback reconciles.
-		deregErr := c.deregisterRunner(ctx, r)
-		_, _ = c.terminateAndRecord(ctx, removalOpts{
-			poolID: poolID, r: r, reason: RemovalReasonPoolDrain, deregErr: deregErr, untrack: true,
-		})
+		stop := func() {
+			deregErr := c.deregisterRunner(ctx, r)
+			_, _ = c.terminateAndRecord(ctx, removalOpts{
+				poolID: poolID, r: r, reason: RemovalReasonPoolDrain, deregErr: deregErr, untrack: true,
+			})
+		}
+		if !r.IsBusy {
+			stop() // an idle runner stops at once
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			stop()
+		}()
 	}
+	wg.Wait()
 
 	// Diagnostics removal happens in both modes: the pool row is gone either
 	// way (docs/25 §4.2). The queue was purged first (above).

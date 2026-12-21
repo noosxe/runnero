@@ -392,6 +392,12 @@ func (c *Client) spawn(ctx context.Context, config orchestrator.RunnerConfig, ta
 		Env:    env,
 		Labels: labels,
 	}
+	if taskType == orchestrator.TaskTypeRunner {
+		// `docker stop` and a Docker daemon shutdown give a runner the same
+		// time to cancel its job as a supervisor stop does (RUN-319).
+		stopTimeout := runnerStopTimeoutSec
+		containerConfig.StopTimeout = &stopTimeout
+	}
 
 	networkName := config.Network
 	if networkName == "" {
@@ -532,11 +538,9 @@ func isRemovalRace(err error) bool {
 	return cerrdefs.IsNotFound(err) || cerrdefs.IsConflict(err)
 }
 
-// runnerStopTimeoutSec is how long docker waits after SIGTERM before it
-// SIGKILLs a runner container (RUN-306). The entrypoint stops the agent in
-// 1-2s, so this is only a fallback; it is kept short so a drain shutdown of
-// idle runners fits well inside the supervisor's own stop grace period.
-const runnerStopTimeoutSec = 5
+// runnerStopTimeoutSec is orchestrator.RunnerStopTimeout in the engine API's
+// unit.
+const runnerStopTimeoutSec = int(orchestrator.RunnerStopTimeout / time.Second)
 
 // TerminateRunner gracefully stops and removes a runner container.
 // Concurrent-removal races are benign and return nil (RUN-121).

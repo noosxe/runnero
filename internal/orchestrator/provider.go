@@ -12,6 +12,14 @@ const (
 	DefaultNetworkName = "runnero-supervisor"
 )
 
+// RunnerStopTimeout is how long the engine waits after SIGTERM before it
+// SIGKILLs a runner container, both for supervisor stops and as the
+// container's StopTimeout, which `docker stop` and a Docker daemon shutdown
+// use. It only matters to a runner that has a job: cancelling and reporting it
+// takes the entrypoint up to 25s (docs/18 §3.9). An idle runner exits in
+// 1-2s, and the entrypoint cuts off a hung idle agent after 4s.
+const RunnerStopTimeout = 30 * time.Second
+
 // RunnerConfig defines parameters for spawning an ephemeral runner or task container.
 type RunnerConfig struct {
 	Name        string   `json:"name"`
