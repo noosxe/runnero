@@ -110,7 +110,7 @@ runner image, on Docker Engine 29.10.
   `cache-proxy` subcommand and nothing else.
 - Each cache-enabled pool also gets its own **pool network**. Today all runners
   of all pools share the `runnero-supervisor` bridge; pools without the cache
-  stay there (§5.2, open question 1).
+  stay there (§5.2).
 - Runners of that pool are spawned with a **link alias** that points the
   results host at the cache container.
 - The cache container terminates TLS for that one hostname with a certificate
@@ -195,7 +195,7 @@ the shared `runnero-supervisor` bridge, and runners keep Docker's default
 capabilities, `NET_RAW` included. A cache container on that bridge would be
 reachable from every pool, by address and by name.
 
-| | A. Own network per cache-enabled pool (recommended) | B. Only allow the cache on a network that one pool uses | C. Keep the shared bridge, rely on the token check |
+| | A. Own network per cache-enabled pool (chosen) | B. Only allow the cache on a network that one pool uses | C. Keep the shared bridge, rely on the token check |
 | :--- | :--- | :--- | :--- |
 | Who can reach a cache container | Runners of its own pool | Runners of its own pool | Runners of every pool |
 | What separates pools | Docker's isolation between bridges, plus the token check | Same | Only the token check: a flaw in the server is open to every pool, and any pool can overload any cache |
@@ -203,7 +203,7 @@ reachable from every pool, by address and by name.
 | Adoption after a restart | Unchanged: runners are found by label, not by network | Unchanged | Unchanged |
 | Cost | One Docker network per enabled pool, and its cleanup | Manual setup by the operator | None |
 
-**Recommendation: A.** It has the isolation of B without asking the operator
+**Decision: A.** It has the isolation of B without asking the operator
 for anything. The token check in §8.1 is needed in all three cases and stays as
 the second layer.
 
@@ -624,7 +624,7 @@ scoping by repository and ref.
 | Release cadence | Follows runnero | Independent and fast: five minor or major releases from September to December 2026, one of them a rewrite in another language |
 | Protocol changes at GitHub | Have to be followed here | Followed upstream |
 
-**Recommendation: implement it in Go.** The hard part of this feature is the
+**Decision: implement it in Go.** The hard part of this feature is the
 interceptor, which is needed in both cases. What a second server would save is
 small, and it would add a foreign runtime to the most exposed component. The
 last row is the real cost. It is limited by the fallback to GitHub, by a test
@@ -1229,24 +1229,25 @@ built:
 - **A shared cache volume in the runners.** Excluded by §2. It would also let
   jobs write to each other's caches without any check.
 
-## 12. Open questions
+## 12. Decisions
 
-1. **Network** (§5.2). Give each cache-enabled pool its own Docker network
-   (recommended), or keep all pools on the shared bridge and rely on the token
-   check alone? The first costs one network per enabled pool, out of about 30
-   that an engine has by default. The second leaves every cache container
-   reachable from every pool.
-2. **Pools with Docker access.** Allow the cache with a notice (recommended: it
-   adds no privilege, and the wizard preselects Docker access), or refuse it
-   there?
-3. **Interception on the log path** (§3, §8.3). It is inherent to the
-   network-level approach: tokens and logs pass through the cache container, and
-   a crash can cost a running job a piece of its log. Is opt-in per pool with
-   automatic fallback to GitHub acceptable?
-4. **Defaults:** 50 GiB per pool, 10 GiB per repository, 7 days unused.
-5. **Storage location.** Named volumes only for the first version
-   (recommended), or a configurable host path as well, for hosts whose Docker
-   data root is on a small disk?
-6. **Cold start.** One miss per key after enabling (recommended), or copy
-   entries from GitHub's cache on the first miss? Copying is possible but makes
-   the server fetch and store data from the internet on behalf of a job.
+1. **Network: a Docker network of its own for each cache-enabled pool** (§5.2).
+   A cache container is then reachable only from its own pool. On the shared
+   bridge, only the token check would separate pools. The cost is one of the
+   about 30 networks that an engine has by default.
+2. **Pools with Docker access: allowed, with a notice** (§8.3). The cache adds
+   no privilege to jobs that already control the host, and the wizard preselects
+   Docker access, so refusing it would exclude every pool with that default.
+3. **Interception on the log path: accepted**, as opt-in per pool with automatic
+   fallback to GitHub (§3, §5.5, §8.3). It is inherent to a solution without
+   workflow changes or a runner patch. A crash can cost a running job a piece of
+   its log, but not its result.
+4. **Defaults: 50 GiB per pool, 10 GiB per repository, removal after 7 days
+   unused** (§9.2). The last two are GitHub's own values, so workflows see the
+   limits they know. The pool size bounds the use of the host's disk.
+5. **Storage location: named volumes only in the first version** (§9.1). They
+   need no host path, which a supervisor in a container does not know. The cost
+   is that the cache is on the same disk as Docker's data root.
+6. **Cold start: one miss per key after enabling**, with no import from GitHub's
+   cache. An import would make the server fetch and store data from the internet
+   on behalf of a job, to save a single miss.
