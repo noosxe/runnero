@@ -11,6 +11,28 @@ import (
 	"time"
 )
 
+const adoptQueuedAtOnOpenRunnerRow = `-- name: AdoptQueuedAtOnOpenRunnerRow :execrows
+UPDATE job_history
+SET queued_at = COALESCE(queued_at, ?)
+WHERE pool_id = ? AND runner_name = ? AND completed_at IS NULL
+`
+
+type AdoptQueuedAtOnOpenRunnerRowParams struct {
+	QueuedAt   sql.NullTime `json:"queued_at"`
+	PoolID     int64        `json:"pool_id"`
+	RunnerName string       `json:"runner_name"`
+}
+
+// Poll close with an external job id while a webhook stub for the same job is
+// still open: the stub is deleted and its queued_at moves to the runner's row.
+func (q *Queries) AdoptQueuedAtOnOpenRunnerRow(ctx context.Context, arg AdoptQueuedAtOnOpenRunnerRowParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, adoptQueuedAtOnOpenRunnerRow, arg.QueuedAt, arg.PoolID, arg.RunnerName)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const attachWebhookToTransition = `-- name: AttachWebhookToTransition :execrows
 UPDATE job_history
 SET job_id = ?,
@@ -343,6 +365,48 @@ func (q *Queries) DeleteOpenTransitionRowsByRunner(ctx context.Context, arg Dele
 	return result.RowsAffected()
 }
 
+const fillWebhookJobDetails = `-- name: FillWebhookJobDetails :execrows
+UPDATE job_history
+SET runner_name = CASE WHEN COALESCE(runner_name, '') = '' THEN ? ELSE runner_name END,
+    queued_at = COALESCE(queued_at, ?),
+    started_at = COALESCE(started_at, ?),
+    run_id = COALESCE(run_id, ?),
+    workflow_name = COALESCE(workflow_name, ?),
+    head_branch = COALESCE(head_branch, ?),
+    head_sha = COALESCE(head_sha, ?)
+WHERE id = ?
+`
+
+type FillWebhookJobDetailsParams struct {
+	RunnerName   string         `json:"runner_name"`
+	QueuedAt     sql.NullTime   `json:"queued_at"`
+	StartedAt    sql.NullTime   `json:"started_at"`
+	RunID        sql.NullInt64  `json:"run_id"`
+	WorkflowName sql.NullString `json:"workflow_name"`
+	HeadBranch   sql.NullString `json:"head_branch"`
+	HeadSha      sql.NullString `json:"head_sha"`
+	ID           int64          `json:"id"`
+}
+
+// Fill-only merge of a late 'in_progress' event into the job's row: status and
+// completed_at are never touched, and set columns are never overwritten.
+func (q *Queries) FillWebhookJobDetails(ctx context.Context, arg FillWebhookJobDetailsParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, fillWebhookJobDetails,
+		arg.RunnerName,
+		arg.QueuedAt,
+		arg.StartedAt,
+		arg.RunID,
+		arg.WorkflowName,
+		arg.HeadBranch,
+		arg.HeadSha,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const getHourlyJobStatsSince = `-- name: GetHourlyJobStatsSince :many
 SELECT
     strftime('%Y-%m-%dT%H:00:00Z', created_at) as bucket_hour,
@@ -524,6 +588,34 @@ func (q *Queries) GetOpenWebhookJobByID(ctx context.Context, jobID sql.NullInt64
 	row := q.db.QueryRowContext(ctx, getOpenWebhookJobByID, jobID)
 	var i GetOpenWebhookJobByIDRow
 	err := row.Scan(&i.ID, &i.RunnerName, &i.QueuedAt)
+	return i, err
+}
+
+const getWebhookJobByID = `-- name: GetWebhookJobByID :one
+SELECT id, runner_name, queued_at, started_at FROM job_history
+WHERE job_id = ?
+LIMIT 1
+`
+
+type GetWebhookJobByIDRow struct {
+	ID         int64        `json:"id"`
+	RunnerName string       `json:"runner_name"`
+	QueuedAt   sql.NullTime `json:"queued_at"`
+	StartedAt  sql.NullTime `json:"started_at"`
+}
+
+// Row carrying the external job id in any state (open or closed). Lets
+// 'in_progress' fill in a row a 'completed' event or the death path already
+// closed instead of inserting a duplicate.
+func (q *Queries) GetWebhookJobByID(ctx context.Context, jobID sql.NullInt64) (GetWebhookJobByIDRow, error) {
+	row := q.db.QueryRowContext(ctx, getWebhookJobByID, jobID)
+	var i GetWebhookJobByIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.RunnerName,
+		&i.QueuedAt,
+		&i.StartedAt,
+	)
 	return i, err
 }
 
@@ -1013,7 +1105,6 @@ ON CONFLICT(job_id) DO UPDATE SET
     workflow_name = COALESCE(excluded.workflow_name, job_history.workflow_name),
     head_branch = COALESCE(excluded.head_branch, job_history.head_branch),
     head_sha = COALESCE(excluded.head_sha, job_history.head_sha)
-WHERE job_history.completed_at IS NULL
 RETURNING id
 `
 
@@ -1028,8 +1119,9 @@ type UpsertWebhookQueuedJobParams struct {
 }
 
 // Webhook 'queued' upsert keyed by the external job id (docs/21 section 5.5).
-// Conflicts only fill in missing metadata: status, runner assignment, and the
-// original queued_at are never rewritten by a (re)delivery.
+// Conflicts only fill in missing metadata, on open and closed rows alike (a
+// 'queued' delivery can land after 'completed'): status, runner assignment,
+// completion and the original queued_at are never rewritten by a (re)delivery.
 func (q *Queries) UpsertWebhookQueuedJob(ctx context.Context, arg UpsertWebhookQueuedJobParams) (int64, error) {
 	row := q.db.QueryRowContext(ctx, upsertWebhookQueuedJob,
 		arg.PoolID,

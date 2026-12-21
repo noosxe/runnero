@@ -176,6 +176,15 @@ Open rows must not survive forever:
   id) with the job id stamped on. Rows closed as `interrupted`/`timeout` are
   never upgraded — the forge conclusion then describes a requeued job, not
   the death-closed row.
+- **Idempotent recording (RUN-326).** `job_id` is unique, so every writer is an
+  upsert or a fill-only merge and any event order or redelivery is safe:
+  `queued` conflicts only fill missing columns (open or closed row; the first
+  `queued_at`, status and completion are never rewritten); an `in_progress`
+  that finds the job's row already closed (`completed` or the death path won
+  the race) fills `runner_name`, `started_at`, `queued_at` and metadata where
+  empty, and never changes `status` or `completed_at`; a poll close carrying a
+  job id absorbs a still-open queued stub (keeping its `queued_at`) and skips
+  the enrichment when another row already owns the id.
 - Deduplication invariant (all writers): **at most one open row per runner**
   (partial unique index `WHERE completed_at IS NULL`). Webhook rows created before
   a transition row for the same job are merged by job id; transition rows never

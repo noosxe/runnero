@@ -12,6 +12,9 @@ import (
 
 type Querier interface {
 	AddPoolTarget(ctx context.Context, arg AddPoolTargetParams) (PoolTarget, error)
+	// Poll close with an external job id while a webhook stub for the same job is
+	// still open: the stub is deleted and its queued_at moves to the runner's row.
+	AdoptQueuedAtOnOpenRunnerRow(ctx context.Context, arg AdoptQueuedAtOnOpenRunnerRowParams) (int64, error)
 	// Webhook 'in_progress' arriving after (or before) the busy-sync transition
 	// row: attach the external identity and timestamps to the runner's open row
 	// (docs/21 section 5.5 merge rule 3). queued_at is adopted from the forge event -
@@ -79,6 +82,9 @@ type Querier interface {
 	DeleteSessionByTokenHash(ctx context.Context, tokenHash string) error
 	DeleteSessionsByUserId(ctx context.Context, userID int64) error
 	DeleteWebauthnCredentialByIdAndUserId(ctx context.Context, arg DeleteWebauthnCredentialByIdAndUserIdParams) (int64, error)
+	// Fill-only merge of a late 'in_progress' event into the job's row: status and
+	// completed_at are never touched, and set columns are never overwritten.
+	FillWebhookJobDetails(ctx context.Context, arg FillWebhookJobDetailsParams) (int64, error)
 	GetAdminUserById(ctx context.Context, id int64) (AdminUser, error)
 	GetAdminUserByUsername(ctx context.Context, username string) (AdminUser, error)
 	GetAppSetting(ctx context.Context, key string) (AppSetting, error)
@@ -109,6 +115,10 @@ type Querier interface {
 	GetWebauthnCredentialById(ctx context.Context, credentialID []byte) (WebauthnCredential, error)
 	// Ownership-scoped single-row fetch for Rename/Delete pre-checks.
 	GetWebauthnCredentialByIdAndUserId(ctx context.Context, arg GetWebauthnCredentialByIdAndUserIdParams) (WebauthnCredential, error)
+	// Row carrying the external job id in any state (open or closed). Lets
+	// 'in_progress' fill in a row a 'completed' event or the death path already
+	// closed instead of inserting a duplicate.
+	GetWebhookJobByID(ctx context.Context, jobID sql.NullInt64) (GetWebhookJobByIDRow, error)
 	// Durable login rate limiter state (RUN-238, docs/32 section 4.2): one row
 	// per failed login attempt, keyed by username+IP (rateLimitKey). The limiter
 	// writes through on every failure, deletes a key's rows on successful login,
@@ -192,8 +202,9 @@ type Querier interface {
 	// closed completed row and stamp the job id onto it.
 	UpgradeLatestNullJobRowConclusion(ctx context.Context, arg UpgradeLatestNullJobRowConclusionParams) (int64, error)
 	// Webhook 'queued' upsert keyed by the external job id (docs/21 section 5.5).
-	// Conflicts only fill in missing metadata: status, runner assignment, and the
-	// original queued_at are never rewritten by a (re)delivery.
+	// Conflicts only fill in missing metadata, on open and closed rows alike (a
+	// 'queued' delivery can land after 'completed'): status, runner assignment,
+	// completion and the original queued_at are never rewritten by a (re)delivery.
 	UpsertWebhookQueuedJob(ctx context.Context, arg UpsertWebhookQueuedJobParams) (int64, error)
 }
 

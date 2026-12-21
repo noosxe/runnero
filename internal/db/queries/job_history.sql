@@ -154,8 +154,9 @@ WHERE completed_at IS NULL
 
 -- name: UpsertWebhookQueuedJob :one
 -- Webhook 'queued' upsert keyed by the external job id (docs/21 section 5.5).
--- Conflicts only fill in missing metadata: status, runner assignment, and the
--- original queued_at are never rewritten by a (re)delivery.
+-- Conflicts only fill in missing metadata, on open and closed rows alike (a
+-- 'queued' delivery can land after 'completed'): status, runner assignment,
+-- completion and the original queued_at are never rewritten by a (re)delivery.
 INSERT INTO job_history (
     pool_id,
     job_id,
@@ -176,13 +177,40 @@ ON CONFLICT(job_id) DO UPDATE SET
     workflow_name = COALESCE(excluded.workflow_name, job_history.workflow_name),
     head_branch = COALESCE(excluded.head_branch, job_history.head_branch),
     head_sha = COALESCE(excluded.head_sha, job_history.head_sha)
-WHERE job_history.completed_at IS NULL
 RETURNING id;
 
 -- name: GetOpenWebhookJobByID :one
 SELECT id, runner_name, queued_at FROM job_history
 WHERE job_id = ? AND completed_at IS NULL
 LIMIT 1;
+
+-- name: GetWebhookJobByID :one
+-- Row carrying the external job id in any state (open or closed). Lets
+-- 'in_progress' fill in a row a 'completed' event or the death path already
+-- closed instead of inserting a duplicate.
+SELECT id, runner_name, queued_at, started_at FROM job_history
+WHERE job_id = ?
+LIMIT 1;
+
+-- name: FillWebhookJobDetails :execrows
+-- Fill-only merge of a late 'in_progress' event into the job's row: status and
+-- completed_at are never touched, and set columns are never overwritten.
+UPDATE job_history
+SET runner_name = CASE WHEN COALESCE(runner_name, '') = '' THEN ? ELSE runner_name END,
+    queued_at = COALESCE(queued_at, ?),
+    started_at = COALESCE(started_at, ?),
+    run_id = COALESCE(run_id, ?),
+    workflow_name = COALESCE(workflow_name, ?),
+    head_branch = COALESCE(head_branch, ?),
+    head_sha = COALESCE(head_sha, ?)
+WHERE id = ?;
+
+-- name: AdoptQueuedAtOnOpenRunnerRow :execrows
+-- Poll close with an external job id while a webhook stub for the same job is
+-- still open: the stub is deleted and its queued_at moves to the runner's row.
+UPDATE job_history
+SET queued_at = COALESCE(queued_at, ?)
+WHERE pool_id = ? AND runner_name = ? AND completed_at IS NULL;
 
 -- name: PromoteWebhookStubToRunning :execrows
 -- Webhook 'in_progress' with a queued stub but no transition row: promote the
