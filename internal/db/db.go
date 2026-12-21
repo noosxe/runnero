@@ -241,7 +241,46 @@ func (d *DB) OpenTransitionJob(ctx context.Context, poolID int64, runnerName str
 // forge's external job id (docs/21 §5.3); zero leaves any existing value
 // untouched. A no-op when no row is open.
 func (d *DB) CloseTransitionJob(ctx context.Context, poolID int64, runnerName, status string, jobID int64, logPath string, completedAt time.Time) error {
-	if _, err := d.CloseOpenJobRow(ctx, CloseOpenJobRowParams{
+	tx, err := d.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("beginning transition close transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	q := d.WithTx(tx)
+
+	// The unique job_id index admits one row per external job. When the
+	// webhook path already created a row for this job, absorb an open
+	// runner-less queued stub (keeping its queued_at), or skip the enrichment
+	// when another row already owns the id (RUN-326).
+	if jobID > 0 {
+		existing, err := q.GetWebhookJobByID(ctx, sql.NullInt64{Int64: jobID, Valid: true})
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return fmt.Errorf("checking job id owner: %w", err)
+		default:
+			open, openErr := q.GetOpenJobRow(ctx, GetOpenJobRowParams{PoolID: poolID, RunnerName: runnerName})
+			switch {
+			case openErr == nil && open == existing.ID:
+				// The runner's own row already carries the id.
+			case openErr == nil && existing.RunnerName == "" && !existing.StartedAt.Valid:
+				if err := q.DeleteJobRowByID(ctx, existing.ID); err != nil {
+					return fmt.Errorf("deleting absorbed queued stub: %w", err)
+				}
+				if _, err := q.AdoptQueuedAtOnOpenRunnerRow(ctx, AdoptQueuedAtOnOpenRunnerRowParams{
+					QueuedAt:   existing.QueuedAt,
+					PoolID:     poolID,
+					RunnerName: runnerName,
+				}); err != nil {
+					return fmt.Errorf("adopting queued_at from stub: %w", err)
+				}
+			default:
+				jobID = 0
+			}
+		}
+	}
+
+	if _, err := q.CloseOpenJobRow(ctx, CloseOpenJobRowParams{
 		CompletedAt:      sql.NullTime{Time: completedAt.UTC(), Valid: !completedAt.IsZero()},
 		Status:           status,
 		LogRetentionPath: sql.NullString{String: logPath, Valid: logPath != ""},
@@ -251,7 +290,7 @@ func (d *DB) CloseTransitionJob(ctx context.Context, poolID int64, runnerName, s
 	}); err != nil {
 		return fmt.Errorf("closing transition job row: %w", err)
 	}
-	return nil
+	return tx.Commit()
 }
 
 // JobRunnerKey identifies the runner an open job_history row belongs to.
@@ -378,6 +417,20 @@ func (d *DB) RecordWebhookStarted(ctx context.Context, poolID, jobID int64, runn
 		return fmt.Errorf("checking open transition row: %w", transErr)
 	}
 
+	// A row carrying this job id that is already closed (a 'completed' event or
+	// the death handler beat this 'in_progress'): fill it in, never insert.
+	var closed GetWebhookJobByIDRow
+	hasClosed := false
+	if !hasStub {
+		row, err := q.GetWebhookJobByID(ctx, sql.NullInt64{Int64: jobID, Valid: true})
+		switch {
+		case err == nil:
+			closed, hasClosed = row, true
+		case !errors.Is(err, sql.ErrNoRows):
+			return fmt.Errorf("checking closed webhook job row: %w", err)
+		}
+	}
+
 	// Prefer the queued_at already recorded on the stub (first delivery wins).
 	effQueued := queuedAt
 	if hasStub && stub.QueuedAt.Valid && !stub.QueuedAt.Time.IsZero() {
@@ -385,6 +438,21 @@ func (d *DB) RecordWebhookStarted(ctx context.Context, poolID, jobID int64, runn
 	}
 
 	switch {
+	case hasClosed:
+		// Status and completed_at stay as the closing event set them; only
+		// missing columns (runner, started_at, queued_at, metadata) are filled.
+		if _, err := q.FillWebhookJobDetails(ctx, FillWebhookJobDetailsParams{
+			RunnerName:   runnerName,
+			QueuedAt:     sql.NullTime{Time: effQueued.UTC(), Valid: !effQueued.IsZero()},
+			StartedAt:    sql.NullTime{Time: startedAt.UTC(), Valid: !startedAt.IsZero()},
+			RunID:        sql.NullInt64{Int64: meta.RunID, Valid: meta.RunID != 0},
+			WorkflowName: sql.NullString{String: meta.WorkflowName, Valid: meta.WorkflowName != ""},
+			HeadBranch:   sql.NullString{String: meta.HeadBranch, Valid: meta.HeadBranch != ""},
+			HeadSha:      sql.NullString{String: meta.HeadSHA, Valid: meta.HeadSHA != ""},
+			ID:           closed.ID,
+		}); err != nil {
+			return fmt.Errorf("filling closed webhook job row: %w", err)
+		}
 	case hasStub && hasTransition:
 		// Absorb the stub into the runner-owned transition row. The stub is
 		// deleted FIRST — both rows would transiently carry the same external

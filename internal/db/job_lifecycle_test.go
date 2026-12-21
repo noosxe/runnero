@@ -644,3 +644,118 @@ func TestCloseTransitionJobEnrichesJobID(t *testing.T) {
 		}
 	}
 }
+
+// TestRecordWebhookIdempotentAcrossEvents covers RUN-326: the same job
+// recorded from several webhook events and polling, in any order, must never
+// fail on the unique job_id index and must keep every history column.
+func TestRecordWebhookIdempotentAcrossEvents(t *testing.T) {
+	ctx := context.Background()
+	queuedAt := time.Date(2026, 9, 7, 12, 0, 0, 0, time.UTC)
+	startedAt := queuedAt.Add(30 * time.Second)
+	completedAt := startedAt.Add(2 * time.Minute)
+	meta := WebhookJobMeta{RunID: 950, WorkflowName: "ci", HeadBranch: "main", HeadSHA: "aaa111"}
+
+	only := func(t *testing.T, database *DB) JobHistory {
+		t.Helper()
+		history, err := database.ListJobHistory(ctx, ListJobHistoryParams{Limit: 10})
+		if err != nil || len(history) != 1 {
+			t.Fatalf("expected exactly one row, got %d (err=%v)", len(history), err)
+		}
+		return history[0]
+	}
+	complete := func(t *testing.T, got JobHistory, status string) {
+		t.Helper()
+		if got.Status != status || got.RunnerName != "runnero-r-1" ||
+			!got.QueuedAt.Time.Equal(queuedAt) || !got.StartedAt.Time.Equal(startedAt) ||
+			!got.CompletedAt.Time.Equal(completedAt) || got.WorkflowName.String != "ci" {
+			t.Fatalf("incomplete or wrong row: %+v", got)
+		}
+	}
+
+	t.Run("queued then in_progress then completed", func(t *testing.T) {
+		database, poolID, cleanup := newJobLifecycleDB(t)
+		defer cleanup()
+		for _, err := range []error{
+			database.RecordWebhookQueued(ctx, poolID, 950, meta, queuedAt),
+			database.RecordWebhookStarted(ctx, poolID, 950, "runnero-r-1", startedAt, queuedAt, meta),
+			database.RecordWebhookCompleted(ctx, poolID, 950, "runnero-r-1", "success", completedAt),
+		} {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		complete(t, only(t, database), "success")
+	})
+
+	t.Run("completed before in_progress", func(t *testing.T) {
+		database, poolID, cleanup := newJobLifecycleDB(t)
+		defer cleanup()
+		for _, err := range []error{
+			database.RecordWebhookQueued(ctx, poolID, 950, meta, queuedAt),
+			database.RecordWebhookCompleted(ctx, poolID, 950, "runnero-r-1", "success", completedAt),
+			database.RecordWebhookStarted(ctx, poolID, 950, "runnero-r-1", startedAt, queuedAt, meta),
+		} {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The late in_progress fills started_at and must not reopen the row.
+		complete(t, only(t, database), "success")
+	})
+
+	t.Run("redelivered events", func(t *testing.T) {
+		database, poolID, cleanup := newJobLifecycleDB(t)
+		defer cleanup()
+		for i := 0; i < 2; i++ {
+			for _, err := range []error{
+				database.RecordWebhookQueued(ctx, poolID, 950, meta, queuedAt.Add(time.Duration(i)*time.Minute)),
+				database.RecordWebhookStarted(ctx, poolID, 950, "runnero-r-1", startedAt, queuedAt, meta),
+				database.RecordWebhookCompleted(ctx, poolID, 950, "runnero-r-1", "success", completedAt),
+			} {
+				if err != nil {
+					t.Fatalf("round %d: %v", i, err)
+				}
+			}
+		}
+		complete(t, only(t, database), "success")
+	})
+
+	t.Run("queued delivered after completed", func(t *testing.T) {
+		database, poolID, cleanup := newJobLifecycleDB(t)
+		defer cleanup()
+		for _, err := range []error{
+			database.RecordWebhookStarted(ctx, poolID, 950, "runnero-r-1", startedAt, time.Time{}, meta),
+			database.RecordWebhookCompleted(ctx, poolID, 950, "runnero-r-1", "success", completedAt),
+			database.RecordWebhookQueued(ctx, poolID, 950, meta, queuedAt),
+		} {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		complete(t, only(t, database), "success")
+	})
+
+	t.Run("poll closes the row before a late in_progress", func(t *testing.T) {
+		database, poolID, cleanup := newJobLifecycleDB(t)
+		defer cleanup()
+		if err := database.RecordWebhookQueued(ctx, poolID, 950, meta, queuedAt); err != nil {
+			t.Fatal(err)
+		}
+		// Poll path: transition row opened, then closed with the job id
+		// before the in_progress webhook lands.
+		if err := database.OpenTransitionJob(ctx, poolID, "runnero-r-1", startedAt); err != nil {
+			t.Fatal(err)
+		}
+		if err := database.CloseTransitionJob(ctx, poolID, "runnero-r-1", "completed", 950, "", completedAt); err != nil {
+			t.Fatal(err)
+		}
+		if err := database.RecordWebhookStarted(ctx, poolID, 950, "runnero-r-1", startedAt, queuedAt, meta); err != nil {
+			t.Fatalf("late in_progress failed: %v", err)
+		}
+		got := only(t, database)
+		if got.JobID.Int64 != 950 || got.Status != "completed" || got.RunnerName != "runnero-r-1" ||
+			!got.QueuedAt.Time.Equal(queuedAt) || !got.StartedAt.Time.Equal(startedAt) || !got.CompletedAt.Time.Equal(completedAt) {
+			t.Fatalf("incomplete row: %+v", got)
+		}
+	})
+}
