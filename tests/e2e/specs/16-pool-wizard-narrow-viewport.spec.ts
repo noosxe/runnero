@@ -25,6 +25,8 @@ async function expectFitsViewport(page: Page) {
       right: box.right,
     };
   });
+  // Guard: the narrow viewport must actually be applied.
+  expect(m.pageClient).toBe(NARROW.width);
   expect(m.pageScroll).toBeLessThanOrEqual(m.pageClient);
   expect(m.dialogScroll).toBeLessThanOrEqual(m.dialogClient);
   expect(m.left).toBeGreaterThanOrEqual(0);
@@ -32,7 +34,7 @@ async function expectFitsViewport(page: Page) {
 }
 
 test.describe("Flow 16: Pool wizard at a narrow viewport", () => {
-  test("edit wizard fits 360px on every step", async ({ authedPage: page }) => {
+  test("edit wizard fits 360px on every step", async ({ onboardedPage: page }) => {
     await page.setViewportSize(NARROW);
     await page.goto("/pools");
     await page.getByRole("button", { name: "Edit pool default-pool" }).click();
