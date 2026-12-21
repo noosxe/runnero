@@ -327,6 +327,9 @@ func TestRateLimitTransport_ContextCanceled(t *testing.T) {
 	client := &http.Client{Transport: transport}
 
 	_, err := client.Get(server.URL)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want errors.Is(context.Canceled)", err)
+	}
 	if !errors.Is(err, provider.ErrContextCanceled) {
 		t.Fatalf("expected ErrContextCanceled, got %v", err)
 	}

@@ -197,7 +197,7 @@ func (t *RateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error
 		_ = resp.Body.Close()
 
 		if sleepErr := t.SleepFn(req.Context(), delay); sleepErr != nil {
-			return nil, fmt.Errorf("%w: %v", ErrContextCanceled, sleepErr)
+			return nil, fmt.Errorf("%w: %w", ErrContextCanceled, sleepErr)
 		}
 	}
 
