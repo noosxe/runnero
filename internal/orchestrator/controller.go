@@ -295,13 +295,11 @@ type PoolController struct {
 	recycleMu          sync.Mutex
 	recycleRuns        map[int64]bool // pool id -> pass in flight; true = rerun requested by a newer edit
 	recycleWG          sync.WaitGroup
-	// deferredRecycles holds, per pool id, the idle runners whose recycle must
-	// be retried because deregistration could not be attempted. Guarded by
-	// recycleMu.
-	deferredRecycles map[int64]map[string]bool
-	// deregisterHolds maps a target or runner to when discretionary removals
-	// may try to deregister it again. Guarded by recycleMu.
-	deregisterHolds map[string]time.Time
+	// deregisterHolds maps a pool target to when discretionary removals may
+	// try to deregister on it again. Guarded by recycleMu.
+	deregisterHolds  map[string]time.Time
+	deregisterBudget time.Duration    // per cycle, see idleDeregisterBudget
+	now              func() time.Time // clock for deferral bookkeeping
 }
 
 // NewPoolController creates a new lifecycle control loop engine.
@@ -409,8 +407,9 @@ func NewPoolController(opts ControllerOptions) *PoolController {
 		bgCancel:                bgCancel,
 		idleRecycleTimeout:      recycleTimeout,
 		recycleRuns:             make(map[int64]bool),
-		deferredRecycles:        make(map[int64]map[string]bool),
 		deregisterHolds:         make(map[string]time.Time),
+		deregisterBudget:        idleDeregisterBudget,
+		now:                     time.Now,
 	}
 
 	// Legacy adoption (RUN-126): containers spawned before the pool-id label
@@ -560,6 +559,7 @@ func (c *PoolController) Boot(ctx context.Context) error {
 	}
 
 	// 4. Validate provider credentials & 5. Provision min_idle_runners
+	ctx = c.withDeregisterBudget(ctx)
 	for _, p := range pools {
 		if err := c.validateAndProvisionPool(ctx, p); err != nil {
 			c.logger.Error("failed validating or provisioning pool on boot", "pool", p.Name, "err", err)
@@ -580,6 +580,7 @@ func (c *PoolController) Boot(ctx context.Context) error {
 func (c *PoolController) Reconcile(ctx context.Context) error {
 	c.provisionMu.Lock()
 	defer c.provisionMu.Unlock()
+	ctx = c.withDeregisterBudget(ctx)
 
 	c.mu.RLock()
 	state := c.state
@@ -1565,58 +1566,93 @@ const (
 const (
 	// deregisterRetryInterval is how long discretionary removals leave a
 	// target alone after a failed deregistration on it. The runner that failed
-	// waits twice as long, so another one is tried next and a failure specific
-	// to one runner cannot starve the rest.
+	// waits twice as long, and candidates are tried oldest failure first, so
+	// failures specific to some runners cannot starve the rest.
 	deregisterRetryInterval = time.Minute
-	// idleDeregisterTimeout bounds one discretionary deregistration: it runs
-	// under provisionMu, and rate-limit backoffs can be long.
-	idleDeregisterTimeout = 30 * time.Second
+	// idleDeregisterBudget bounds the time one cycle spends on discretionary
+	// deregistrations: they run under provisionMu, and a provider can hang or
+	// back off for minutes.
+	idleDeregisterBudget = 30 * time.Second
+	// recycleDeferLimit is how long a recycle is retried before the runner is
+	// terminated anyway: its configuration is stale.
+	recycleDeferLimit = 10 * time.Minute
 )
 
-func deregisterHoldKeys(r RunnerStatus) (target, runner string) {
-	return fmt.Sprintf("target\x00%d\x00%s\x00%s", r.PoolID, r.PoolName, NormalizeRepositoryURL(r.TargetURL)),
-		"runner\x00" + r.ID
+type deregisterBudgetKey struct{}
+
+// withDeregisterBudget attaches a cycle's shared deregistration time budget.
+func (c *PoolController) withDeregisterBudget(ctx context.Context) context.Context {
+	remaining := c.deregisterBudget
+	return context.WithValue(ctx, deregisterBudgetKey{}, &remaining)
+}
+
+func deregisterTargetKey(r RunnerStatus) string {
+	return fmt.Sprintf("%d\x00%s\x00%s", r.PoolID, r.PoolName, NormalizeRepositoryURL(r.TargetURL))
 }
 
 // deregisterHeld reports whether a recent failure means this runner must not be
 // tried yet.
 func (c *PoolController) deregisterHeld(r RunnerStatus) bool {
-	target, runner := deregisterHoldKeys(r)
+	now := c.now()
+	if !r.DeregisterFailedAt.IsZero() && now.Before(r.DeregisterFailedAt.Add(2*deregisterRetryInterval)) {
+		return true
+	}
 	c.recycleMu.Lock()
 	defer c.recycleMu.Unlock()
-	now := time.Now()
-	return now.Before(c.deregisterHolds[target]) || now.Before(c.deregisterHolds[runner])
+	return now.Before(c.deregisterHolds[deregisterTargetKey(r)])
 }
 
 func (c *PoolController) holdDeregister(r RunnerStatus) {
-	target, runner := deregisterHoldKeys(r)
+	now := c.now()
+	c.reconciler.update(r.ID, func(s *RunnerStatus) { s.DeregisterFailedAt = now })
 	c.recycleMu.Lock()
 	defer c.recycleMu.Unlock()
-	now := time.Now()
 	for key, until := range c.deregisterHolds {
 		if !now.Before(until) {
 			delete(c.deregisterHolds, key)
 		}
 	}
-	c.deregisterHolds[target] = now.Add(deregisterRetryInterval)
-	c.deregisterHolds[runner] = now.Add(2 * deregisterRetryInterval)
+	c.deregisterHolds[deregisterTargetKey(r)] = now.Add(deregisterRetryInterval)
+}
+
+func sortByDeregisterFailure(runners []RunnerStatus) {
+	slices.SortStableFunc(runners, func(a, b RunnerStatus) int {
+		return a.DeregisterFailedAt.Compare(b.DeregisterFailedAt)
+	})
 }
 
 // deregisterIdleRunner deregisters a runner ahead of a discretionary removal.
 // Unless the provider confirmed the registration is gone, or deregistration can
 // never succeed, the provider has not had its chance to veto, so the runner
-// stays.
-func (c *PoolController) deregisterIdleRunner(ctx context.Context, r RunnerStatus) (idleDereg, error) {
-	if c.deregisterHeld(r) {
+// stays. With overdue set the runner is tried despite any hold and removed
+// whatever fails, the veto excepted.
+func (c *PoolController) deregisterIdleRunner(ctx context.Context, r RunnerStatus, overdue bool) (idleDereg, error) {
+	if !overdue && c.deregisterHeld(r) {
 		return idleDeregDeferred, nil
 	}
-	callCtx, cancel := context.WithTimeout(ctx, idleDeregisterTimeout)
+	remaining, ok := ctx.Value(deregisterBudgetKey{}).(*time.Duration)
+	if !ok {
+		budget := c.deregisterBudget
+		remaining = &budget
+	}
+	if *remaining <= 0 {
+		return idleDeregDeferred, nil
+	}
+	first := *remaining == c.deregisterBudget
+	callCtx, cancel := context.WithTimeout(ctx, *remaining)
 	defer cancel()
+	start := time.Now()
 	err := c.deregisterRunner(callCtx, r)
+	*remaining -= time.Since(start)
+
 	switch {
 	case errors.Is(err, provider.ErrRunnerBusy):
 		return idleDeregBusy, err
 	case err == nil || errors.Is(err, provider.ErrDeregistrationImpossible):
+		return idleDeregRemove, err
+	// An overdue runner is only given up on after a fair attempt: not one the
+	// rest of the cycle had left no time for, or the caller canceled.
+	case overdue && ctx.Err() == nil && (first || *remaining > 0):
 		return idleDeregRemove, err
 	default:
 		c.holdDeregister(r)
@@ -1638,7 +1674,7 @@ func (c *PoolController) anyDrainable(idle []RunnerStatus) bool {
 // and a later cycle tries again. Returns true when the runner was actually
 // drained.
 func (c *PoolController) drainIdleRunner(ctx context.Context, p db.RunnerPool, r RunnerStatus) bool {
-	verdict, deregErr := c.deregisterIdleRunner(ctx, r)
+	verdict, deregErr := c.deregisterIdleRunner(ctx, r, false)
 	switch verdict {
 	case idleDeregBusy:
 		c.logger.Warn("provider vetoed idle drain: runner is mid-job, preserving it",
@@ -2140,22 +2176,29 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 	listings := c.listRemoteRunnersByTarget(ctx, gitProv, p)
 	c.applyRemoteBusyState(ctx, p, gitProv, listings)
 	c.ghostSweep(ctx, gitProv, p, listings)
+	// Retry deferred recycles first, so the classification below sees what
+	// they removed and what the provider vetoed as busy.
+	c.retryPendingRecycles(ctx, p)
+
 	tracked := c.reconciler.TrackedPoolRunners(p.ID)
+	// idleRunners are the standbys able to serve demand. A runner waiting to
+	// be recycled is active but neither idle nor busy.
 	var idleRunners []RunnerStatus
 	activeCount := int64(0)
+	recyclePending := 0
 	for _, r := range tracked {
-		if r.State == "running" {
-			activeCount++
-			if !r.IsBusy {
-				idleRunners = append(idleRunners, r)
-			}
+		if r.State != "running" {
+			continue
+		}
+		activeCount++
+		switch {
+		case r.available():
+			idleRunners = append(idleRunners, r)
+		case !r.IsBusy:
+			recyclePending++
 		}
 	}
-
-	// Finish recycles an earlier pass had to defer before scaling decisions
-	// count those runners.
-	idleRunners, recycledGone := c.retryDeferredRecycles(ctx, p, idleRunners)
-	activeCount -= recycledGone
+	sortByDeregisterFailure(idleRunners)
 
 	targets := c.loadPoolTargets(ctx, p)
 	if len(targets) == 0 {
@@ -2170,7 +2213,8 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 	// in_progress webhook hook) instead of the next queued job paying for a
 	// cold spawn. Capacity constraints below (max_concurrency, global quota)
 	// bound the backfill; the excess-idle drain reverses it when jobs
-	// complete and idle exceeds the target again.
+	// complete and idle exceeds the target again. Runners waiting to be
+	// recycled count like busy ones: they are no standby.
 	busyCount := activeCount - int64(len(idleRunners))
 	effectiveTarget := p.MinIdleRunners + busyCount
 
@@ -2387,6 +2431,9 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 			intent = fmt.Sprintf("Scale-to-zero active (%d active runner(s))", activeCount)
 		} else {
 			intent = fmt.Sprintf("Warm pool satisfied (%d/%d idle runner(s))", len(idleRunners), p.MinIdleRunners)
+		}
+		if recyclePending > 0 {
+			intent = fmt.Sprintf("Waiting to recycle %d runner(s) with a previous configuration (%d idle)", recyclePending, len(idleRunners))
 		}
 		c.publishReconcileHealth(p, intent, recoveryErr)
 		return nil
@@ -3087,9 +3134,6 @@ func (c *PoolController) drainPool(ctx context.Context, poolID int64, poolName s
 	// way (docs/25 §4.2). The queue was purged first (above).
 	c.removePoolDiagnostics(poolID)
 	c.purgeBookingState(poolID)
-	c.recycleMu.Lock()
-	delete(c.deferredRecycles, poolID)
-	c.recycleMu.Unlock()
 
 	if !graceful {
 		c.logger.Info("pool drained (hard)", "pool", poolName, "pool_id", poolID)
@@ -3135,6 +3179,8 @@ func (c *PoolController) RecycleIdleRunners(ctx context.Context, poolID int64) e
 	if len(idle) == 0 {
 		return nil
 	}
+	sortByDeregisterFailure(idle)
+	ctx = c.withDeregisterBudget(ctx)
 	poolName := idle[0].PoolName
 	// Progress for the UI (WatchPools streams the intent); the follow-up
 	// reconcile replaces it once respawns are under way.
@@ -3143,7 +3189,7 @@ func (c *PoolController) RecycleIdleRunners(ctx context.Context, poolID int64) e
 
 	recycled := 0
 	for _, r := range idle {
-		if c.recycleIdleRunner(ctx, poolID, r) == recycleDone {
+		if c.recycleIdleRunner(ctx, poolID, r) {
 			recycled++
 		}
 	}
@@ -3158,86 +3204,64 @@ func (c *PoolController) RecycleIdleRunners(ctx context.Context, poolID int64) e
 	return ctx.Err()
 }
 
-// recycleResult is what recycleIdleRunner did with a runner.
-type recycleResult int
-
-const (
-	recycleDone     recycleResult = iota // terminated and untracked
-	recycleFailed                        // untracked, but termination failed
-	recycleVetoed                        // kept: mid-job
-	recycleDeferred                      // kept: still idle, retried later
-)
-
-// recycleIdleRunner deregisters and terminates one idle runner for a recycle.
-// A deferred runner is remembered so a later reconcile retries it
-// (retryDeferredRecycles): nothing else would replace an idle runner with a
-// stale configuration.
-func (c *PoolController) recycleIdleRunner(ctx context.Context, poolID int64, r RunnerStatus) recycleResult {
+// recycleIdleRunner deregisters and terminates one idle runner for a recycle,
+// and reports whether it was. A runner whose deregistration failed is marked
+// pending, so later reconciles retry it: nothing else would replace an idle
+// runner with a stale configuration. After recycleDeferLimit it is terminated
+// even so.
+func (c *PoolController) recycleIdleRunner(ctx context.Context, poolID int64, r RunnerStatus) bool {
+	now := c.now()
+	overdue := !r.RecyclePendingSince.IsZero() && now.Sub(r.RecyclePendingSince) >= recycleDeferLimit
 	// RUN-182: stale local idle state must not kill a runner the provider
 	// still considers mid-job — preserve it and converge the classification.
-	verdict, deregErr := c.deregisterIdleRunner(ctx, r)
+	verdict, deregErr := c.deregisterIdleRunner(ctx, r, overdue)
 	switch verdict {
 	case idleDeregBusy:
 		c.logger.Warn("recycle: provider vetoed idle recycle, runner is mid-job",
 			"pool", r.PoolName, "pool_id", poolID, "runner", r.ID, "name", r.Name)
-		if r.Name != "" {
-			c.reconciler.MarkRunnerBusy(r.Name, true)
-		}
-		return recycleVetoed
+		c.reconciler.MarkRunnerBusy(r.ID, true)
+		return false
 	case idleDeregDeferred:
-		c.recycleMu.Lock()
-		defer c.recycleMu.Unlock()
-		if c.deferredRecycles[poolID] == nil {
-			c.deferredRecycles[poolID] = make(map[string]bool)
-		}
-		c.deferredRecycles[poolID][r.ID] = true
-		return recycleDeferred
+		c.reconciler.update(r.ID, func(s *RunnerStatus) {
+			if s.RecyclePendingSince.IsZero() {
+				s.RecyclePendingSince = now
+			}
+		})
+		return false
+	}
+	if overdue && deregErr != nil && !errors.Is(deregErr, provider.ErrDeregistrationImpossible) {
+		c.logger.Warn("recycle deferral limit reached, terminating the runner without deregistering it",
+			"pool", r.PoolName, "pool_id", poolID, "runner", r.ID, "name", r.Name,
+			"limit", recycleDeferLimit, "err", deregErr)
 	}
 	if _, err := c.terminateAndRecord(ctx, removalOpts{
 		poolID: poolID, r: r, reason: RemovalReasonRecycle, deregErr: deregErr, untrack: true,
 	}); err != nil {
 		c.logger.Warn("recycle: failed terminating idle runner", "pool", r.PoolName, "pool_id", poolID, "runner", r.ID, "err", err)
-		return recycleFailed
+		return false
 	}
-	return recycleDone
+	return true
 }
 
-// retryDeferredRecycles retries the recycle of the pool's idle runners that an
-// earlier pass had to defer. It returns the runners still idle and how many
-// left the tracked set; a runner found to be mid-job is in neither, so it
-// counts as active and busy. Only the deferred runners are touched, never ones
-// spawned since. A deferred runner that is no longer idle is forgotten: it
-// exits after its job. The caller holds provisionMu.
-func (c *PoolController) retryDeferredRecycles(ctx context.Context, p db.RunnerPool, idle []RunnerStatus) (kept []RunnerStatus, gone int64) {
-	c.recycleMu.Lock()
-	deferred := c.deferredRecycles[p.ID]
-	delete(c.deferredRecycles, p.ID)
-	c.recycleMu.Unlock()
-	if len(deferred) == 0 {
-		return idle, 0
-	}
-
-	kept = make([]RunnerStatus, 0, len(idle))
-	recycled := 0
-	for _, r := range idle {
-		if !deferred[r.ID] {
-			kept = append(kept, r)
-			continue
+// retryPendingRecycles retries the pool's deferred recycles. Only marked
+// runners are touched, never ones spawned since. The caller holds provisionMu.
+func (c *PoolController) retryPendingRecycles(ctx context.Context, p db.RunnerPool) {
+	var pending []RunnerStatus
+	for _, r := range c.reconciler.TrackedPoolRunners(p.ID) {
+		if r.State == "running" && !r.IsBusy && !r.RecyclePendingSince.IsZero() {
+			pending = append(pending, r)
 		}
-		switch c.recycleIdleRunner(ctx, p.ID, r) {
-		case recycleDone:
+	}
+	sortByDeregisterFailure(pending)
+	recycled := 0
+	for _, r := range pending {
+		if c.recycleIdleRunner(ctx, p.ID, r) {
 			recycled++
-			gone++
-		case recycleFailed:
-			gone++
-		case recycleDeferred:
-			kept = append(kept, r)
 		}
 	}
 	if recycled > 0 {
 		c.logger.Info("recycled previously deferred idle runners", "pool", p.Name, "pool_id", p.ID, "recycled", recycled)
 	}
-	return kept, gone
 }
 
 // ScheduleIdleRecycle queues a background recycle of the pool's idle runners
