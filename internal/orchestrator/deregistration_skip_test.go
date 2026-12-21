@@ -727,3 +727,84 @@ func TestMaxConcurrencyPrune_HeldRunner(t *testing.T) {
 		t.Fatalf("want only the healthy runner pruned, got %v", got)
 	}
 }
+
+// A die event reconciles its pool outside a Reconcile cycle; the calls it
+// makes still share one budget.
+func TestDieEvent_SharesOneBudget(t *testing.T) {
+	h := newSkipHarness(t, 4)
+	for _, name := range []string{"c", "d"} {
+		r := h.fleet[0]
+		r.ID, r.Name = "r-"+name, "runnero-skip-"+name
+		h.fleet = append(h.fleet, r)
+	}
+	h.bootSettled(t)
+	h.gitProv.deregErr = errForbidden
+	h.recycle(t)
+
+	calls := 0
+	h.gitProv.deregFn = func(ctx context.Context) error {
+		calls++
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	h.ctrl.SetDeregisterBudgetForTest(20 * time.Millisecond)
+	h.advance(11 * time.Minute)
+	err := h.ctrl.HandleContainerEvent(context.Background(), orchestrator.ContainerEvent{
+		Action: "die", ContainerID: "gone", PoolID: skipPoolID,
+	})
+	if err != nil {
+		t.Fatalf("HandleContainerEvent: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls for one die event = %d, want 1", calls)
+	}
+}
+
+// secondCallHarness runs one cycle in which the first target answers after
+// using most or little of the budget (by the controller's clock) and the second
+// hangs until cut off.
+func secondCallHarness(t *testing.T, firstUses time.Duration) (*skipHarness, *int) {
+	t.Helper()
+	h := newSkipHarness(t, 0)
+	h.fleet[0].TargetURL = "https://github.com/owner/one"
+	h.fleet[1].TargetURL = "https://github.com/owner/two"
+	calls := new(int)
+	h.gitProv.deregFn = func(ctx context.Context) error {
+		*calls++
+		if *calls == 1 {
+			h.advance(firstUses)
+			return nil
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	h.ctrl.SetDeregisterBudgetForTest(40 * time.Millisecond)
+	if err := h.ctrl.Boot(context.Background()); err != nil {
+		t.Fatalf("Boot: %v", err)
+	}
+	if *calls != 2 {
+		t.Fatalf("calls in the first cycle = %d, want 2", *calls)
+	}
+	return h, calls
+}
+
+func TestIdleDrain_CutOffBySpentBudgetIsNotHeld(t *testing.T) {
+	h, calls := secondCallHarness(t, 30*time.Millisecond)
+	h.reconcile(t)
+	if *calls != 3 {
+		t.Fatalf("a target that got a sliver must be tried next cycle, calls = %d", *calls)
+	}
+	// That time it was first, with the whole budget, so it is held now.
+	h.reconcile(t)
+	if *calls != 3 {
+		t.Fatalf("a hanging first call must be held, calls = %d", *calls)
+	}
+}
+
+func TestIdleDrain_HangingSecondCallIsHeld(t *testing.T) {
+	h, calls := secondCallHarness(t, 10*time.Millisecond)
+	h.reconcile(t)
+	if *calls != 2 {
+		t.Fatalf("a target that hung on most of the budget must be held, calls = %d", *calls)
+	}
+}

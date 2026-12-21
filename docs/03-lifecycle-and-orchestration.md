@@ -221,14 +221,14 @@ The GitHub provider treats as never able to succeed: a target URL or scope that 
 A kept runner stays tracked, holds its capacity slot and can still take a job. What else it counts for depends on why it was to be removed:
 
 - **Idle drain** (excess idle, scale-to-zero, max-concurrency prune): the runner has the current configuration, so it keeps counting as a standby and as cover for queued jobs, and it is retried without limit.
-- **Config-change recycle** (docs/22 §6.2): the runner is marked as pending recycle. It covers no queued job and is no standby, so replacements spawn as far as `max_concurrency` allows, and after 10 minutes it is terminated even if deregistration still fails. A busy veto keeps it, at the limit too.
+- **Config-change recycle** (docs/22 §6.2): the runner is marked as pending recycle. It covers no queued job and is no standby, so replacements spawn as far as `max_concurrency` allows, and after 10 minutes it is terminated even if deregistration still fails. A busy veto keeps it, at the limit too. The limit is applied by the pool's reconcile, so it waits while the pool's provider (auth profile) cannot be resolved: no replacement could spawn then either.
 
 So that an outage costs neither a request per runner per cycle nor a long stay under the provisioning lock:
 
 - after a failure, the target is left alone for 1 minute and the failed runner for 2;
 - candidates are tried never-failed first, then oldest failure first, so runners that keep failing cannot keep the others from being tried;
 - runners left alone are not attempted and produce no log lines;
-- all discretionary deregistrations of one reconcile or recycle cycle share a budget of 30 seconds, rate-limit backoffs included. Once it is spent, the remaining runners wait for a later cycle.
+- all discretionary deregistrations of one reconcile cycle, container die event or recycle pass share a budget of 30 seconds, rate-limit backoffs included. Once it is spent, the remaining runners wait for a later cycle. A call that is cut off although it was not the first and had less than half the budget does not start a hold: the time was used by others.
 
 Both scaling paths converge into the same Target Pool Replenisher and Quota Saturation logic described in Section 4.
 
