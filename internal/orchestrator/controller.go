@@ -1340,7 +1340,7 @@ func (c *PoolController) GracefulShutdown(ctx context.Context) error {
 		}
 	}
 	c.reconciler.mu.RUnlock()
-	c.terminateIdleRunners(ctx, idleRunners)
+	c.terminateRunnersParallel(ctx, idleRunners, "idle")
 
 	// Clean untracked idle runners
 	c.reconciler.mu.Lock()
@@ -1407,17 +1407,19 @@ func (c *PoolController) GracefulShutdown(ctx context.Context) error {
 	}
 }
 
-// shutdownTerminateConcurrency bounds how many idle runner containers a
-// drain shutdown stops at once.
+// shutdownTerminateConcurrency bounds how many runner containers a drain
+// shutdown stops at once (idle pass and force pass alike).
 const shutdownTerminateConcurrency = 8
 
-// terminateIdleRunners deregisters and terminates idle runners concurrently
-// during a drain shutdown, so the wall time is one stop, not one per runner.
-func (c *PoolController) terminateIdleRunners(ctx context.Context, idle []RunnerStatus) {
+// terminateRunnersParallel deregisters and terminates runners concurrently
+// during a drain shutdown, so the wall time is about one stop per batch of
+// shutdownTerminateConcurrency, not one per runner. It never touches
+// reconciler.mu: callers own the tracked-state cleanup. kind labels the log.
+func (c *PoolController) terminateRunnersParallel(ctx context.Context, runners []RunnerStatus, kind string) {
 	sem := make(chan struct{}, shutdownTerminateConcurrency)
 	var wg sync.WaitGroup
-	for _, r := range idle {
-		c.logger.Info("terminating idle runner during graceful shutdown", "pool", r.PoolName, "id", r.ID, "name", r.Name)
+	for _, r := range runners {
+		c.logger.Info("terminating runner during graceful shutdown", "kind", kind, "pool", r.PoolName, "id", r.ID, "name", r.Name)
 		sem <- struct{}{}
 		wg.Add(1)
 		go func(r RunnerStatus) {
@@ -1426,33 +1428,50 @@ func (c *PoolController) terminateIdleRunners(ctx context.Context, idle []Runner
 			// Shutdown is explicitly best-effort (docs/25): a busy veto here
 			// must not block teardown, the ghost sweep reconciles leftovers.
 			deregErr := c.deregisterRunner(ctx, r)
-			_, _ = c.terminateAndRecord(ctx, removalOpts{
+			if _, err := c.terminateAndRecord(ctx, removalOpts{
 				r: r, reason: RemovalReasonShutdown, deregErr: deregErr,
-			})
+			}); err != nil {
+				c.logger.Warn("terminating runner during graceful shutdown failed", "kind", kind, "id", r.ID, "err", err)
+			}
 		}(r)
 	}
 	wg.Wait()
 }
 
+// forceTerminateRemaining stops every runner still tracked as running. The
+// reconciler lock only guards the tracked map: it is held to snapshot the
+// runners and again to drop their entries, never across the (slow) container
+// stops, which run in parallel. Background loops are already stopped by
+// GracefulShutdown (stopBackground) and provisionMu is held, so nothing
+// re-adds runners in between; an entry that appeared anyway is left tracked.
 func (c *PoolController) forceTerminateRemaining(ctx context.Context) {
 	if c.reconciler == nil || c.engine == nil {
 		return
 	}
-	c.reconciler.mu.Lock()
-	defer c.reconciler.mu.Unlock()
-
-	for poolName, poolMap := range c.reconciler.tracked {
-		for id, r := range poolMap {
+	var remaining []RunnerStatus
+	c.reconciler.mu.RLock()
+	for _, poolMap := range c.reconciler.tracked {
+		for _, r := range poolMap {
 			if r.State == "running" {
-				deregErr := c.deregisterRunner(ctx, r)
-				_, _ = c.terminateAndRecord(ctx, removalOpts{
-					r: r, reason: RemovalReasonShutdown, deregErr: deregErr,
-				})
-				delete(poolMap, id)
+				remaining = append(remaining, r)
 			}
 		}
-		if len(poolMap) == 0 {
-			delete(c.reconciler.tracked, poolName)
+	}
+	c.reconciler.mu.RUnlock()
+
+	c.terminateRunnersParallel(ctx, remaining, "force")
+
+	c.reconciler.mu.Lock()
+	defer c.reconciler.mu.Unlock()
+	for _, r := range remaining {
+		for poolName, poolMap := range c.reconciler.tracked {
+			if _, ok := poolMap[r.ID]; ok {
+				delete(poolMap, r.ID)
+				if len(poolMap) == 0 {
+					delete(c.reconciler.tracked, poolName)
+				}
+				break
+			}
 		}
 	}
 }
