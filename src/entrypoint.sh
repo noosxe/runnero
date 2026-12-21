@@ -92,29 +92,54 @@ CONFIG_PATH=""
 RUNNER_PID=""
 
 # How long cleanup() waits for the runner agent to exit after the stop signal,
-# and how long the standalone-only removal calls may take (seconds). The
-# supervisor stops runner containers with a 5s timeout, so the stop wait stays
-# under it; GitHub runners it manages skip the removal, while supervised
-# Gitea/Forgejo runners still unregister after the wait (4s + 2s = 6s). That
-# sum, also the standalone worst case, stays well under docker's default 10s
-# (RUN-306). A value that is not all digits falls back to the
-# default: an arithmetic error inside the trap would abort cleanup.
+# and how long the standalone-only removal calls may take (seconds).
+#
+# An idle agent exits in 1-2s; RUNNER_STOP_WAIT only cuts off one that hangs,
+# for example on a session call without a network (RUN-306). A GitHub agent
+# with a job has to cancel it and report the result first: the worker gives a
+# step that ignores SIGINT and SIGTERM 10s before killing it, then uploads the
+# logs and completes the job (docs/18 §3.9). RUNNER_JOB_STOP_WAIT applies
+# then.
+#
+# The supervisor stops runner containers with a 30s timeout and sets the same
+# as their StopTimeout, so both waits plus the removal (4+2s, 25+2s) stay
+# under it. A value that is not all digits falls back to the default: an
+# arithmetic error inside the trap would abort cleanup.
 RUNNER_STOP_WAIT="${RUNNER_STOP_WAIT:-4}"
+RUNNER_JOB_STOP_WAIT="${RUNNER_JOB_STOP_WAIT:-25}"
 RUNNER_REMOVE_TIMEOUT="${RUNNER_REMOVE_TIMEOUT:-2}"
 # Digits are forced to base 10: a leading zero would read as octal.
 case "${RUNNER_STOP_WAIT}" in '' | *[!0-9]*) RUNNER_STOP_WAIT=4 ;; *) RUNNER_STOP_WAIT=$((10#${RUNNER_STOP_WAIT})) ;; esac
+case "${RUNNER_JOB_STOP_WAIT}" in '' | *[!0-9]*) RUNNER_JOB_STOP_WAIT=25 ;; *) RUNNER_JOB_STOP_WAIT=$((10#${RUNNER_JOB_STOP_WAIT})) ;; esac
 case "${RUNNER_REMOVE_TIMEOUT}" in '' | *[!0-9]*) RUNNER_REMOVE_TIMEOUT=2 ;; *) RUNNER_REMOVE_TIMEOUT=$((10#${RUNNER_REMOVE_TIMEOUT})) ;; esac
 
-# wait_for_exit PID SECONDS: returns once PID is gone or SECONDS elapsed.
-wait_for_exit() {
-	local pid="$1" deadline=$((SECONDS + $2))
-	while kill -0 "${pid}" 2>/dev/null && [ "${SECONDS}" -lt "${deadline}" ]; do
+# job_running: whether the GitHub agent has a job. The listener runs each job
+# in a Runner.Worker process. The search is limited to this session.
+job_running() {
+	pgrep -s 0 -x Runner.Worker >/dev/null 2>&1
+}
+
+# wait_for_agent PID: returns once PID is gone or the wait for its state
+# elapsed. A runner seen with a job keeps the longer wait after the worker
+# exits, so the listener can finish up.
+wait_for_agent() {
+	local pid="$1" start=${SECONDS} limit="${RUNNER_STOP_WAIT}" busy=""
+	while kill -0 "${pid}" 2>/dev/null; do
+		if [ -z "${busy}" ] && job_running; then
+			busy=1
+			limit="${RUNNER_JOB_STOP_WAIT}"
+			echo "A job is running: waiting up to ${limit}s for it to be cancelled and reported..."
+		fi
+		[ $((SECONDS - start)) -lt "${limit}" ] || break
 		sleep 0.1
 	done
 }
 
 # Graceful cleanup and deregistration handler (docs/04 §3)
 cleanup() {
+	# A repeated signal must not restart the handler: a second TERM would hit
+	# run.sh after it dropped its own trap and orphan the listener.
+	trap '' SIGINT SIGTERM
 	echo ""
 	echo "======================================================="
 	echo "Shutting down ${PROVIDER_MODE} runner gracefully..."
@@ -125,7 +150,7 @@ cleanup() {
 		# listener's graceful stop) and waits for it. Without that, run.sh
 		# dies on TERM and orphans the listener (RUN-306).
 		kill -TERM "${RUNNER_PID}" 2>/dev/null || true
-		wait_for_exit "${RUNNER_PID}" "${RUNNER_STOP_WAIT}"
+		wait_for_agent "${RUNNER_PID}"
 	fi
 	if [ "${PROVIDER_MODE}" = "github" ]; then
 		# A supervisor-managed runner is deregistered by the supervisor

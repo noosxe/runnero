@@ -668,7 +668,8 @@ func TestPoolController_GlobalQuotaSaturationAndFairQueueDrain(t *testing.T) {
 }
 
 type mockJobRecorder struct {
-	records []struct {
+	timeoutMu sync.Mutex
+	records   []struct {
 		poolID     int64
 		runnerName string
 		status     string
@@ -723,6 +724,8 @@ type webhookCompletedCall struct {
 }
 
 func (m *mockJobRecorder) RecordJobTimeout(ctx context.Context, poolID int64, runnerName, logPath string, startedAt, completedAt time.Time) error {
+	m.timeoutMu.Lock() // the lifetime stops run in parallel
+	defer m.timeoutMu.Unlock()
 	m.records = append(m.records, struct {
 		poolID     int64
 		runnerName string
@@ -761,6 +764,7 @@ func TestPoolController_HungRunnerAutoTermination(t *testing.T) {
 		providers: map[int64]provider.GitProvider{10: gitProv},
 	}
 
+	var mu sync.Mutex // the lifetime stops run in parallel
 	terminatedIDs := make([]string, 0)
 	logsCapturedIDs := make([]string, 0)
 	mockEngine := &orchestrator.MockContainerProvider{
@@ -768,10 +772,14 @@ func TestPoolController_HungRunnerAutoTermination(t *testing.T) {
 			return "runner-" + config.Name, nil
 		},
 		TerminateRunnerFn: func(ctx context.Context, containerID string) error {
+			mu.Lock()
+			defer mu.Unlock()
 			terminatedIDs = append(terminatedIDs, containerID)
 			return nil
 		},
 		CaptureLogsFn: func(ctx context.Context, containerID, dataDir string) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
 			logsCapturedIDs = append(logsCapturedIDs, containerID)
 			return orchestrator.LogPath(dataDir, containerID), nil
 		},

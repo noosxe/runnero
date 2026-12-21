@@ -631,4 +631,112 @@ else
 	exit 1
 fi
 
+
+# ------------------------------------------------------------------------------
+# Tests 16-20: Stopping a runner that has a job (RUN-319)
+# ------------------------------------------------------------------------------
+# run_job_case DIR WORKER_SECONDS SIGNALS [ENV=VAL...]: like run_gh_stop_case,
+# with a mock agent that runs a mock Runner.Worker and needs WORKER_SECONDS to
+# cancel after the stop signal ("never": it does not exit; "idle:N": no worker,
+# exit after N seconds). SIGNALS are sent to the entrypoint 1s apart.
+run_job_case() {
+	local dir="$1" duration="$2" signals="$3"
+	shift 3
+	mkdir -p "${dir}"
+	# pgrep matches the executed file's name, so the mock worker is bash itself
+	# under that name.
+	ln -s "$(command -v bash)" "${dir}/Runner.Worker"
+	cat <<'MOCK' >"${dir}/worker.sh"
+trap '' SIGINT SIGTERM
+while [ ! -e "$1" ]; do sleep 0.1; done
+MOCK
+	cat <<'MOCK' >"${dir}/run.sh"
+#!/usr/bin/env bash
+duration="${JOB_DURATION}"
+stop() {
+	trap '' SIGINT SIGTERM
+	if [ "${duration}" = "never" ]; then
+		while :; do sleep 0.1; done
+	fi
+	sleep "${duration#idle:}"
+	touch worker.done
+	wait
+	echo "agent stopped" >>agent.log
+	exit 0
+}
+trap stop SIGTERM SIGINT
+case "${duration}" in
+idle:*) ;;
+*) ./Runner.Worker worker.sh "${PWD}/worker.done" & ;;
+esac
+echo "started" >>agent.log
+while :; do sleep 0.1; done
+MOCK
+	printf '#!/usr/bin/env bash\nexit 0\n' >"${dir}/config.sh"
+	chmod +x "${dir}/run.sh" "${dir}/config.sh"
+
+	set -m
+	(
+		cd "${dir}" &&
+			exec env -i PATH="${PATH}" \
+				RUNNER_DOCKER_SOCK="${TEST_TMP}/no-docker-sock" \
+				JOB_DURATION="${duration}" \
+				GITHUB_REPOSITORY_URL="https://github.com/my-org/my-repo" \
+				RUNNER_TOKEN="stop_token" \
+				RUNNER_SUPERVISED=1 \
+				"$@" \
+				bash "${ENTRYPOINT}" >out.log 2>&1
+	) &
+	local pid=$! signal
+	set +m
+	for _ in {1..100}; do
+		grep -q "started" "${dir}/agent.log" 2>/dev/null && break
+		sleep 0.05
+	done
+	sleep 0.2
+	local start=${EPOCHREALTIME/./}
+	for signal in ${signals}; do
+		kill -"${signal}" "${pid}" 2>/dev/null || true
+		sleep 1
+	done
+	wait "${pid}" 2>/dev/null || true
+	STOP_MS=$(((${EPOCHREALTIME/./} - start) / 1000))
+	# Release a worker the entrypoint gave up on, and the mock agent with it.
+	touch "${dir}/worker.done"
+	pkill -KILL -s 0 -f "worker\.sh ${dir}/" 2>/dev/null || true
+}
+
+# expect_job_case NAME DIR STOPPED MIN_MS MAX_MS
+expect_job_case() {
+	local dir="$2" stopped="no"
+	grep -q "agent stopped" "${dir}/agent.log" && stopped="yes"
+	if [ "${stopped}" = "$3" ] && [ "${STOP_MS}" -ge "$4" ] && [ "${STOP_MS}" -le "$5" ]; then
+		echo "PASSED"
+	else
+		echo "FAILED: $1 (agent stopped=${stopped}, elapsed=${STOP_MS}ms)"
+		cat "${dir}/out.log" 2>/dev/null || true
+		exit 1
+	fi
+}
+
+echo -n "Test 16: a runner with a job is waited for past the idle limit... "
+run_job_case "${TEST_TMP}/job_slow" 3 TERM RUNNER_STOP_WAIT=1 RUNNER_JOB_STOP_WAIT=10
+expect_job_case "a slow cancel must be waited for" "${TEST_TMP}/job_slow" yes 2900 7000
+
+echo -n "Test 17: an agent that never exits is cut off at the job limit... "
+run_job_case "${TEST_TMP}/job_hang" never TERM RUNNER_STOP_WAIT=1 RUNNER_JOB_STOP_WAIT=3
+expect_job_case "the job wait must be bounded" "${TEST_TMP}/job_hang" no 2000 6000
+
+echo -n "Test 18: an idle runner keeps the short limit... "
+run_job_case "${TEST_TMP}/job_idle_hang" idle:30 TERM RUNNER_STOP_WAIT=1 RUNNER_JOB_STOP_WAIT=20
+expect_job_case "the idle wait must be bounded" "${TEST_TMP}/job_idle_hang" no 0 4000
+
+echo -n "Test 19: an idle runner exits as soon as the agent does... "
+run_job_case "${TEST_TMP}/job_idle" idle:0 TERM
+expect_job_case "an idle stop must be immediate" "${TEST_TMP}/job_idle" yes 0 2500
+
+echo -n "Test 20: repeated signals during the wait do no harm... "
+run_job_case "${TEST_TMP}/job_repeat" 4 "TERM TERM INT" RUNNER_JOB_STOP_WAIT=10
+expect_job_case "a second signal must not cut the wait short" "${TEST_TMP}/job_repeat" yes 3900 8000
+
 echo "All entrypoint unit tests passed successfully!"

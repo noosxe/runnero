@@ -368,10 +368,7 @@ func runDaemonContext(ctx context.Context) error {
 	logger.Info("shutdown signal received, stopping http server and pool controller", "shutdown_mode", cfg.ShutdownMode)
 	budget := daemonShutdownTimeout
 	if drain {
-		// The drain waits for busy runners up to the drain timeout; the
-		// extra daemonShutdownTimeout covers the HTTP drain and the final
-		// force-terminate pass (docs/03 §7).
-		budget += poolCtrl.DrainTimeout(context.Background())
+		budget = drainShutdownBudget(poolCtrl.DrainTimeout(context.Background()))
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
@@ -406,6 +403,14 @@ func runDaemonContext(ctx context.Context) error {
 	}
 	logger.Info("supervisor daemon stopped")
 	return nil
+}
+
+// drainShutdownBudget bounds a drain shutdown: the wait for busy runners, the
+// final force-terminate pass, which may need a whole runner stop to cancel the
+// jobs still running, and daemonShutdownTimeout for the HTTP drain and the
+// idle runners (docs/03 §7). Service managers must allow at least this long.
+func drainShutdownBudget(drainTimeout time.Duration) time.Duration {
+	return drainTimeout + orchestrator.RunnerStopTimeout + daemonShutdownTimeout
 }
 
 // stubCheck is a placeholder probe reporting a fixed status: it exists so

@@ -98,3 +98,15 @@ func TestDaemonDrainShutdownTerminatesRunners(t *testing.T) {
 		t.Fatal("drain shutdown left the idle runner container untouched")
 	}
 }
+
+// RUN-319: the force pass of a drain may need a whole runner stop, and the
+// default budget must stay inside the 6m the service managers allow.
+func TestDrainShutdownBudget(t *testing.T) {
+	got := drainShutdownBudget(5 * time.Minute)
+	if want := 5*time.Minute + 40*time.Second; got != want {
+		t.Errorf("drainShutdownBudget(5m) = %s, want %s", got, want)
+	}
+	if got >= 6*time.Minute {
+		t.Errorf("default budget %s does not fit the 6m stop timeout", got)
+	}
+}
