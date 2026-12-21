@@ -221,7 +221,7 @@ The GitHub provider treats as never able to succeed: a target URL or scope that 
 A kept runner stays tracked, holds its capacity slot and can still take a job. What else it counts for depends on why it was to be removed:
 
 - **Idle drain** (excess idle, scale-to-zero, max-concurrency prune): the runner has the current configuration, so it keeps counting as a standby and as cover for queued jobs, and it is retried without limit.
-- **Config-change recycle** (docs/22 §6.2): the runner is marked as pending recycle. It covers no queued job and is no standby, so replacements spawn as far as `max_concurrency` allows, and after 10 minutes it is terminated even if deregistration still fails. A busy veto keeps it, at the limit too. The limit is applied by the pool's reconcile, so it waits while the pool's provider (auth profile) cannot be resolved: no replacement could spawn then either.
+- **Config-change recycle** (docs/22 §6.2): the runner is marked as pending recycle. It covers no queued job and is no standby, so replacements spawn as far as `max_concurrency` allows, and after 10 minutes it is terminated even if deregistration still fails. A busy veto keeps it, at the limit too. While the pool's provider (auth profile) cannot be resolved, the periodic reconcile stops before the recycle, so it does not apply the limit; no replacement could spawn then either. A recycle pass started by a further pool edit does not resolve the provider first and still applies it: the overdue runner is terminated although the provider could not be asked, so no busy veto is possible.
 
 So that an outage costs neither a request per runner per cycle nor a long stay under the provisioning lock:
 
