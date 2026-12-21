@@ -375,9 +375,9 @@ time), and each container stop waits at most 5s before SIGKILL, so draining
 idle runners costs about one stop, not one per runner. The runner entrypoint
 exits within 1–2s of `SIGTERM` (docs/04 §3), so the 5s is only a fallback
 (RUN-306). The final force-terminate pass for runners still busy at the
-deadline uses the same bounded-parallel stop (RUN-335), so it too costs about
-one stop per batch of 8 rather than one per runner; the reconciler lock is
-held only to snapshot and to drop the tracked entries, not across the stops.
+deadline stops **all** of them concurrently (unbounded, RUN-335): it runs in the
+short post-drain headroom, and batching 8 at a time with ~5s per stop would
+overrun it with 17 or more busy runners. The idle pass stays bounded at 8.
 
 > **Note**: The per-pool `max_runner_lifetime_seconds` continues to apply independently during normal operation — a busy runner's job exceeding its lifetime is force-killed regardless of shutdown state (busy-anchored per docs/23). The `shutdown_timeout_seconds` setting only governs the maximum wait during a drain shutdown.
 

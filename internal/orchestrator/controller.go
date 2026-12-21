@@ -1340,7 +1340,7 @@ func (c *PoolController) GracefulShutdown(ctx context.Context) error {
 		}
 	}
 	c.reconciler.mu.RUnlock()
-	c.terminateRunnersParallel(ctx, idleRunners, "idle")
+	c.terminateRunnersParallel(ctx, idleRunners, "idle", shutdownTerminateConcurrency)
 
 	// Clean untracked idle runners
 	c.reconciler.mu.Lock()
@@ -1407,16 +1407,18 @@ func (c *PoolController) GracefulShutdown(ctx context.Context) error {
 	}
 }
 
-// shutdownTerminateConcurrency bounds how many runner containers a drain
-// shutdown stops at once (idle pass and force pass alike).
+// shutdownTerminateConcurrency bounds how many idle runner containers a drain
+// shutdown stops at once. The force pass is unbounded.
 const shutdownTerminateConcurrency = 8
 
 // terminateRunnersParallel deregisters and terminates runners concurrently
-// during a drain shutdown, so the wall time is about one stop per batch of
-// shutdownTerminateConcurrency, not one per runner. It never touches
+// during a drain shutdown, at most limit at a time. It never touches
 // reconciler.mu: callers own the tracked-state cleanup. kind labels the log.
-func (c *PoolController) terminateRunnersParallel(ctx context.Context, runners []RunnerStatus, kind string) {
-	sem := make(chan struct{}, shutdownTerminateConcurrency)
+func (c *PoolController) terminateRunnersParallel(ctx context.Context, runners []RunnerStatus, kind string, limit int) {
+	if limit < 1 {
+		limit = 1
+	}
+	sem := make(chan struct{}, limit)
 	var wg sync.WaitGroup
 	for _, r := range runners {
 		c.logger.Info("terminating runner during graceful shutdown", "kind", kind, "pool", r.PoolName, "id", r.ID, "name", r.Name)
@@ -1428,11 +1430,9 @@ func (c *PoolController) terminateRunnersParallel(ctx context.Context, runners [
 			// Shutdown is explicitly best-effort (docs/25): a busy veto here
 			// must not block teardown, the ghost sweep reconciles leftovers.
 			deregErr := c.deregisterRunner(ctx, r)
-			if _, err := c.terminateAndRecord(ctx, removalOpts{
+			_, _ = c.terminateAndRecord(ctx, removalOpts{
 				r: r, reason: RemovalReasonShutdown, deregErr: deregErr,
-			}); err != nil {
-				c.logger.Warn("terminating runner during graceful shutdown failed", "kind", kind, "id", r.ID, "err", err)
-			}
+			})
 		}(r)
 	}
 	wg.Wait()
@@ -1459,7 +1459,9 @@ func (c *PoolController) forceTerminateRemaining(ctx context.Context) {
 	}
 	c.reconciler.mu.RUnlock()
 
-	c.terminateRunnersParallel(ctx, remaining, "force")
+	// Unbounded: the pass must fit the short post-drain headroom
+	// (daemonShutdownTimeout), so every busy runner is stopped at once.
+	c.terminateRunnersParallel(ctx, remaining, "force", len(remaining))
 
 	c.reconciler.mu.Lock()
 	defer c.reconciler.mu.Unlock()
