@@ -3,7 +3,7 @@
 | | |
 | :--- | :--- |
 | Related | docs/02 (architecture) · docs/03 (lifecycle, shutdown) · docs/05 (security & isolation) · docs/18 (runner image) · docs/33 (engine ownership) · docs/39 (NixOS module) · docs/backup-and-recovery |
-| Touches | new `internal/actionscache` (cache server, interceptor), new `cache-proxy` subcommand, `internal/orchestrator` (cache container and pool network lifecycle, spawn link), `internal/db` (one migration), `proto/api.proto`, pool wizard, pool detail (`PoolDetailTab` gains `"cache"`, with its route) and settings pages, `src/entrypoint.sh` (CA trust and probe) |
+| Touches | new `internal/actionscache` (cache server, interceptor), new `cache-proxy` subcommand, `internal/orchestrator` (cache container and pool network lifecycle, spawn link; `ContainerProvider` and the Docker `APIClient` gain network inspect, connect, disconnect and remove, exec, volume and image-load methods; `EnsureNetwork` takes labels and options), `internal/provider/github` (repository lookup by ID), `internal/db` (one migration), `proto/api.proto`, pool wizard, pool detail (`PoolDetailTab` gains `"cache"`, with its route) and settings pages, `src/entrypoint.sh` (CA trust and probe) |
 
 ## 1. Problem
 
@@ -34,10 +34,10 @@ to allow it were closed unmerged
   `@actions/cache` use local storage with **no workflow change**.
 - **A cache problem must not fail a job.** Every failure degrades to a cache
   miss or to GitHub's own service (the one exception is in §7.4).
-- **Logs are put at risk as little as possible.** The cache container sits in the
-  path of the runner's log uploads, which are best effort. Planned changes leave
-  no gap in that path. A crash can cost a running job a piece of its log or a
-  step summary (§5.5).
+- **Logs are put at risk as little as possible.** The cache container sits in
+  the path of the runner's log uploads, which are best effort. Planned changes
+  leave no gap in that path. A crash can cost a running job a piece of its log
+  or a step summary (§5.5).
 - Only the pool's own repositories are served, and one repository or branch
   cannot read or poison another's entries: the access rules are GitHub's.
 - Opt-in per pool, off by default, and it can be turned off at once.
@@ -79,11 +79,11 @@ runner image, on Docker Engine 29.10.
    .NET and uses the system store. Without the CA there, its calls to the
    results host fail (`PartialChain`). With the CA in the system store, they
    succeed.
-3. **Docker can redirect one container, dynamically, and undo it by itself.**
-   A link alias on a user-defined network
-   (`EndpointSettings.Links: ["<cache>:results-receiver.actions.githubusercontent.com"]`)
-   is served by Docker's embedded DNS to the linking container only. The
-   prototype confirmed that the name:
+3. **Docker can redirect one container, dynamically, and undo it by itself.** A
+   link alias on a user-defined network (`EndpointSettings.Links:
+   ["<cache>:results-receiver.actions.githubusercontent.com"]`) is served by
+   Docker's embedded DNS to the linking container only. The prototype confirmed
+   that the name:
    - resolves to the cache container while it is attached to the network;
    - follows it to a new IP after a recreate;
    - **resolves to GitHub again as soon as the cache container is stopped,
@@ -170,10 +170,12 @@ package manager in it. CA roots for the connection to GitHub are compiled in
 
 - After the load, the supervisor compares the image ID with the digests of the
   archive it built, and creates containers by that ID, not by the tag.
-- The image carries the `com.runnero.role=actions-cache` label. After an
-  upgrade, and when the last pool turns the cache off, the supervisor removes
-  older images with this label. The engine refuses to remove one that another
-  supervisor's container still uses, and the removal is never forced.
+- The image carries the `com.runnero.role=actions-cache` label. Images with this
+  label and another digest are removed when the **last** pool of this supervisor
+  has been moved to the new one, and again at every start, which catches
+  leftovers of an interrupted upgrade. When the last pool turns the cache off,
+  the current image is removed too. The engine refuses to remove an image that
+  another supervisor's container still uses, and the removal is never forced.
 
 This was preferred over pulling `runnero-supervisor:<version>` because it needs
 no registry, cannot drift from the running supervisor, and works for the NixOS
@@ -207,20 +209,43 @@ the second layer.
 
 What A means in practice:
 
-- **Name:** `runnero-pool-<owner prefix>-<pool id>`, with the ownership labels
-  of docs/33. Pools without the cache are untouched.
-- **Switching over:** a runner's network is fixed when it is spawned. Runners
-  that exist when the cache is turned on finish on the shared bridge, without
-  the link. No runner is moved or restarted.
+- **Name:** `runnero-pool-<owner prefix>-<pool id>`. Pools without the cache are
+  untouched.
+- **Labels:** `com.runnero.role=pool-network` (the egress network below:
+  `cache-egress`), `com.runnero.owner` and `com.runnero.pool-id`. Today's
+  `EnsureNetwork` sets only `com.runnero.managed` and finds networks by name.
+  For the new networks it must also check the owner, and refuse a network of the
+  same name that it does not own.
+- **Switching over:** a runner's network is fixed when it is spawned. Turning
+  the cache on or off is therefore a change of the spawn identity (docs/22
+  §5.2): idle runners are recycled in the background, so the warm pool uses the
+  new setting at once. Busy runners finish where they are.
 - **Cleanup:** after the cache is turned off or the pool is deleted, the network
   is removed when its last container is gone. New runners use the shared bridge
   again.
+- **Order:** creating, attaching and removing a pool's network, and turning its
+  cache on and off, run under one lock per pool. Before a removal, the
+  supervisor checks again under the lock that the cache is still off and the
+  network is empty. A spawn that has chosen the network holds the lock until its
+  container is created.
+- **Repair:** `docker network prune` can remove a pool network while no
+  container is attached to it. Every reconcile cycle compares the network's ID
+  with the known one, creates a missing network again and attaches the cache
+  container. Runners cannot be stranded, because a network with attached
+  containers is not pruned. A spawn that comes first creates the network itself.
 - **Address space:** Docker's default pools hold
   [31 bridge networks](https://docs.docker.com/engine/network/) for the whole
   engine, Compose projects included. If the network cannot be created, enabling
   fails with that reason and the pool keeps working as before. The remedy,
   `default-address-pools` with smaller subnets, goes into the user
   documentation.
+- **Firewall rules on the host:** rules that an operator has written for the
+  shared bridge, for example to block runners from the local network, **do not
+  cover the new networks**. Runners of an enabled pool leave through the pool
+  network, and the cache container through the egress network. Such rules have
+  to be extended before the cache is turned on, or written for all of Docker's
+  address pools. The toggle links to this part of the user documentation.
+  Runnero itself has no egress rules, neither today nor with this feature.
 - **Behavior change:** runners of an enabled pool can no longer reach runners of
   other pools by address. Nothing in runnero uses that: the supervisor only
   displays a runner's address and never connects to it.
@@ -239,6 +264,12 @@ different pools cannot reach each other over it. In the prototype, two
 containers on such a network could not connect to each other and could both
 reach GitHub.
 
+**No routing between the two networks.** The cache container is attached to
+both, and Docker enables IP forwarding inside containers by default. It is
+turned off explicitly with the sysctl `net.ipv4.ip_forward=0`, and the IPv6
+equivalent where IPv6 is on, so a runner cannot use the container as a gateway.
+With all capabilities dropped, the process cannot turn it on again.
+
 ### 5.3 Container definition
 
 | Aspect | Value |
@@ -246,7 +277,7 @@ reach GitHub.
 | Name | `runnero-cache-<owner prefix>-<pool id>-<random suffix>`. Runners do not link to this name but to a stable network alias (§5.4) |
 | Labels | `com.runnero.role=actions-cache`, `com.runnero.owner`, `com.runnero.pool-id`, `com.runnero.config-hash`. **Not** `com.runnero.managed`, which the runner audit and the exited-container prune select on |
 | User | Non-root (10000:10000) |
-| Hardening | Read-only root filesystem, `cap_drop: ALL`, `no-new-privileges`, no published ports, no Docker socket |
+| Hardening | Read-only root filesystem, `cap_drop: ALL`, `no-new-privileges`, IP forwarding off (§5.2), no published ports, no Docker socket |
 | Limits | 512 MiB memory (`GOMEMLIMIT` 400 MiB), 256 PIDs, 8,192 open files. File I/O runs on at most 64 threads, so slow disks cannot use up the PID limit |
 | Mounts | One named volume, `runnero-cache-<owner prefix>-<pool id>` |
 | Networks | The egress network at start; the pool network once healthy (§5.5) |
@@ -280,8 +311,10 @@ exist at spawn, so spawning does not depend on the cache container. The
 activation ID is random and new each time the cache is turned on for the pool.
 Turning it off deletes the CA, so a runner that lived through "off and on again"
 would not trust the new container; its old alias has no holder any more and
-resolves to GitHub. Two containers can hold it at once. The prototype went through the
-whole sequence: with no holder the name resolved to GitHub, then to the first
+resolves to GitHub.
+
+Two containers can hold the alias at once. The prototype went through the whole
+sequence: with no holder the name resolved to GitHub, then to the first
 container, to both, to the second one only, and to GitHub again.
 
 | Alternative | Why not |
@@ -312,15 +345,16 @@ checks below pass. Then it connects the container to the pool network.
 | :--- | :--- | :--- |
 | Liveness | Every 10 s, `cache-proxy health` over exec: a TLS request over loopback, answered without touching the index, the disk or GitHub, on a reserved connection slot. 5 s timeout | After 3 failures in a row, the container is killed, so that clients see closed connections and not a silent hang. A hung container is out of the path after 30–45 s |
 | Cache | Reported with liveness: index readable, volume writable | **No kill.** The container switches to passthrough only: cache calls are forwarded to GitHub, logs keep flowing |
-| Upstream | Every 30 s, `GET /health` on the results host from inside the container | After 3 failures, the container is detached if the supervisor itself can reach the host. If neither can, GitHub or the connection is down and detaching would not help |
+| Upstream | Every 30 s, a request to the results host from inside the container. **Any HTTP response** over a verified TLS connection counts as success, whatever its status, because the check is about the path and not about GitHub's health. It asks for `/health`, which the runner's own connection check uses and which answers 200 today, but does not depend on it | After 3 failures, the container is detached if the supervisor itself can reach the host. If neither can, GitHub or the connection is down and detaching would not help |
 
 A watchdog inside the process runs the liveness check too and exits when it
 fails or when the certificate has expired. This covers the time when the
 supervisor is down.
 
 **Flap limit.** After 3 kills or crashes within an hour, the pool is bypassed
-for one hour, then two, up to 24. A job that provokes failures on purpose costs
-its own pool the cache, and not the logs of every other job again and again.
+for one hour, then two, up to 24. A job can use this to turn off the cache of
+its own pool. That is the better outcome: without the limit, it could disturb
+the logs of the pool's other jobs again and again.
 
 **What a gap costs.** The runner treats uploads to the results service as best
 effort
@@ -342,20 +376,42 @@ therefore leave **no gap**, and unplanned failures as short a one as possible.
 **Planned replacement** (new binary, changed limits, weekly renewal (§8.3), CA
 rotation):
 
-1. It waits until the pool has no busy runner. After 24 h it goes ahead at the
-   next moment without a running cache transfer.
-2. The new container starts on the egress network in passthrough-only mode,
-   because the old one still holds the lock on the volume. It has to pass the
-   liveness and upstream checks.
+1. The supervisor waits until the pool has no busy runner. After 24 h it goes
+   ahead at the next moment without a running cache transfer.
+2. The new container starts on the egress network in **passthrough-only** mode.
+   It does not open the volume. It has to pass the liveness and upstream checks.
 3. It is connected to the pool network. Both containers now hold the alias, and
-   both serve.
-4. The old one hands over the cache: it closes the index and forwards cache
-   calls to GitHub. The new one opens the index and starts to serve them.
-5. The old one finishes its requests, for at most 10 s, is disconnected from the
-   pool network and removed.
+   both forward everything that is not a cache call.
+4. The supervisor asks the old container to stop its cache work and finish its
+   requests. After at most 10 s, **whatever the old process answers**, it
+   disconnects the old container from the pool network, kills it, and waits
+   until the engine reports it as stopped.
+5. Only then does the supervisor tell the new container to open the volume. It
+   validates the content as untrusted input (§8.3) and starts to serve.
+6. The old container is removed.
 
-New connections find a working container at every point. Only a live-log
-WebSocket through the old container is cut, and the runner reconnects it.
+The engine, not the old process, is the proof that nobody else has the volume
+open. A compromised container can therefore not change files behind the back of
+the validation. It also means that the SQLite index only ever has **one
+process** using it, so no locking between containers is needed. A write-ahead
+log that a killed process left behind is replayed by SQLite when the index is
+opened, before the validation.
+
+**Cache calls between steps 3 and 5:**
+
+| Call | Handling |
+| :--- | :--- |
+| Lookup or create | Forwarded to GitHub: usually a miss, and the save goes to GitHub |
+| Finalize | Forwarded. For an upload that began locally this fails, and the cache is not saved |
+| Blob request | **Never forwarded.** Paths under `/_runnero/` are always answered by the cache container. While the volume is closed the answer is a 503 with `Retry-After`. The toolkit tries a download once more after 5 s. Capabilities are stored in the index, so the new container honors those that the old one issued |
+
+Step 1 makes such requests rare: there is no transfer in progress when the
+replacement starts. In the worst case, one lookup becomes a miss or one cache is
+not saved.
+
+New connections find a working container at every point. A request that is still
+running on the old container after 10 s is cut, and so is a live-log WebSocket.
+The runner reconnects the WebSocket and tries the request again.
 
 **Unplanned failure.** When the process dies, its endpoint disappears and the
 name resolves to GitHub at once. The supervisor sees the engine's `die` event
@@ -440,12 +496,18 @@ the Cache tab says why. Today's images fail the probe, as they should. An image
 without `update-ca-certificates` fails it too; support for other distributions
 can be added in the entrypoint later.
 
+The probe container has the labels `com.runnero.role=ca-probe` and
+`com.runnero.owner`, but not `com.runnero.managed`, so that it is never counted
+or audited as a runner. It gets no registration token, no Docker socket and the
+resource limits of the pool. It is removed after the answer, and leftovers are
+removed at every start.
+
 ### 5.7 Control channel
 
 The supervisor controls the cache container through **Docker exec** and has no
 network path to it: `cache-proxy health | stats | purge | repos | csr |
-install-cert | handover`. Each command talks to the running process over a Unix
-socket inside the container.
+install-cert | quiesce | open`. Each command talks to the running process over a
+Unix socket inside the container.
 
 **The answers are untrusted input**, because the process on the other end is
 exposed to jobs. Output is read up to 1 MiB with a timeout and decoded against a
@@ -473,9 +535,9 @@ cache container resolves normally because it has no link. The proxy is
   constants. No part of the request selects the destination, proxy variables
   are ignored and redirects are returned, not followed.
 - **Exact routing.** A request is handled locally only if its undecoded path is
-  byte for byte one of the three RPC paths or matches the blob route (§7.2).
-  Everything else is passed on as received, without cleaning or decoding the
-  path, so an odd spelling is GitHub's to answer.
+  byte for byte one of the three RPC paths or starts with `/_runnero/` (§7.2),
+  which is never forwarded. Everything else is passed on as received, without
+  cleaning or decoding the path, so an odd spelling is GitHub's to answer.
 - **Nothing added.** No `X-Forwarded-For`, `Via` or `Forwarded`. Hop-by-hop
   headers are handled as HTTP requires. Everything else, the query and the body
   are unchanged and streamed in both directions, without a size limit.
@@ -553,8 +615,9 @@ https://results-receiver.actions.githubusercontent.com/_runnero/cache/<id>?sig=<
 ```
 
 The runner already resolves and trusts this name, so no second hostname,
-certificate or port is needed. If the cache container goes away in between, the
-request reaches GitHub and gets a 404 (checked for `GET` and `PUT`), which ends
+certificate or port is needed. The cache container answers every path under
+`/_runnero/` itself. Only if there is no cache container at all does such a
+request reach GitHub, which answers 404 (checked for `GET` and `PUT`). That ends
 as a miss or an unsaved cache.
 
 - **Upload:** the subset of the Azure Blob API that the clients use: `Put Blob`,
@@ -590,7 +653,7 @@ as a miss or an unsaved cache.
 | Quota or disk limit reached after eviction | `CreateCacheEntry` answers `ok: false` with a reason. One warning in the job log, no retries, job continues |
 | Upload interrupted | The client warns; the reservation expires |
 | Entry evicted between lookup and download | An open file stays readable; otherwise 404, a warning and a miss |
-| Cache container replaced as planned | No gap. During the handover, cache calls go to GitHub |
+| Cache container replaced as planned | No gap for logs. For a few seconds, cache calls go to GitHub and blob requests get a 503 (§5.5) |
 | Cache container crashed or stopped | DNS goes back to GitHub. Cache calls are retried there; an entry that was found locally becomes a miss. A log piece in flight can be lost |
 | Cache container hung | Killed after 30–45 s (§5.5). Requests in progress wait at most that long, then as for a crash |
 | Supervisor down | No effect |
@@ -650,7 +713,7 @@ A call is served locally only if **all** of these hold:
 | :--- | :--- |
 | Signature | RS256 only. The header must name a `kid`, and the key with that ID must be an RSA key of at least 2,048 bits with `use=sig` |
 | Issuer and time | `iss` is exactly `https://token.actions.githubusercontent.com`; `exp` is required and `nbf` respected, with 60 s of leeway |
-| Token type | `scp` contains an `Actions.Results:<plan>:<job>` entry, which the [artifact client](https://github.com/actions/toolkit/blob/main/packages/artifact/src/internal/shared/util.ts) reads from the same token, and `aud` is the value that runtime tokens carry. ID tokens have an `aud` that the workflow chooses, and neither `scp` nor `ac` |
+| Token type | `scp` contains an `Actions.Results:<plan>:<job>` entry, which the [artifact client](https://github.com/actions/toolkit/blob/main/packages/artifact/src/internal/shared/util.ts) reads from the same token, and `aud` matches the value that runtime tokens carry. That value is a constant in the code once it is confirmed (§10.2). If it varies, for example by job, the code has an anchored pattern for it. ID tokens have an `aud` that the workflow chooses, and neither `scp` nor `ac` |
 | Scopes | `ac` is present and well formed: a **string** that contains a JSON array of `{"Scope": string, "Permission": integer}`, with 1 to 32 entries, scopes of at most 1,024 bytes and permissions from 1 to 3 |
 | Repository | `repository_id` is a **string** of digits, and the ID is on the pool's list |
 
@@ -661,13 +724,44 @@ served or stored locally.
 numeric repository IDs over the control channel. IDs survive renames and cannot
 be taken over by a new repository with the same name.
 
-- **Repository pools:** the IDs of the pool's targets.
-- **Organization pools:** the repositories of the organization, listed with the
-  pool's own credential. If the container sees an ID that is not on the list, it
-  forwards the call and reports the ID (at most 64 unknown IDs are kept). The
-  supervisor then refreshes the list, at most once a minute. The first cache
-  call of a new repository can therefore go to GitHub.
-- At most 500 repositories can have entries in one pool.
+A pool targets either repositories or organizations, never both, but it can have
+several of either (docs/14).
+
+- **Repository pools:** the IDs of all targets, resolved when the targets
+  change. An unknown ID is rejected without any lookup.
+- **Organization pools:** the list starts empty and grows on demand. When the
+  container sees an unknown ID, it forwards the call and reports the ID. The
+  supervisor looks up **that one ID** (`GET /repositories/{id}`, which returned
+  the expected repository in a test) and accepts it if the owner's numeric ID is
+  that of one of the pool's organizations. There is no listing of a whole
+  organization, and so no paging. The first cache call of each repository goes
+  to GitHub.
+
+**The lookups must not become a weapon.** They use the pool's credential, whose
+rate limit the pool also needs to register runners. An attacker can report any
+number of IDs, through a compromised container or with tokens of repositories
+they own.
+
+- A rejected ID is remembered for 24 h and not looked up again. The supervisor
+  keeps the last 1,000 of them per pool, and the container the last 64.
+- At most 10 lookups per minute and 60 per hour for each pool.
+- No lookups while less than half of the credential's rate limit is left, or
+  while GitHub is limiting it. An error is not a rejection: the ID may be
+  reported again later.
+- Accepted IDs are stored in the supervisor's database, so a restart or a new
+  container does not repeat the lookups.
+
+**Refresh.** Once an hour, accepted IDs that have entries are checked again with
+a conditional request, which does not count against the rate limit if nothing
+changed. A repository that was deleted, transferred to another owner or removed
+from the pool leaves the list at once, and is no longer served. Its entries are
+purged 24 h later, so a short loss of access does not empty the cache. At most
+500 repositories can be on one pool's list.
+
+**Permission.** The lookup needs only read access to repository metadata, which
+every GitHub App has. The credential must be able to see the repository: an App
+that is installed for selected repositories gets a 404 for the others, and they
+keep using GitHub's cache. The Cache tab shows the number of rejected IDs.
 
 **Signing keys** are cached for 10 minutes. An unknown key ID triggers a
 refetch, at most every 30 s. If the endpoint is unreachable, the last good keys
@@ -684,8 +778,8 @@ through the readable scopes in this order:
 A read-only token has no scope of the first kind, so the order of the token
 decides alone. The request itself cannot name a scope. A wrong order could only
 change which of several permitted entries is found, never what is permitted.
-Whether the token lists base branch before default branch is one of the points to
-confirm (§10.2).
+Whether the token lists base branch before default branch is one of the points
+to confirm (§10.2).
 
 Because the grants come from GitHub, GitHub's rules apply without being
 implemented a second time: own branch, base branch and default branch are
@@ -725,6 +819,9 @@ The attacker is a job with root in its own container.
 | Fill the disk or use up inodes | Bounded per upload, repository and pool, plus free-space and free-inode floors (§9.2) |
 | Exhaust connections or memory | Limits per client address, bounded buffers, container memory and PID limits |
 | Provoke failures so that the container is restarted all the time | Liveness does not depend on load or disk; the flap limit bypasses the pool (§5.5) |
+| Use the flap limit to turn off the cache of its own pool | Possible for up to 24 h at a time. Jobs use GitHub's cache; the Cache tab shows the reason |
+| Use up the rate limit of the pool's credential with unknown repository IDs | One lookup per ID, remembered rejections and a fixed budget (§8.1) |
+| Use the cache container as a gateway to other networks | IP forwarding is off (§5.2) |
 | Attack the supervisor through statistics or cache keys | Strict decoding, size limits, plain-text rendering (§5.7) |
 | Use the proxy to reach internal services | The upstream is a constant |
 
@@ -759,11 +856,14 @@ following belongs to the design:
   chose, files are opened relative to the data directory without following
   symbolic links (`os.Root`), and anything that does not fit is deleted. The
   index has to match the expected schema exactly, with triggers and views
-  refused, and sizes are checked against the files. This protects the new
+  refused, and sizes are checked against the files. The previous container has
+  been stopped by the engine before this begins (§5.5). This protects the new
   process. It cannot recognize a poisoned entry.
 - **Reset.** The purge dialog has an option that also replaces the container and
   rotates the CA. It starts over with an empty volume. This is the documented
-  answer to a suspected compromise.
+  answer to a suspected compromise, and **the only thing that clears a poisoned
+  volume**, short of turning the cache off. Upgrades and the weekly renewal keep
+  the entries.
 
 **Pools with Docker access.** A job in an `allow_docker` pool controls the host
 (docs/05 §4). It can read and change every cache volume and the supervisor's
@@ -859,14 +959,15 @@ refused.
 
 They are ordinary database settings, edited in the UI and covered by the YAML
 export and import. There are no new environment variables. One migration adds
-the two pool columns and a `pool_cache_ca` table (pool, activation ID,
-certificate, encrypted key, created, expires).
+the two pool columns, a `pool_cache_ca` table (pool, activation ID, certificate,
+encrypted key, created, expires) and a `pool_cache_repositories` table (pool,
+repository ID, state, last checked).
 
 ### 9.5 API and UI
 
-New RPCs: `GetPoolCacheStatus` (viewer), `PurgePoolCache` and `RotatePoolCacheCA`
-(admin). The pool create and update messages gain the two fields. Statistics
-come from `cache-proxy stats` during the reconcile cycle.
+New RPCs: `GetPoolCacheStatus` (viewer), `PurgePoolCache` and
+`RotatePoolCacheCA` (admin). The pool create and update messages gain the two
+fields. Statistics come from `cache-proxy stats` during the reconcile cycle.
 
 - **Pool wizard, Runner Specs step:** a "Local Actions cache" checkbox with the
   size limit, next to Docker access. When it is ticked, the text says that job
@@ -876,21 +977,24 @@ come from `cache-proxy stats` during the reconcile cycle.
   GitHub.com and when the engine cannot run the cache (architecture, missing API
   permission, no free network).
 - **Pool detail, new "Cache" tab:** state (serving; starting; bypassed, with the
-  reason), usage against the limit, hit rate and bytes served in the last 24 h,
-  usage per repository, and the entries with ref, size and last use. It has
-  loading, starting and empty states. While the cache is off, the tab is
-  disabled with a hint, like the Renovate tab. Admins can purge the pool, one
-  repository or one entry, and rotate the CA. These actions ask for confirmation
-  and name the effect. Viewers see the same data without them (docs/35).
+  reason; updating, during a replacement), usage against the limit, hit rate and
+  bytes served in the last 24 h, usage per repository, and the entries with ref,
+  size and last use. It has loading, starting and empty states. While the cache
+  is off, the tab is disabled with a hint, like the Renovate tab. Admins can
+  purge the pool, one repository or one entry, and rotate the CA. These actions
+  ask for confirmation and name the effect. Viewers see the same data without
+  them (docs/35).
 - **Settings, Global Constraints:** default pool size, repository size and
   retention, and a list of all pools with their cache state and usage.
 - **"No cache traffic" hint:** shown when a healthy cache saw no request to the
   results host although jobs ran. It means that GitHub changed the hostname or
   that the runner image is too old.
 
-Disabling the cache detaches and removes the container at once, for running
-jobs too, deletes the CA key, and keeps the volume for 24 h in case it was a
-mistake. Deleting the pool deletes everything, the volume included.
+Disabling the cache detaches and removes the container at once, for running jobs
+too, and **deletes the CA key and the volume**. The form says how much is
+deleted before it is saved. Nothing is kept for a later re-enable: it would
+bring back entries that may be the reason for turning the cache off, and all it
+would save is one miss per key. Deleting the pool does the same.
 
 ## 10. Rollout and testing
 
@@ -903,8 +1007,8 @@ mistake. Deleting the pool deletes everything, the volume included.
 | Runner image | CA block and probe in the entrypoint. A derived image has them unless it replaces the entrypoint, and the probe finds out |
 | Docker engine | One network per enabled pool and one egress network |
 
-**Enabling** affects runners spawned from then on. Idle runners that are already
-waiting keep using GitHub's cache until they have run their job.
+**Enabling** recycles the pool's idle runners (§5.2). Jobs that are already
+running keep using GitHub's cache.
 
 **Upgrade order** does not matter. A new supervisor with an old runner image
 does not redirect and says so on the Cache tab ("Pull Update" fixes it). A new
@@ -912,8 +1016,8 @@ runner image with an old supervisor sees no variable and does nothing.
 
 **Rollback** to a supervisor without this feature leaves the cache containers
 running, and existing runners keep using them until the certificate expires. New
-runners use the shared bridge and GitHub. The release notes give the command that
-removes containers, networks, volumes and images by the `com.runnero.role`
+runners use the shared bridge and GitHub. The release notes give the command
+that removes containers, networks, volumes and images by the `com.runnero.role`
 label.
 
 **Checking that it works.** Run a workflow with a cache step twice:
@@ -929,11 +1033,11 @@ label.
 | Level | Covers |
 | :--- | :--- |
 | Unit | Matching order, scopes and permission bits, token checks with a test key set (wrong issuer or audience, expired, `none` and HS256, missing or unknown `kid`, a key without `use=sig`, missing or malformed `ac`, a repository outside the pool, **an OIDC ID token**), capabilities, quotas and eviction, block IDs with path parts, repeated blocks, crash recovery and hostile content of the volume, CA constraints **including IP addresses**, signing requests with extra names, exact routing, no added headers, log redaction. Fuzz tests for the block list, range headers, Twirp bodies and control answers |
-| Orchestrator, mocked Docker API | Spawn with and without the link for each condition in §5.4, the pool network's creation, exhaustion and removal, the CA probe, attach only when healthy, kill, flap limit, the order of the handover, adoption after a restart, ownership rules, turning the cache off and on with a runner alive, image cleanup, no new API calls while no pool uses the cache |
+| Orchestrator, mocked Docker API | Spawn with and without the link for each condition in §5.4, the pool network's creation, exhaustion, repair and removal, enabling and disabling in quick succession, repository lookups (budget, remembered rejections, owner check, several organizations, purge), the CA probe, attach only when healthy, kill, flap limit, the order of the handover, including an old container that does not answer (the volume is opened only after the engine reports it stopped), adoption after a restart, ownership rules, turning the cache off and on with a runner alive, image cleanup, no new API calls while no pool uses the cache |
 | Entrypoint, `make test-scripts` | CA installation, the probe, an existing `NODE_EXTRA_CA_CERTS`, no-op without the variable, exit before registration on rejection, no exit on a connection error |
-| Integration, real Docker, new `make test-cache` | The real runner image, the `cache-proxy` binary and a fake results host. Runs the unmodified `@actions/cache` for save, restore, miss and restore keys, the runner's connection check for .NET trust, a WebSocket through the proxy, the failure table in §7.3, including a frozen container, a replacement under constant log traffic without a failed request, no route between two pools, and memory and liveness under full load |
+| Integration, real Docker, new `make test-cache` | The real runner image, the `cache-proxy` binary and a fake results host. Runs the unmodified `@actions/cache` for save, restore, miss and restore keys, the runner's connection check for .NET trust, a WebSocket through the proxy, the failure table in §7.3, including a frozen container, a replacement under constant log traffic without a failed request, blob requests during the handover, no route between two pools or through the cache container, and memory and liveness under full load |
 | E2E, Playwright | Toggle, Cache tab, purge and viewer restrictions against the mock Docker engine, which gains the exec, volume, image-load and network calls. It cannot test DNS or TLS, which is why the integration level exists |
-| NixOS VM test | Image load from the packaged binary, and the container reaching the attached state offline |
+| NixOS VM test | Image load from the packaged binary, the container reaching the attached state offline, and the "no route" test again, with the host firewall on and once with nftables, because Docker's isolation depends on the firewall backend |
 
 **Simulating GitHub.** The fake results host implements the passthrough side:
 health, log metadata calls, a WebSocket echo and a cache service that records
@@ -946,9 +1050,11 @@ another issuer.
 built:
 
 1. the claims of a real runtime token for `push`, `pull_request`, a fork PR and
-   `pull_request_target`: `ac` and its order, `repository_id`, `aud`, `scp`, and
-   how `cache-mode` shows up. Only claim names and structure are recorded, never
-   a token;
+   `pull_request_target`: `ac` and its order, `repository_id`, `aud` (one value,
+   or different per job?), `scp`, and how `cache-mode` shows up. Also whether
+   the token carries an **owner ID**: organization pools could then check the
+   owner directly, and the lookups in §8.1 would not be needed. Only claim names
+   and structure are recorded, never a token;
 2. an OIDC ID token from the same job, to prove that the checks in §8.1 tell the
    two apart;
 3. whether jobs on GitHub.com use the results service as the only log service
@@ -962,7 +1068,8 @@ built:
 
 1. Cache server and interceptor (`internal/actionscache`), with unit tests.
 2. Runner image trust and the CA probe.
-3. Pool networks, container lifecycle, PKI, spawn link and the integration suite.
+3. Pool networks, container lifecycle, PKI, spawn link and the integration
+   suite.
 4. API, UI, E2E and user documentation. The feature becomes visible here.
 
 ## 11. Alternatives considered
