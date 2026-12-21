@@ -236,7 +236,7 @@ Both scaling paths converge into the same Target Pool Replenisher and Quota Satu
 
 Deleting a pool removes its row and tears down its runners. `DeletePool` carries an optional `drain_graceful` flag (wire default `false`, preserving the original hard-terminate behavior); the mode is recorded in the `pool.delete` audit metadata. The RPC path passes the flag — plus the deleted pool's `max_runner_lifetime_seconds` — straight to the controller's `DrainPool`, so the choice applies immediately rather than waiting for the reconcile tick.
 
-- **Hard drain (`drain_graceful=false`)**: every running runner is deregistered, terminated, and untracked — the pre-RUN-127 behavior, byte-for-byte.
+- **Hard drain (`drain_graceful=false`)**: every running runner is deregistered, terminated, and untracked. Busy runners are stopped in parallel, so the delete waits for one job cancellation, not one per runner (RUN-319).
 - **Graceful drain (`drain_graceful=true`)**: idle runners are removed immediately; **busy runners are left untouched**. When the job finishes, the `--ephemeral` runner exits, the container exits, and the generic audit reap path (Section 3) cleans it up — container exit is the completion signal, so no busy-state plumbing is needed for the deleted pool (both webhook matching and busy-sync are pool-row-bound). Job-history rows of a deleted pool are cascade-deleted with the pool row, so post-delete closes are benign no-ops.
 - **Registration cleanup without pool credentials**: the supervisor makes no provider calls for drained runners; the ephemeral runner self-deregisters at exit, and the ghost sweep (docs/20) backstops anything that died ungracefully.
 - **Lifetime backstop (docs/25 §4.4)**: draining pools are tracked in an in-memory draining set and checked every cycle by the hung-runner logic — a still-running drained busy runner is force-terminated at the deleted pool's `max_runner_lifetime_seconds`, or at `DefaultDrainBackstop` (6h) when the pool set none. The entry retires once the pool's last container is gone.
@@ -248,7 +248,7 @@ Deleting a pool removes its row and tears down its runners. `DeletePool` carries
 - **Replenisher**: Compares the count of active, idle runners for each pool against desired targets. If the active count drops below the target, it schedules new idle containers.
 - **Saturation Handling**: When the `Total Allowed Runners` limit is reached, the supervisor queues provisioning requests internally until active containers terminate, preventing host resource depletion.
 - **Complete Runner Cleanup (Reaping)**: The supervisor deletes the container write layers and any temporary volumes of exited containers.
-- **Hung Job Auto-Termination**: The supervisor force-terminates any **busy** runner whose job exceeds the pool's `max_runner_lifetime_seconds`, measured from first busy assignment (job pickup) — never from container spawn. Idle standbys are never lifetime-terminated; runners adopted mid-job across a supervisor restart fall back to the spawn clock. See **[docs/23](23-runner-lifetime-busy-anchoring.md)**.
+- **Hung Job Auto-Termination**: The supervisor force-terminates any **busy** runner whose job exceeds the pool's `max_runner_lifetime_seconds`, measured from first busy assignment (job pickup) — never from container spawn. Idle standbys are never lifetime-terminated; runners adopted mid-job across a supervisor restart fall back to the spawn clock. See **[docs/23](23-runner-lifetime-busy-anchoring.md)**. The stop cancels the job and reports it (docs/18 §3.9), which can take up to 30s, so these runners are stopped in parallel after the reconcile cycle has released the provisioning lock; until a stop returns, the runner stays tracked as busy. The job-history `timeout` row is written before the stop, so the runner's own report cannot overwrite it.
 
 ## 5. Managed Renovate Cron Scheduler
 
@@ -388,7 +388,8 @@ sequenceDiagram
 ```
 
 The daemon's shutdown budget in drain mode is `shutdown_timeout_seconds` plus
-10s for the HTTP stop and the final force-terminate pass. The service
+30s for the final force-terminate pass (one runner stop) plus 10s for the HTTP
+stop and the idle runners: 340s by default. The service
 manager's stop timeout must cover it: the NixOS module raises
 `TimeoutStopSec` to 6 minutes in drain mode (docs/39 §3.4). Compose needs a
 `stop_grace_period` at least that long, or `docker stop` SIGKILLs the drain
@@ -397,13 +398,13 @@ partway. The reference `docker-compose.yml` sets `stop_grace_period` from
 with `SUPERVISOR_SHUTDOWN_MODE=drain` set it to `6m` or more.
 
 Idle runners are deregistered and stopped **in parallel** (at most 8 at a
-time), and each container stop waits at most 5s before SIGKILL, so draining
-idle runners costs about one stop, not one per runner. The runner entrypoint
-exits within 1–2s of `SIGTERM` (docs/04 §3), so the 5s is only a fallback
-(RUN-306). The final force-terminate pass for runners still busy at the
+time), so draining idle runners costs about one stop, not one per runner. An
+idle runner exits within 1–2s of `SIGTERM` (docs/04 §3, RUN-306). A runner
+with a job takes longer: it cancels the job and reports it before exiting
+(docs/18 §3.9), so every container stop waits up to 30s before SIGKILL
+(RUN-319). The final force-terminate pass for runners still busy at the
 deadline stops **all** of them concurrently (unbounded, RUN-335): it runs in the
-short post-drain headroom, and batching 8 at a time with ~5s per stop would
-overrun it with 17 or more busy runners. The idle pass stays bounded at 8.
+post-drain headroom, and batches would overrun it. The idle pass stays bounded at 8.
 
 > **Note**: The per-pool `max_runner_lifetime_seconds` continues to apply independently during normal operation — a busy runner's job exceeding its lifetime is force-killed regardless of shutdown state (busy-anchored per docs/23). The `shutdown_timeout_seconds` setting only governs the maximum wait during a drain shutdown.
 
