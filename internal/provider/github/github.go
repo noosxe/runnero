@@ -32,6 +32,8 @@ var (
 	ErrInvalidTargetURL = errors.New("invalid GitHub target URL: must specify owner or owner/repo")
 	// ErrInstallationNotFound is returned when no GitHub App installation is found for the target.
 	ErrInstallationNotFound = errors.New("github app installation not found for target")
+	// errNoInstallationAtEndpoint is a 404 from one installation lookup endpoint.
+	errNoInstallationAtEndpoint = errors.New("no installation at endpoint")
 )
 
 type cachedToken struct {
@@ -1114,24 +1116,27 @@ func (c *Client) findInstallationID(ctx context.Context, owner, repo string) (in
 		return 0, err
 	}
 
-	// 1. If repo is specified, query /repos/{owner}/{repo}/installation
+	// Try the repository (if any), then the organization, then the user. Only a
+	// 404 means "not installed here" and moves on; any other failure is
+	// returned as is, so a transient error never reads as a missing
+	// installation.
+	var endpoints []string
 	if repo != "" {
-		id, err := c.queryInstallationEndpoint(ctx, jwt, fmt.Sprintf("%s/repos/%s/%s/installation", c.baseURL, owner, repo))
+		endpoints = append(endpoints, fmt.Sprintf("%s/repos/%s/%s/installation", c.baseURL, owner, repo))
+	}
+	endpoints = append(endpoints,
+		fmt.Sprintf("%s/orgs/%s/installation", c.baseURL, owner),
+		fmt.Sprintf("%s/users/%s/installation", c.baseURL, owner),
+	)
+
+	for _, endpoint := range endpoints {
+		id, err := c.queryInstallationEndpoint(ctx, jwt, endpoint)
 		if err == nil {
 			return id, nil
 		}
-	}
-
-	// 2. Query /orgs/{owner}/installation
-	id, err := c.queryInstallationEndpoint(ctx, jwt, fmt.Sprintf("%s/orgs/%s/installation", c.baseURL, owner))
-	if err == nil {
-		return id, nil
-	}
-
-	// 3. Query /users/{owner}/installation
-	id, err = c.queryInstallationEndpoint(ctx, jwt, fmt.Sprintf("%s/users/%s/installation", c.baseURL, owner))
-	if err == nil {
-		return id, nil
+		if !errors.Is(err, errNoInstallationAtEndpoint) {
+			return 0, fmt.Errorf("looking up github app installation for target %s/%s: %w", owner, repo, err)
+		}
 	}
 
 	return 0, fmt.Errorf("%w for target %s/%s", ErrInstallationNotFound, owner, repo)
@@ -1151,8 +1156,12 @@ func (c *Client) queryInstallationEndpoint(ctx context.Context, jwt, url string)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode == http.StatusNotFound {
+		return 0, errNoInstallationAtEndpoint
+	}
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("status %d", resp.StatusCode)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return 0, fmt.Errorf("GET %s (status %d): %s", req.URL.Path, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	var res struct {
