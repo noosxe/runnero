@@ -435,8 +435,12 @@ every reconcile cycle, under the pool's lock:
 | Only the holder is running, with the current configuration | Adopt it and send `open` again, which does nothing if the volume is open |
 | Only the holder is running, with an old configuration | Start a replacement at step 1 |
 | The holder and one other container with the current configuration (stopped in step 2, 3 or 4) | Check the new one and continue at step 3. If it does not pass, remove it; the holder stays |
-| The holder is stopped or gone, one other container is running (stopped in step 4 or 5) | Remove the old one and continue at step 5 |
-| Anything else: more containers, or a running one while no holder is known, as after a database restore | Kill all of them and start a new one |
+| The holder is stopped or gone, one other container is running (stopped in step 4 or 5) | Remove the old one, check the new one, connect it if step 3 had not done so, and continue at step 5 |
+| No cache container is running, whether a holder is recorded or not (first start, unplanned failure, host reboot) | Remove stopped ones. Start a new container as in step 2, connect it, and continue at step 5 |
+| Anything else: more containers, or a running one while no holder is known, as after a database restore | Kill all of them, then act as in the row above |
+
+**The first start follows the same rule:** the container is recorded as the
+holder before it gets `open`. No path opens the volume without that record.
 
 Every action can be repeated. `open` is sent only while the engine reports every
 other container of this pool as stopped, so there is never a second process on
@@ -444,8 +448,9 @@ the volume.
 
 **Unplanned failure.** When the process dies, its endpoint disappears and the
 name resolves to GitHub at once. The supervisor sees the engine's `die` event
-and starts a new container, with exponential backoff. Requests that were in
-flight fail; the toolkit retries for about 28 s and then reports a miss.
+and starts a new container as in the table above, with exponential backoff.
+Requests that were in flight fail; the toolkit retries for about 28 s and then
+reports a miss.
 
 **Shutdown** (docs/03 §7). In `detach` mode the cache container keeps running
 with the runners. In `drain` mode it is removed after the last runner. After a
@@ -682,7 +687,7 @@ as a miss or an unsaved cache.
 | Quota or disk limit reached after eviction | `CreateCacheEntry` answers `ok: false` with a reason. One warning in the job log, no retries, job continues |
 | Upload interrupted | The client warns; the reservation expires |
 | Entry evicted between lookup and download | An open file stays readable; otherwise 404, a warning and a miss |
-| Cache container replaced as planned | No gap for logs. For a few seconds, cache calls go to GitHub and blob requests get a 503 (§5.5) |
+| Cache container replaced as planned | No gap for logs. Cache calls go to GitHub and blob requests get a 503, normally for a second or two, and for at most 10 s plus 30 s (§5.5) |
 | Cache container crashed or stopped | DNS goes back to GitHub. Cache calls are retried there; an entry that was found locally becomes a miss. A log piece in flight can be lost |
 | Cache container hung | Killed after 30–45 s (§5.5). Requests in progress wait at most that long, then as for a crash |
 | Supervisor down | No effect |
@@ -1068,6 +1073,13 @@ cache and its CA by accident. So:
   reconcile finds a pool with the cache stored as off and resources that still
   exist, and finishes the job. A missing row or a failed read deletes nothing.
   The audit log records who made the change and how much was deleted.
+- **The UI sends the two fields only if the user changed them in this form.**
+  The last write wins in `UpdatePool` (docs/22), so a form opened before another
+  admin turned the cache on would otherwise send its old "off" and delete the
+  cache. "Changed" means different from the values the form was **opened** with,
+  not from data that was refreshed in the background since. Ticking and
+  unticking the box is no change. A client that sends an explicit "off" itself
+  is taken at its word.
 
 - **Pool wizard, Runner Specs step:** a "Local Actions cache" checkbox with the
   size limit, next to Docker access. When it is ticked, the text says that job
@@ -1079,7 +1091,13 @@ cache and its CA by accident. So:
   it says how many entries and how much data saving will delete.
 - **Pool wizard, Review step:** the cache is listed among the changed fields and
   in the summary. Turning it off shows the same deletion text again as a warning
-  above the summary, because this is the last step before saving.
+  above the summary, because this is the last step before saving. The numbers
+  are read when the form opens and again when this step opens, not at the moment
+  of saving. They can be out of date by about one reconcile cycle or by the time
+  the step stays open. That is accepted: saving deletes the whole cache whatever
+  its size, and the audit log has the real numbers. If there are none, because
+  the container is not running, the text says so and still announces the
+  deletion.
 - **Pool detail, new "Cache" tab:** state (serving; starting; bypassed, with the
   reason; updating, during a replacement), usage against the limit, hit rate and
   bytes served in the last 24 h, usage per repository, and the entries with ref,
@@ -1137,11 +1155,11 @@ label.
 | Level | Covers |
 | :--- | :--- |
 | Unit | Matching order, scopes and permission bits, token checks with a test key set (wrong issuer or audience, expired, `none` and HS256, missing or unknown `kid`, a key without `use=sig`, missing or malformed `ac`, a repository outside the pool, **an OIDC ID token**), capabilities, quotas and eviction, block IDs with path parts, repeated blocks, crash recovery and hostile content of the volume (changed schema, triggers, oversized files, damaged write-ahead log, wrong block sizes, time limit reached), CA constraints **including IP addresses**, signing requests with extra names, exact routing, no added headers, log redaction. Fuzz tests for the block list, range headers, Twirp bodies and control answers |
-| Orchestrator, mocked Docker API | Spawn with and without the link for each condition in §5.4, the pool network's creation, exhaustion, repair and removal, enabling and disabling in quick succession, repository lookups (budget per credential, both kinds of rejection, owner check, several organizations, a recreated repository, a refresh with 500 repositories, purge), the CA probe, attach only when healthy, kill, flap limit, the order of the handover, including an old container that does not answer (the volume is opened only after the engine reports it stopped), a supervisor stop after every single step of it, and that no run ever has two holders, adoption after a restart, ownership rules, turning the cache off and on with a runner alive, image cleanup, no new API calls while no pool uses the cache |
+| Orchestrator, mocked Docker API | Spawn with and without the link for each condition in §5.4, the pool network's creation, exhaustion, repair and removal, enabling and disabling in quick succession, repository lookups (budget per credential, both kinds of rejection, owner check, several organizations, a recreated repository, a refresh with 500 repositories, purge), the CA probe, attach only when healthy, kill, flap limit, the order of the handover, including an old container that does not answer (the volume is opened only after the engine reports it stopped), a supervisor stop after every single step of it and of a first start, every row of the recovery table, and that no run ever has two holders, adoption after a restart, ownership rules, turning the cache off and on with a runner alive, image cleanup, no new API calls while no pool uses the cache |
 | Server and import | `UpdatePool` and YAML without the cache fields leave the cache on; only a stored change from on to off deletes |
 | Entrypoint, `make test-scripts` | CA installation, the probe, an existing `NODE_EXTRA_CA_CERTS`, no-op without the variable, exit before registration on rejection, no exit on a connection error |
 | Integration, real Docker, new `make test-cache` | The real runner image, the `cache-proxy` binary and a fake results host. Runs the unmodified `@actions/cache` for save, restore, miss and restore keys, the runner's connection check for .NET trust, a WebSocket through the proxy, the failure table in §7.3, including a frozen container, a replacement under constant log traffic without a failed request, blob requests during the handover, no route between two pools or through the cache container, and memory and liveness under full load |
-| E2E, Playwright | Toggle, deletion text in the Review step, Cache tab, purge and viewer restrictions against the mock Docker engine, which gains the exec, volume, image-load and network calls. It cannot test DNS or TLS, which is why the integration level exists |
+| E2E, Playwright | Toggle, deletion text in the Review step, a form opened before the cache was turned on and saved afterwards (the cache stays on), Cache tab, purge and viewer restrictions against the mock Docker engine, which gains the exec, volume, image-load and network calls. It cannot test DNS or TLS, which is why the integration level exists |
 | NixOS VM test | Image load from the packaged binary, the container reaching the attached state offline, and the "no route" test again, with the host firewall on and once with nftables, because Docker's isolation depends on the firewall backend |
 
 **Simulating GitHub.** The fake results host implements the passthrough side:
