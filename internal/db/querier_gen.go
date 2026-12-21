@@ -13,8 +13,9 @@ import (
 type Querier interface {
 	AddPoolTarget(ctx context.Context, arg AddPoolTargetParams) (PoolTarget, error)
 	// Poll close with an external job id while a webhook stub for the same job is
-	// still open: the stub is deleted and its queued_at moves to the runner's row.
-	AdoptQueuedAtOnOpenRunnerRow(ctx context.Context, arg AdoptQueuedAtOnOpenRunnerRowParams) (int64, error)
+	// still open: the stub is deleted and its queued_at and metadata move to the
+	// runner's row, filling only empty columns.
+	AdoptStubDetailsOnOpenRunnerRow(ctx context.Context, arg AdoptStubDetailsOnOpenRunnerRowParams) (int64, error)
 	// Webhook 'in_progress' arriving after (or before) the busy-sync transition
 	// row: attach the external identity and timestamps to the runner's open row
 	// (docs/21 section 5.5 merge rule 3). queued_at is adopted from the forge event -
