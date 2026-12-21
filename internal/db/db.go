@@ -263,16 +263,22 @@ func (d *DB) CloseTransitionJob(ctx context.Context, poolID int64, runnerName, s
 			switch {
 			case openErr == nil && open == existing.ID:
 				// The runner's own row already carries the id.
-			case openErr == nil && existing.RunnerName == "" && !existing.StartedAt.Valid:
+			case openErr == nil && !existing.CompletedAt.Valid && existing.RunnerName == "" && !existing.StartedAt.Valid:
+				// Open, runner-less queued stub: absorb it. Closed rows (a job
+				// cancelled before assignment) are never touched.
 				if err := q.DeleteJobRowByID(ctx, existing.ID); err != nil {
 					return fmt.Errorf("deleting absorbed queued stub: %w", err)
 				}
-				if _, err := q.AdoptQueuedAtOnOpenRunnerRow(ctx, AdoptQueuedAtOnOpenRunnerRowParams{
-					QueuedAt:   existing.QueuedAt,
-					PoolID:     poolID,
-					RunnerName: runnerName,
+				if _, err := q.AdoptStubDetailsOnOpenRunnerRow(ctx, AdoptStubDetailsOnOpenRunnerRowParams{
+					QueuedAt:     existing.QueuedAt,
+					RunID:        existing.RunID,
+					WorkflowName: existing.WorkflowName,
+					HeadBranch:   existing.HeadBranch,
+					HeadSha:      existing.HeadSha,
+					PoolID:       poolID,
+					RunnerName:   runnerName,
 				}); err != nil {
-					return fmt.Errorf("adopting queued_at from stub: %w", err)
+					return fmt.Errorf("adopting stub details: %w", err)
 				}
 			default:
 				jobID = 0
@@ -411,7 +417,7 @@ func (d *DB) RecordWebhookStarted(ctx context.Context, poolID, jobID int64, runn
 		return fmt.Errorf("checking open webhook job row: %w", stubErr)
 	}
 
-	_, transErr := q.GetOpenJobRow(ctx, GetOpenJobRowParams{PoolID: poolID, RunnerName: runnerName})
+	transID, transErr := q.GetOpenJobRow(ctx, GetOpenJobRowParams{PoolID: poolID, RunnerName: runnerName})
 	hasTransition := transErr == nil
 	if transErr != nil && !errors.Is(transErr, sql.ErrNoRows) {
 		return fmt.Errorf("checking open transition row: %w", transErr)
@@ -437,10 +443,7 @@ func (d *DB) RecordWebhookStarted(ctx context.Context, poolID, jobID int64, runn
 		effQueued = stub.QueuedAt.Time
 	}
 
-	switch {
-	case hasClosed:
-		// Status and completed_at stay as the closing event set them; only
-		// missing columns (runner, started_at, queued_at, metadata) are filled.
+	fill := func(id int64) error {
 		if _, err := q.FillWebhookJobDetails(ctx, FillWebhookJobDetailsParams{
 			RunnerName:   runnerName,
 			QueuedAt:     sql.NullTime{Time: effQueued.UTC(), Valid: !effQueued.IsZero()},
@@ -449,9 +452,36 @@ func (d *DB) RecordWebhookStarted(ctx context.Context, poolID, jobID int64, runn
 			WorkflowName: sql.NullString{String: meta.WorkflowName, Valid: meta.WorkflowName != ""},
 			HeadBranch:   sql.NullString{String: meta.HeadBranch, Valid: meta.HeadBranch != ""},
 			HeadSha:      sql.NullString{String: meta.HeadSHA, Valid: meta.HeadSHA != ""},
-			ID:           closed.ID,
+			ID:           id,
 		}); err != nil {
-			return fmt.Errorf("filling closed webhook job row: %w", err)
+			return fmt.Errorf("filling webhook job row: %w", err)
+		}
+		return nil
+	}
+
+	switch {
+	case hasStub && hasTransition && stub.ID == transID:
+		// Redelivered in_progress: the runner's open row already carries this
+		// job id, so it is both "stub" and "transition". Fill only.
+		if err := fill(stub.ID); err != nil {
+			return err
+		}
+	case hasClosed:
+		// Status and completed_at stay as the closing event set them; only
+		// missing columns (runner, started_at, queued_at, metadata) are filled.
+		if err := fill(closed.ID); err != nil {
+			return err
+		}
+		// The poll path may have opened a transition row for the same job (the
+		// runner is spawned for one job); it would be closed again and
+		// double-count the job, so drop it.
+		if hasTransition && (closed.RunnerName == "" || closed.RunnerName == runnerName) {
+			if _, err := q.DeleteOpenTransitionRowsByRunner(ctx, DeleteOpenTransitionRowsByRunnerParams{
+				PoolID:     poolID,
+				RunnerName: runnerName,
+			}); err != nil {
+				return fmt.Errorf("deleting duplicate transition row: %w", err)
+			}
 		}
 	case hasStub && hasTransition:
 		// Absorb the stub into the runner-owned transition row. The stub is
@@ -559,6 +589,7 @@ func (d *DB) RecordWebhookCompleted(ctx context.Context, poolID, jobID int64, ru
 				JobID:       sql.NullInt64{Int64: jobID, Valid: jobID != 0},
 				PoolID:      poolID,
 				RunnerName:  runnerName,
+				JobID_2:     sql.NullInt64{Int64: jobID, Valid: jobID != 0},
 			})
 			if err != nil {
 				return fmt.Errorf("closing transition row with job id: %w", err)
@@ -591,6 +622,7 @@ func (d *DB) RecordWebhookCompleted(ctx context.Context, poolID, jobID int64, ru
 					JobID:       sql.NullInt64{Int64: jobID, Valid: jobID != 0},
 					PoolID:      poolID,
 					RunnerName:  runnerName,
+					JobID_2:     sql.NullInt64{Int64: jobID, Valid: jobID != 0},
 				}); err != nil {
 					return fmt.Errorf("upgrading latest closed job row conclusion: %w", err)
 				}

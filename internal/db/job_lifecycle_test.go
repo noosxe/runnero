@@ -759,3 +759,163 @@ func TestRecordWebhookIdempotentAcrossEvents(t *testing.T) {
 		}
 	})
 }
+
+// TestRecordWebhookReviewRegressions covers the RUN-326 review findings.
+func TestRecordWebhookReviewRegressions(t *testing.T) {
+	ctx := context.Background()
+	queuedAt := time.Date(2026, 9, 7, 12, 0, 0, 0, time.UTC)
+	startedAt := queuedAt.Add(30 * time.Second)
+	completedAt := startedAt.Add(2 * time.Minute)
+	meta := WebhookJobMeta{RunID: 960, WorkflowName: "ci", HeadBranch: "main", HeadSHA: "bbb222"}
+
+	all := func(t *testing.T, database *DB) []JobHistory {
+		t.Helper()
+		history, err := database.ListJobHistory(ctx, ListJobHistoryParams{Limit: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return history
+	}
+	must := func(t *testing.T, errs ...error) {
+		t.Helper()
+		for _, err := range errs {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	t.Run("double in_progress while open keeps the row", func(t *testing.T) {
+		database, poolID, cleanup := newJobLifecycleDB(t)
+		defer cleanup()
+		must(t,
+			database.RecordWebhookQueued(ctx, poolID, 960, meta, queuedAt),
+			database.RecordWebhookStarted(ctx, poolID, 960, "runnero-s-1", startedAt, queuedAt, meta),
+			database.RecordWebhookStarted(ctx, poolID, 960, "runnero-s-1", startedAt, queuedAt, meta))
+		h := all(t, database)
+		if len(h) != 1 || h[0].Status != "running" || h[0].JobID.Int64 != 960 || !h[0].StartedAt.Valid || !h[0].QueuedAt.Valid {
+			t.Fatalf("unexpected rows: %+v", h)
+		}
+	})
+
+	t.Run("double in_progress on a transition row keeps the row", func(t *testing.T) {
+		database, poolID, cleanup := newJobLifecycleDB(t)
+		defer cleanup()
+		must(t,
+			database.OpenTransitionJob(ctx, poolID, "runnero-s-2", startedAt),
+			database.RecordWebhookStarted(ctx, poolID, 961, "runnero-s-2", startedAt, queuedAt, meta),
+			database.RecordWebhookStarted(ctx, poolID, 961, "runnero-s-2", startedAt, queuedAt, meta))
+		h := all(t, database)
+		if len(h) != 1 || h[0].JobID.Int64 != 961 || h[0].Status != "running" {
+			t.Fatalf("unexpected rows: %+v", h)
+		}
+	})
+
+	t.Run("poll absorb keeps stub metadata", func(t *testing.T) {
+		database, poolID, cleanup := newJobLifecycleDB(t)
+		defer cleanup()
+		must(t,
+			database.RecordWebhookQueued(ctx, poolID, 962, meta, queuedAt),
+			database.OpenTransitionJob(ctx, poolID, "runnero-s-3", startedAt),
+			database.CloseTransitionJob(ctx, poolID, "runnero-s-3", "completed", 962, "", completedAt))
+		h := all(t, database)
+		if len(h) != 1 {
+			t.Fatalf("expected one row, got %+v", h)
+		}
+		g := h[0]
+		if g.JobID.Int64 != 962 || g.RunID.Int64 != 960 || g.WorkflowName.String != "ci" ||
+			g.HeadBranch.String != "main" || g.HeadSha.String != "bbb222" || !g.QueuedAt.Time.Equal(queuedAt) {
+			t.Fatalf("stub metadata lost: %+v", g)
+		}
+	})
+
+	t.Run("poll close never absorbs a closed stub", func(t *testing.T) {
+		database, poolID, cleanup := newJobLifecycleDB(t)
+		defer cleanup()
+		// Job cancelled before any runner was assigned: closed, runner-less.
+		must(t,
+			database.RecordWebhookQueued(ctx, poolID, 963, meta, queuedAt),
+			database.RecordWebhookCompleted(ctx, poolID, 963, "", "cancelled", completedAt),
+			database.OpenTransitionJob(ctx, poolID, "runnero-s-4", startedAt),
+			database.CloseTransitionJob(ctx, poolID, "runnero-s-4", "completed", 963, "", completedAt))
+		h := all(t, database)
+		if len(h) != 2 {
+			t.Fatalf("expected the cancelled row and the poll row, got %+v", h)
+		}
+		for _, r := range h {
+			if r.JobID.Int64 == 963 && r.Status != "cancelled" {
+				t.Fatalf("closed row was replaced: %+v", r)
+			}
+		}
+	})
+
+	t.Run("in_progress after death-closed row keeps interrupted", func(t *testing.T) {
+		database, poolID, cleanup := newJobLifecycleDB(t)
+		defer cleanup()
+		must(t,
+			database.RecordWebhookQueued(ctx, poolID, 964, meta, queuedAt),
+			database.RecordWebhookStarted(ctx, poolID, 964, "runnero-s-5", startedAt, queuedAt, meta))
+		if _, err := database.CloseInterruptedOpenJobs(ctx, completedAt, nil); err != nil {
+			t.Fatal(err)
+		}
+		must(t, database.RecordWebhookStarted(ctx, poolID, 964, "runnero-s-5", startedAt, queuedAt, meta))
+		h := all(t, database)
+		if len(h) != 1 || h[0].Status != "interrupted" || !h[0].CompletedAt.Valid {
+			t.Fatalf("interrupted row altered: %+v", h)
+		}
+	})
+
+	t.Run("closed row plus open transition row counts the job once", func(t *testing.T) {
+		database, poolID, cleanup := newJobLifecycleDB(t)
+		defer cleanup()
+		must(t,
+			database.RecordWebhookQueued(ctx, poolID, 965, meta, queuedAt),
+			database.RecordWebhookCompleted(ctx, poolID, 965, "runnero-s-6", "success", completedAt),
+			database.OpenTransitionJob(ctx, poolID, "runnero-s-6", startedAt),
+			database.RecordWebhookStarted(ctx, poolID, 965, "runnero-s-6", startedAt, queuedAt, meta))
+		h := all(t, database)
+		if len(h) != 1 || h[0].Status != "success" || !h[0].StartedAt.Valid {
+			t.Fatalf("expected a single filled row, got %+v", h)
+		}
+	})
+
+	t.Run("completed before in_progress keeps source and job id", func(t *testing.T) {
+		database, poolID, cleanup := newJobLifecycleDB(t)
+		defer cleanup()
+		must(t,
+			database.RecordWebhookQueued(ctx, poolID, 966, meta, queuedAt),
+			database.RecordWebhookCompleted(ctx, poolID, 966, "runnero-s-7", "success", completedAt),
+			database.RecordWebhookStarted(ctx, poolID, 966, "runnero-s-7", startedAt, queuedAt, meta))
+		h := all(t, database)
+		if len(h) != 1 || h[0].Source != "webhook" || h[0].JobID.Int64 != 966 {
+			t.Fatalf("unexpected row: %+v", h)
+		}
+	})
+
+	t.Run("redelivered completed for a reused runner name", func(t *testing.T) {
+		database, poolID, cleanup := newJobLifecycleDB(t)
+		defer cleanup()
+		// Poll-closed row without a job id, then a completed event stamps it
+		// and is redelivered: the second delivery must not hit the unique id.
+		must(t,
+			database.OpenTransitionJob(ctx, poolID, "runnero-s-8", startedAt),
+			database.CloseTransitionJob(ctx, poolID, "runnero-s-8", "completed", 0, "", completedAt),
+			database.RecordWebhookCompleted(ctx, poolID, 967, "runnero-s-8", "success", completedAt),
+			database.OpenTransitionJob(ctx, poolID, "runnero-s-8", startedAt),
+			database.CloseTransitionJob(ctx, poolID, "runnero-s-8", "completed", 0, "", completedAt),
+			database.RecordWebhookCompleted(ctx, poolID, 967, "runnero-s-8", "success", completedAt))
+	})
+
+	t.Run("redelivery never overwrites metadata", func(t *testing.T) {
+		database, poolID, cleanup := newJobLifecycleDB(t)
+		defer cleanup()
+		other := WebhookJobMeta{RunID: 1, WorkflowName: "other", HeadBranch: "dev", HeadSHA: "zzz"}
+		must(t,
+			database.RecordWebhookQueued(ctx, poolID, 968, meta, queuedAt),
+			database.RecordWebhookQueued(ctx, poolID, 968, other, queuedAt))
+		h := all(t, database)
+		if len(h) != 1 || h[0].WorkflowName.String != "ci" || h[0].RunID.Int64 != 960 {
+			t.Fatalf("metadata overwritten: %+v", h)
+		}
+	})
+}

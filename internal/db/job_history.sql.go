@@ -11,22 +11,39 @@ import (
 	"time"
 )
 
-const adoptQueuedAtOnOpenRunnerRow = `-- name: AdoptQueuedAtOnOpenRunnerRow :execrows
+const adoptStubDetailsOnOpenRunnerRow = `-- name: AdoptStubDetailsOnOpenRunnerRow :execrows
 UPDATE job_history
-SET queued_at = COALESCE(queued_at, ?)
+SET queued_at = COALESCE(queued_at, ?),
+    run_id = COALESCE(run_id, ?),
+    workflow_name = COALESCE(workflow_name, ?),
+    head_branch = COALESCE(head_branch, ?),
+    head_sha = COALESCE(head_sha, ?)
 WHERE pool_id = ? AND runner_name = ? AND completed_at IS NULL
 `
 
-type AdoptQueuedAtOnOpenRunnerRowParams struct {
-	QueuedAt   sql.NullTime `json:"queued_at"`
-	PoolID     int64        `json:"pool_id"`
-	RunnerName string       `json:"runner_name"`
+type AdoptStubDetailsOnOpenRunnerRowParams struct {
+	QueuedAt     sql.NullTime   `json:"queued_at"`
+	RunID        sql.NullInt64  `json:"run_id"`
+	WorkflowName sql.NullString `json:"workflow_name"`
+	HeadBranch   sql.NullString `json:"head_branch"`
+	HeadSha      sql.NullString `json:"head_sha"`
+	PoolID       int64          `json:"pool_id"`
+	RunnerName   string         `json:"runner_name"`
 }
 
 // Poll close with an external job id while a webhook stub for the same job is
-// still open: the stub is deleted and its queued_at moves to the runner's row.
-func (q *Queries) AdoptQueuedAtOnOpenRunnerRow(ctx context.Context, arg AdoptQueuedAtOnOpenRunnerRowParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, adoptQueuedAtOnOpenRunnerRow, arg.QueuedAt, arg.PoolID, arg.RunnerName)
+// still open: the stub is deleted and its queued_at and metadata move to the
+// runner's row, filling only empty columns.
+func (q *Queries) AdoptStubDetailsOnOpenRunnerRow(ctx context.Context, arg AdoptStubDetailsOnOpenRunnerRowParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, adoptStubDetailsOnOpenRunnerRow,
+		arg.QueuedAt,
+		arg.RunID,
+		arg.WorkflowName,
+		arg.HeadBranch,
+		arg.HeadSha,
+		arg.PoolID,
+		arg.RunnerName,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -39,10 +56,10 @@ SET job_id = ?,
     status = 'running',
     queued_at = COALESCE(queued_at, ?),
     started_at = COALESCE(started_at, ?),
-    run_id = COALESCE(?, run_id),
-    workflow_name = COALESCE(?, workflow_name),
-    head_branch = COALESCE(?, head_branch),
-    head_sha = COALESCE(?, head_sha)
+    run_id = COALESCE(run_id, ?),
+    workflow_name = COALESCE(workflow_name, ?),
+    head_branch = COALESCE(head_branch, ?),
+    head_sha = COALESCE(head_sha, ?)
 WHERE pool_id = ? AND runner_name = ? AND completed_at IS NULL
 `
 
@@ -141,8 +158,9 @@ UPDATE job_history
 SET completed_at = ?,
     status = ?,
     job_id = ?
-WHERE pool_id = ? AND runner_name = ? AND completed_at IS NULL
-  AND (job_id IS NULL OR job_id = 0)
+WHERE job_history.pool_id = ? AND job_history.runner_name = ? AND job_history.completed_at IS NULL
+  AND (job_history.job_id IS NULL OR job_history.job_id = 0)
+  AND NOT EXISTS (SELECT 1 FROM job_history o WHERE o.job_id = ?)
 `
 
 type CloseOpenRowByRunnerEnrichJobIDParams struct {
@@ -151,6 +169,7 @@ type CloseOpenRowByRunnerEnrichJobIDParams struct {
 	JobID       sql.NullInt64 `json:"job_id"`
 	PoolID      int64         `json:"pool_id"`
 	RunnerName  string        `json:"runner_name"`
+	JobID_2     sql.NullInt64 `json:"job_id_2"`
 }
 
 // Webhook 'completed' fallback: no row carries the external id (poll-opened
@@ -162,6 +181,7 @@ func (q *Queries) CloseOpenRowByRunnerEnrichJobID(ctx context.Context, arg Close
 		arg.JobID,
 		arg.PoolID,
 		arg.RunnerName,
+		arg.JobID_2,
 	)
 	if err != nil {
 		return 0, err
@@ -592,16 +612,23 @@ func (q *Queries) GetOpenWebhookJobByID(ctx context.Context, jobID sql.NullInt64
 }
 
 const getWebhookJobByID = `-- name: GetWebhookJobByID :one
-SELECT id, runner_name, queued_at, started_at FROM job_history
+SELECT id, runner_name, queued_at, started_at, completed_at,
+       run_id, workflow_name, head_branch, head_sha
+FROM job_history
 WHERE job_id = ?
 LIMIT 1
 `
 
 type GetWebhookJobByIDRow struct {
-	ID         int64        `json:"id"`
-	RunnerName string       `json:"runner_name"`
-	QueuedAt   sql.NullTime `json:"queued_at"`
-	StartedAt  sql.NullTime `json:"started_at"`
+	ID           int64          `json:"id"`
+	RunnerName   string         `json:"runner_name"`
+	QueuedAt     sql.NullTime   `json:"queued_at"`
+	StartedAt    sql.NullTime   `json:"started_at"`
+	CompletedAt  sql.NullTime   `json:"completed_at"`
+	RunID        sql.NullInt64  `json:"run_id"`
+	WorkflowName sql.NullString `json:"workflow_name"`
+	HeadBranch   sql.NullString `json:"head_branch"`
+	HeadSha      sql.NullString `json:"head_sha"`
 }
 
 // Row carrying the external job id in any state (open or closed). Lets
@@ -615,6 +642,11 @@ func (q *Queries) GetWebhookJobByID(ctx context.Context, jobID sql.NullInt64) (G
 		&i.RunnerName,
 		&i.QueuedAt,
 		&i.StartedAt,
+		&i.CompletedAt,
+		&i.RunID,
+		&i.WorkflowName,
+		&i.HeadBranch,
+		&i.HeadSha,
 	)
 	return i, err
 }
@@ -1056,6 +1088,7 @@ WHERE id = (
       AND j.completed_at IS NOT NULL AND (j.job_id IS NULL OR j.job_id = 0)
     ORDER BY j.completed_at DESC LIMIT 1
 )
+AND NOT EXISTS (SELECT 1 FROM job_history o WHERE o.job_id = ?)
 `
 
 type UpgradeLatestNullJobRowConclusionParams struct {
@@ -1064,6 +1097,7 @@ type UpgradeLatestNullJobRowConclusionParams struct {
 	JobID       sql.NullInt64 `json:"job_id"`
 	PoolID      int64         `json:"pool_id"`
 	RunnerName  string        `json:"runner_name"`
+	JobID_2     sql.NullInt64 `json:"job_id_2"`
 }
 
 // Same death-before-webhook race, poll-path variant: the transition row
@@ -1077,6 +1111,7 @@ func (q *Queries) UpgradeLatestNullJobRowConclusion(ctx context.Context, arg Upg
 		arg.JobID,
 		arg.PoolID,
 		arg.RunnerName,
+		arg.JobID_2,
 	)
 	if err != nil {
 		return 0, err
@@ -1101,10 +1136,10 @@ INSERT INTO job_history (
 )
 ON CONFLICT(job_id) DO UPDATE SET
     queued_at = COALESCE(job_history.queued_at, excluded.queued_at),
-    run_id = COALESCE(excluded.run_id, job_history.run_id),
-    workflow_name = COALESCE(excluded.workflow_name, job_history.workflow_name),
-    head_branch = COALESCE(excluded.head_branch, job_history.head_branch),
-    head_sha = COALESCE(excluded.head_sha, job_history.head_sha)
+    run_id = COALESCE(job_history.run_id, excluded.run_id),
+    workflow_name = COALESCE(job_history.workflow_name, excluded.workflow_name),
+    head_branch = COALESCE(job_history.head_branch, excluded.head_branch),
+    head_sha = COALESCE(job_history.head_sha, excluded.head_sha)
 RETURNING id
 `
 

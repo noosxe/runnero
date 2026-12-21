@@ -173,10 +173,10 @@ INSERT INTO job_history (
 )
 ON CONFLICT(job_id) DO UPDATE SET
     queued_at = COALESCE(job_history.queued_at, excluded.queued_at),
-    run_id = COALESCE(excluded.run_id, job_history.run_id),
-    workflow_name = COALESCE(excluded.workflow_name, job_history.workflow_name),
-    head_branch = COALESCE(excluded.head_branch, job_history.head_branch),
-    head_sha = COALESCE(excluded.head_sha, job_history.head_sha)
+    run_id = COALESCE(job_history.run_id, excluded.run_id),
+    workflow_name = COALESCE(job_history.workflow_name, excluded.workflow_name),
+    head_branch = COALESCE(job_history.head_branch, excluded.head_branch),
+    head_sha = COALESCE(job_history.head_sha, excluded.head_sha)
 RETURNING id;
 
 -- name: GetOpenWebhookJobByID :one
@@ -188,7 +188,9 @@ LIMIT 1;
 -- Row carrying the external job id in any state (open or closed). Lets
 -- 'in_progress' fill in a row a 'completed' event or the death path already
 -- closed instead of inserting a duplicate.
-SELECT id, runner_name, queued_at, started_at FROM job_history
+SELECT id, runner_name, queued_at, started_at, completed_at,
+       run_id, workflow_name, head_branch, head_sha
+FROM job_history
 WHERE job_id = ?
 LIMIT 1;
 
@@ -205,11 +207,16 @@ SET runner_name = CASE WHEN COALESCE(runner_name, '') = '' THEN ? ELSE runner_na
     head_sha = COALESCE(head_sha, ?)
 WHERE id = ?;
 
--- name: AdoptQueuedAtOnOpenRunnerRow :execrows
+-- name: AdoptStubDetailsOnOpenRunnerRow :execrows
 -- Poll close with an external job id while a webhook stub for the same job is
--- still open: the stub is deleted and its queued_at moves to the runner's row.
+-- still open: the stub is deleted and its queued_at and metadata move to the
+-- runner's row, filling only empty columns.
 UPDATE job_history
-SET queued_at = COALESCE(queued_at, ?)
+SET queued_at = COALESCE(queued_at, ?),
+    run_id = COALESCE(run_id, ?),
+    workflow_name = COALESCE(workflow_name, ?),
+    head_branch = COALESCE(head_branch, ?),
+    head_sha = COALESCE(head_sha, ?)
 WHERE pool_id = ? AND runner_name = ? AND completed_at IS NULL;
 
 -- name: PromoteWebhookStubToRunning :execrows
@@ -231,10 +238,10 @@ SET job_id = ?,
     status = 'running',
     queued_at = COALESCE(queued_at, ?),
     started_at = COALESCE(started_at, ?),
-    run_id = COALESCE(?, run_id),
-    workflow_name = COALESCE(?, workflow_name),
-    head_branch = COALESCE(?, head_branch),
-    head_sha = COALESCE(?, head_sha)
+    run_id = COALESCE(run_id, ?),
+    workflow_name = COALESCE(workflow_name, ?),
+    head_branch = COALESCE(head_branch, ?),
+    head_sha = COALESCE(head_sha, ?)
 WHERE pool_id = ? AND runner_name = ? AND completed_at IS NULL;
 
 -- name: InsertWebhookRunningJob :exec
@@ -291,7 +298,8 @@ WHERE id = (
     WHERE j.pool_id = ? AND j.runner_name = ? AND j.status = 'completed'
       AND j.completed_at IS NOT NULL AND (j.job_id IS NULL OR j.job_id = 0)
     ORDER BY j.completed_at DESC LIMIT 1
-);
+)
+AND NOT EXISTS (SELECT 1 FROM job_history o WHERE o.job_id = ?);
 -- name: DeleteOpenTransitionRowsByRunner :execrows
 -- Duplicate cleanup after closing by external job id: a poll-opened transition
 -- row (empty job id) for the same runner would double-count the job.
@@ -306,8 +314,9 @@ UPDATE job_history
 SET completed_at = ?,
     status = ?,
     job_id = ?
-WHERE pool_id = ? AND runner_name = ? AND completed_at IS NULL
-  AND (job_id IS NULL OR job_id = 0);
+WHERE job_history.pool_id = ? AND job_history.runner_name = ? AND job_history.completed_at IS NULL
+  AND (job_history.job_id IS NULL OR job_history.job_id = 0)
+  AND NOT EXISTS (SELECT 1 FROM job_history o WHERE o.job_id = ?);
 
 -- name: DeleteJobRowByID :exec
 DELETE FROM job_history
