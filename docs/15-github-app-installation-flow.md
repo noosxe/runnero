@@ -61,6 +61,12 @@ sequenceDiagram
 | `GET /app/installations` | App JWT (`Bearer <jwt>`) | Lists all accounts (users/orgs) where the App is currently installed. Returns `id`, `account.login`, `account.type`, and configuration `html_url`. |
 | `GET /installation/repositories` | Installation Token | Lists all repositories granted to that specific installation (`all` or `selected`). |
 
+### Finding the Installation for a Target
+
+To mint an installation token the provider looks the installation up with the App JWT, in order: `GET /repos/{owner}/{repo}/installation` (only when the target names a repository), `GET /orgs/{owner}/installation`, `GET /users/{owner}/installation`.
+
+Only a `404` moves on to the next endpoint, and only three `404`s (two for an owner-only target) yield `ErrInstallationNotFound`. Any other outcome — a 5xx, a timeout, a cancelled context, a rate limit, a `401`/`403` — ends the lookup and is returned with the request path, status and response body, so a transient failure is never reported as a missing installation. Neither outcome is cached; only minted tokens are.
+
 ### Deep-Link Schemes
 
 1. **New Installation URL:**
