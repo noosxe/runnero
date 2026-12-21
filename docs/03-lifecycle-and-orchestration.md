@@ -218,11 +218,17 @@ Forgejo does not support `workflow_job` webhooks. For Forgejo pools, the existin
 
 The GitHub provider treats as never able to succeed: a target URL or scope that cannot name a runners endpoint, an App that is not installed for the target (every installation lookup returns `404`), and a `404` on the runners listing (the repository or organization is gone, or hidden from the credential). `401` and `403` are not in the set: credentials, permissions, suspensions and rate limits can all be fixed later.
 
-A kept runner stays idle and tracked: it holds its capacity slot, counts as a standby and can still take a job. So that an outage costs neither a request per runner per cycle nor a long stay under the provisioning lock:
+A kept runner stays tracked, holds its capacity slot and can still take a job. What else it counts for depends on why it was to be removed:
 
-- after a failure, the target is left alone for 1 minute and the failed runner for 2, so the next attempt tries a different runner and one runner's own failure cannot starve the rest;
+- **Idle drain** (excess idle, scale-to-zero, max-concurrency prune): the runner has the current configuration, so it keeps counting as a standby and as cover for queued jobs, and it is retried without limit.
+- **Config-change recycle** (docs/22 §6.2): the runner is marked as pending recycle. It covers no queued job and is no standby, so replacements spawn as far as `max_concurrency` allows, and after 10 minutes it is terminated even if deregistration still fails. A busy veto keeps it, at the limit too.
+
+So that an outage costs neither a request per runner per cycle nor a long stay under the provisioning lock:
+
+- after a failure, the target is left alone for 1 minute and the failed runner for 2;
+- candidates are tried never-failed first, then oldest failure first, so runners that keep failing cannot keep the others from being tried;
 - runners left alone are not attempted and produce no log lines;
-- one discretionary deregistration is bounded at 30 seconds, rate-limit backoffs included.
+- all discretionary deregistrations of one reconcile or recycle cycle share a budget of 30 seconds, rate-limit backoffs included. Once it is spent, the remaining runners wait for a later cycle.
 
 Both scaling paths converge into the same Target Pool Replenisher and Quota Saturation logic described in Section 4.
 

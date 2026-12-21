@@ -60,6 +60,12 @@ type RunnerStatus struct {
 	BusySince time.Time `json:"busy_since,omitempty"`
 	IsBusy    bool      `json:"is_busy,omitempty"`
 	OnDemand  bool      `json:"on_demand,omitempty"`
+	// RecyclePendingSince is when a recycle of this runner was first deferred
+	// (docs/22 §6.2). Such a runner has a stale configuration: it still takes a
+	// capacity slot but covers no demand. Zero means not pending.
+	RecyclePendingSince time.Time `json:"recycle_pending_since,omitempty"`
+	// DeregisterFailedAt is the last failed discretionary deregistration.
+	DeregisterFailedAt time.Time `json:"deregister_failed_at,omitempty"`
 	// ForgeID is the forge-assigned runner id observed by the busy-state
 	// listing (docs/21 §5.3); zero until observed. Conclusion enrichment
 	// keys its API calls on it.
@@ -69,6 +75,11 @@ type RunnerStatus struct {
 	// label (RUN-240, docs/33 §3.4); empty for containers spawned before the
 	// label existed or by a supervisor without a configured instance id.
 	Owner string `json:"owner,omitempty"`
+}
+
+// available reports whether the runner can serve new demand.
+func (r RunnerStatus) available() bool {
+	return !r.IsBusy && r.RecyclePendingSince.IsZero()
 }
 
 // ErrLogsUnavailable is returned by CaptureLogs when the container's logs can

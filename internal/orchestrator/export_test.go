@@ -60,10 +60,9 @@ func (c *PoolController) PurgeQueueForPoolForTest(poolID int64) {
 	c.purgeQueueForPool(poolID)
 }
 
-// ExpireDeregisterHolds lets the next cycle retry failed deregistrations
-// without waiting for the retry interval.
-func (c *PoolController) ExpireDeregisterHolds() {
-	c.recycleMu.Lock()
-	defer c.recycleMu.Unlock()
-	clear(c.deregisterHolds)
-}
+// SetClockForTest replaces the clock behind deregistration holds and recycle
+// deferral limits.
+func (c *PoolController) SetClockForTest(now func() time.Time) { c.now = now }
+
+// SetDeregisterBudgetForTest shortens the per-cycle deregistration budget.
+func (c *PoolController) SetDeregisterBudgetForTest(d time.Duration) { c.deregisterBudget = d }

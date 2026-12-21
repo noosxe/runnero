@@ -9,20 +9,34 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/noosxe/runnero/internal/db"
 	"github.com/noosxe/runnero/internal/logging"
 	"github.com/noosxe/runnero/internal/orchestrator"
 	"github.com/noosxe/runnero/internal/provider"
+	"github.com/noosxe/runnero/internal/webhook"
 )
 
 // listHookProvider runs onList during the reconcile's runner listing, which
 // comes after the pool load and provider resolution and before any drain.
 type listHookProvider struct {
 	*mockGitProvider
-	onList func()
+	onList  func()
+	deregFn func(ctx context.Context) error
+}
+
+// deregFn, when set, replaces the mock's deregistration.
+func (p *listHookProvider) DeregisterRunner(ctx context.Context, scope provider.RegistrationScope, targetURL, runnerName string) error {
+	if p.deregFn != nil {
+		return p.deregFn(ctx)
+	}
+	return p.mockGitProvider.DeregisterRunner(ctx, scope, targetURL, runnerName)
 }
 
 func (p *listHookProvider) ListRunners(ctx context.Context, scope provider.RegistrationScope, targetURL string) ([]provider.RemoteRunnerStatus, error) {
@@ -43,7 +57,12 @@ type skipHarness struct {
 	resolver *mockGitProviderResolver
 	gitProv  *listHookProvider
 	logs     *bytes.Buffer
+	fleet    []orchestrator.RunnerStatus // what the engine audit lists
+	now      time.Time                   // the controller's clock
+	dataDir  string
 }
+
+func (h *skipHarness) advance(d time.Duration) { h.now = h.now.Add(d) }
 
 const skipPoolID = 323
 
@@ -63,18 +82,35 @@ func newSkipHarness(t *testing.T, minIdle int64) *skipHarness {
 	h := &skipHarness{logs: logs, gitProv: &listHookProvider{mockGitProvider: &mockGitProvider{}}}
 	h.repo = &mockPoolRepo{pools: []db.RunnerPool{pool}, targets: map[int64][]string{pool.ID: {"https://github.com/owner/repo"}}}
 	h.resolver = &mockGitProviderResolver{providers: map[int64]provider.GitProvider{30: h.gitProv}}
+	for _, name := range []string{"a", "b"} {
+		h.fleet = append(h.fleet, orchestrator.RunnerStatus{
+			PoolID: skipPoolID, ID: "r-" + name, Name: "runnero-skip-" + name, PoolName: "skip-pool", State: "running",
+		})
+	}
+	h.now = time.Now()
+	h.dataDir = t.TempDir()
 	h.engine = &orchestrator.MockContainerProvider{
 		AuditRunnersFn: func(ctx context.Context) ([]orchestrator.RunnerStatus, error) {
-			return []orchestrator.RunnerStatus{
-				{PoolID: skipPoolID, ID: "r-a", Name: "runnero-skip-a", PoolName: "skip-pool", State: "running"},
-				{PoolID: skipPoolID, ID: "r-b", Name: "runnero-skip-b", PoolName: "skip-pool", State: "running"},
-			}, nil
+			return slices.Clone(h.fleet), nil
+		},
+		SpawnRunnerFn: func(ctx context.Context, config orchestrator.RunnerConfig) (string, error) {
+			h.fleet = append(h.fleet, orchestrator.RunnerStatus{
+				PoolID: skipPoolID, ID: config.Name, Name: config.Name, PoolName: config.PoolName,
+				State: "running", TargetURL: config.RepoURL,
+			})
+			return config.Name, nil
+		},
+		TerminateRunnerFn: func(ctx context.Context, id string) error {
+			h.fleet = slices.DeleteFunc(h.fleet, func(r orchestrator.RunnerStatus) bool { return r.ID == id })
+			return nil
 		},
 	}
 	h.rec = orchestrator.NewReconciler(h.engine)
 	h.ctrl = orchestrator.NewPoolController(orchestrator.ControllerOptions{
 		DB: h.repo, ContainerEngine: h.engine, ProviderResolver: h.resolver, Reconciler: h.rec,
+		DataDir: h.dataDir, RemovalLog: orchestrator.NewRemovalLogger(h.dataDir, "boot"),
 	})
+	h.ctrl.SetClockForTest(func() time.Time { return h.now })
 	return h
 }
 
@@ -170,7 +206,7 @@ func TestIdleDrain_DeferredRunnerDrainedAfterRecovery(t *testing.T) {
 
 	h.gitProv.onList = nil
 	h.resolver.err = nil
-	h.ctrl.ExpireDeregisterHolds()
+	h.advance(3 * time.Minute)
 	if err := h.ctrl.Reconcile(ctx); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
@@ -221,7 +257,7 @@ func TestIdleRecycle_DeferredAndRetried(t *testing.T) {
 			}
 
 			tc.fix(h)
-			h.ctrl.ExpireDeregisterHolds()
+			h.advance(3 * time.Minute)
 			if err := h.ctrl.Reconcile(ctx); err != nil {
 				t.Fatalf("Reconcile: %v", err)
 			}
@@ -338,7 +374,7 @@ func TestIdleRecycle_DeregistrationCallFails(t *testing.T) {
 			}
 
 			h.gitProv.deregErr = nil
-			h.ctrl.ExpireDeregisterHolds()
+			h.advance(3 * time.Minute)
 			if err := h.ctrl.Reconcile(ctx); err != nil {
 				t.Fatalf("Reconcile: %v", err)
 			}
@@ -375,7 +411,7 @@ func TestIdleRemovals_NoRetryStorm(t *testing.T) {
 		}
 
 		// Once the interval passes, the runner that has not failed yet is next.
-		h.ctrl.ExpireDeregisterHolds()
+		h.advance(3 * time.Minute)
 		h.gitProv.deregErr = nil
 		if err := h.ctrl.Reconcile(ctx); err != nil {
 			t.Fatalf("Reconcile: %v", err)
@@ -409,7 +445,7 @@ func TestIdleRecycle_VetoOnRetryCountsAsBusy(t *testing.T) {
 			h.gitProv.deregErr = nil
 			h.gitProv.deregErrByName = map[string]error{"runnero-skip-a": busyDeregErr("runnero-skip-a")}
 			h.gitProv.deregCalls = 0
-			h.ctrl.ExpireDeregisterHolds()
+			h.advance(3 * time.Minute)
 			if err := h.ctrl.Reconcile(ctx); err != nil {
 				t.Fatalf("Reconcile: %v", err)
 			}
@@ -452,4 +488,242 @@ func TestForcedRemovals_ProceedWhenDeregistrationCallFails(t *testing.T) {
 			t.Fatalf("shutdown must terminate every runner, got %v", got)
 		}
 	})
+}
+
+// queueJob delivers a queued workflow_job webhook for the repository.
+func (h *skipHarness) queueJob(t *testing.T, repo string, id int64, labels ...string) {
+	t.Helper()
+	err := h.ctrl.HandleWorkflowJob(context.Background(), "github", &webhook.WorkflowJobEvent{
+		Action:      "queued",
+		Repository:  webhook.RepositoryPayload{FullName: "owner/" + repo, HTMLURL: "https://github.com/owner/" + repo},
+		WorkflowJob: webhook.WorkflowJobPayload{ID: id, Labels: labels},
+	})
+	if err != nil {
+		t.Fatalf("HandleWorkflowJob: %v", err)
+	}
+}
+
+func (h *skipHarness) reconcile(t *testing.T) {
+	t.Helper()
+	if err := h.ctrl.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+}
+
+func (h *skipHarness) recycle(t *testing.T) {
+	t.Helper()
+	if err := h.ctrl.RecycleIdleRunners(context.Background(), skipPoolID); err != nil {
+		t.Fatalf("RecycleIdleRunners: %v", err)
+	}
+}
+
+// oneRunner trims the fleet to r-a, registered on owner/repo.
+func (h *skipHarness) oneRunner() {
+	h.fleet = h.fleet[:1]
+	h.fleet[0].TargetURL = "https://github.com/owner/repo"
+}
+
+var errForbidden = errors.New("failed to list registered runners (status 403): forbidden")
+
+// A target edit must not leave the new target unserved for as long as the old
+// one keeps refusing deregistration.
+func TestIdleRecycle_TerminatedAfterTheLimit(t *testing.T) {
+	h := newSkipHarness(t, 1)
+	h.repo.pools[0].MaxConcurrency = 1
+	h.oneRunner()
+	h.bootSettled(t)
+
+	h.repo.targets[skipPoolID] = []string{"https://github.com/owner/new"}
+	h.gitProv.deregErr = errForbidden
+	h.recycle(t)
+	h.queueJob(t, "new", 1)
+	h.advance(9 * time.Minute)
+	h.reconcile(t)
+	if len(h.engine.TerminatedIDs) != 0 || len(h.engine.SpawnedRunners) != 0 {
+		t.Fatalf("before the limit: terminated %v, spawned %d", h.engine.TerminatedIDs, len(h.engine.SpawnedRunners))
+	}
+
+	h.advance(2 * time.Minute)
+	h.reconcile(t)
+	if got := terminatedIDSet(h.engine); !got["r-a"] {
+		t.Fatalf("past the limit the runner must be terminated, got %v", got)
+	}
+	if n := len(h.engine.SpawnedRunners); n != 1 || h.engine.SpawnedRunners[0].RepoURL != "https://github.com/owner/new" {
+		t.Fatalf("want one runner for the new target, got %+v", h.engine.SpawnedRunners)
+	}
+	h.assertWarn(t, "recycle deferral limit reached")
+	removals, err := os.ReadFile(filepath.Join(h.dataDir, "logs", "removals.jsonl"))
+	if err != nil {
+		t.Fatalf("reading removals: %v", err)
+	}
+	if !strings.Contains(string(removals), `"dereg_error":"failed to list registered runners (status 403)`) {
+		t.Errorf("removal record must carry dereg_error:\n%s", removals)
+	}
+}
+
+func TestIdleRecycle_BusyAtTheLimitIsKept(t *testing.T) {
+	h := newSkipHarness(t, 1)
+	h.oneRunner()
+	h.bootSettled(t)
+	h.gitProv.deregErr = errForbidden
+	h.recycle(t)
+
+	h.gitProv.deregErr = busyDeregErr("runnero-skip-a")
+	h.advance(11 * time.Minute)
+	h.reconcile(t)
+	if got := terminatedIDSet(h.engine); got["r-a"] {
+		t.Fatalf("a busy veto holds at the limit too, terminated %v", got)
+	}
+	if r := h.rec.TrackedPoolRunners(skipPoolID); !r[slices.IndexFunc(r, func(s orchestrator.RunnerStatus) bool { return s.ID == "r-a" })].IsBusy {
+		t.Error("vetoed runner must be marked busy")
+	}
+}
+
+// Idle drains of current-configuration runners have no limit.
+func TestIdleDrain_NoDeferralLimit(t *testing.T) {
+	h := newSkipHarness(t, 0)
+	h.gitProv.deregErr = errForbidden
+	h.bootSettled(t)
+	for range 3 {
+		h.advance(11 * time.Minute)
+		h.reconcile(t)
+	}
+	if len(h.engine.TerminatedIDs) != 0 {
+		t.Fatalf("terminated %v", h.engine.TerminatedIDs)
+	}
+}
+
+// A runner waiting to be recycled covers no new demand and is no standby.
+func TestIdleRecycle_PendingRunnerIsNotCover(t *testing.T) {
+	t.Run("webhook after a label edit", func(t *testing.T) {
+		h := newSkipHarness(t, 1)
+		h.oneRunner()
+		h.bootSettled(t)
+		h.repo.pools[0].Labels = `["new"]`
+		h.gitProv.deregErr = errForbidden
+		h.recycle(t)
+
+		h.queueJob(t, "repo", 1, "new")
+		if n := len(h.engine.SpawnedRunners); n != 1 {
+			t.Fatalf("job must be served at once, spawned %d", n)
+		}
+	})
+
+	t.Run("standby backfill and health", func(t *testing.T) {
+		h := newSkipHarness(t, 1)
+		h.oneRunner()
+		h.bootSettled(t)
+		h.gitProv.deregErr = errForbidden
+		h.recycle(t)
+
+		h.reconcile(t)
+		if n := len(h.engine.SpawnedRunners); n != 1 {
+			t.Fatalf("want one replacement standby, spawned %d", n)
+		}
+		h.reconcile(t)
+		if got := h.ctrl.PoolDiagnostics(skipPoolID).CurrentIntent; !strings.Contains(got, "Waiting to recycle 1 runner(s)") {
+			t.Errorf("intent = %q", got)
+		}
+	})
+
+	t.Run("booked demand recheck", func(t *testing.T) {
+		h := newSkipHarness(t, 0)
+		h.oneRunner()
+		h.repo.pools[0].MaxConcurrency = 1
+		h.gitProv.deregErr = errForbidden
+		h.bootSettled(t)
+		h.recycle(t)
+		h.queueJob(t, "repo", 1) // at the cap: booked only
+
+		h.repo.pools[0].MaxConcurrency = 2
+		h.ctrl.AgeBookedDemandForTest(time.Minute)
+		h.reconcile(t)
+		if n := len(h.engine.SpawnedRunners); n != 1 {
+			t.Fatalf("recheck must spawn for the booking, spawned %d", n)
+		}
+	})
+}
+
+func TestIdleRecycle_MarkerSurvivesAudits(t *testing.T) {
+	h := newSkipHarness(t, 1)
+	h.oneRunner()
+	h.bootSettled(t)
+	h.gitProv.deregErr = errForbidden
+	h.recycle(t)
+	since := h.now
+	for range 3 {
+		h.advance(2 * time.Minute)
+		h.reconcile(t)
+		if _, err := h.rec.Audit(context.Background()); err != nil {
+			t.Fatalf("Audit: %v", err)
+		}
+	}
+	for _, r := range h.rec.TrackedPoolRunners(skipPoolID) {
+		if r.ID == "r-a" {
+			if !r.RecyclePendingSince.Equal(since) {
+				t.Fatalf("pending since %v, want %v", r.RecyclePendingSince, since)
+			}
+			return
+		}
+	}
+	t.Fatal("runner no longer tracked")
+}
+
+// Runners that keep failing must not keep a healthy one from being tried.
+func TestIdleDrain_FailingRunnersDoNotStarveOthers(t *testing.T) {
+	h := newSkipHarness(t, 0)
+	third := h.fleet[0]
+	third.ID, third.Name = "r-c", "runnero-skip-c"
+	h.fleet = append(h.fleet, third)
+	h.gitProv.deregErrByName = map[string]error{"runnero-skip-a": errForbidden, "runnero-skip-b": errForbidden}
+	h.bootSettled(t)
+	for range 2 {
+		h.advance(61 * time.Second)
+		h.reconcile(t)
+	}
+	if got := terminatedIDSet(h.engine); !got["r-c"] {
+		t.Fatalf("healthy runner was never tried: terminated %v after %d calls", got, h.gitProv.deregCalls)
+	}
+}
+
+// The cycle's budget is shared by all targets, not granted to each.
+func TestIdleDrain_HangingTargetsShareOneBudget(t *testing.T) {
+	h := newSkipHarness(t, 0)
+	h.fleet[0].TargetURL = "https://github.com/owner/one"
+	h.fleet[1].TargetURL = "https://github.com/owner/two"
+	calls := 0
+	h.gitProv.deregFn = func(ctx context.Context) error {
+		calls++
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	h.ctrl.SetDeregisterBudgetForTest(20 * time.Millisecond)
+	h.bootSettled(t)
+	if calls != 1 {
+		t.Fatalf("calls in the cycle = %d, want 1", calls)
+	}
+	h.reconcile(t)
+	if calls != 2 {
+		t.Fatalf("the other target gets the next cycle's budget, calls = %d", calls)
+	}
+}
+
+// A held runner neither blocks the max_concurrency prune nor is retried by it.
+func TestMaxConcurrencyPrune_HeldRunner(t *testing.T) {
+	h := newSkipHarness(t, 2)
+	h.bootSettled(t)
+	h.repo.pools[0].MaxConcurrency = 1
+	h.gitProv.deregErrByName = map[string]error{"runnero-skip-a": errForbidden}
+	h.reconcile(t)
+	h.logs.Reset()
+	h.reconcile(t)
+	if h.gitProv.deregCalls != 1 || strings.Contains(h.logs.String(), "draining") {
+		t.Fatalf("held runners must be left alone, calls = %d, logs:\n%s", h.gitProv.deregCalls, h.logs.String())
+	}
+
+	h.advance(61 * time.Second)
+	h.reconcile(t)
+	if got := terminatedIDSet(h.engine); got["r-a"] || !got["r-b"] {
+		t.Fatalf("want only the healthy runner pruned, got %v", got)
+	}
 }

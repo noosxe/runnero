@@ -70,7 +70,7 @@ func (c *PoolController) recheckBookedDemand(ctx context.Context, p db.RunnerPoo
 			continue
 		}
 		activeCount++
-		if !r.IsBusy {
+		if r.available() {
 			coverByTarget[NormalizeRepositoryURL(r.TargetURL)]++
 		}
 	}

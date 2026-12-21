@@ -238,7 +238,7 @@ func (c *PoolController) HandleWorkflowJob(ctx context.Context, providerName str
 				continue
 			}
 			activeCount++
-			if !r.IsBusy && r.TargetURL != "" && NormalizeRepositoryURL(r.TargetURL) == matchedNormalized {
+			if r.available() && r.TargetURL != "" && NormalizeRepositoryURL(r.TargetURL) == matchedNormalized {
 				idleOnTarget++
 			}
 		}
@@ -286,7 +286,7 @@ func (c *PoolController) HandleWorkflowJob(ctx context.Context, providerName str
 				continue
 			}
 			activeCount++
-			if !r.IsBusy && r.TargetURL != "" && NormalizeRepositoryURL(r.TargetURL) == matchedNormalized {
+			if r.available() && r.TargetURL != "" && NormalizeRepositoryURL(r.TargetURL) == matchedNormalized {
 				idleOnTarget++
 			}
 		}
@@ -409,7 +409,7 @@ func (c *PoolController) replenishIdleStandby(ctx context.Context, p *db.RunnerP
 				continue
 			}
 			active++
-			if r.IsBusy {
+			if !r.available() {
 				continue
 			}
 			if backfillNormalized == "" {

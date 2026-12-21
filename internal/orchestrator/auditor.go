@@ -121,6 +121,9 @@ func (r *Reconciler) Audit(ctx context.Context) (AuditReport, error) {
 			if !s.OnDemand && existing.OnDemand {
 				s.OnDemand = existing.OnDemand
 			}
+			// Supervisor-only state the host listing never reports.
+			s.RecyclePendingSince = existing.RecyclePendingSince
+			s.DeregisterFailedAt = existing.DeregisterFailedAt
 		} else {
 			// Container was discovered on host but not yet in memory -> adopted
 			// docs/23 §4.4.1: the host listing cannot report busy state, so every
@@ -284,6 +287,20 @@ func (r *Reconciler) MarkRunnerBusy(runnerNameOrID string, busy bool) {
 				poolMap[id] = status
 				return
 			}
+		}
+	}
+}
+
+// update applies fn to the tracked runner with the given container id.
+func (r *Reconciler) update(containerID string, fn func(*RunnerStatus)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for _, poolMap := range r.tracked {
+		if status, ok := poolMap[containerID]; ok {
+			fn(&status)
+			poolMap[containerID] = status
+			return
 		}
 	}
 }

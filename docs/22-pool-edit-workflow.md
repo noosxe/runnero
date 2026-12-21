@@ -287,13 +287,16 @@ pool. Properties:
   back-to-back edits yield exactly one follow-up pass, which picks up runners
   spawned under the intermediate configuration. Different pools recycle
   independently (still serialized by `provisionMu` for the sweep itself).
-- **Retried when deregistration fails (RUN-323).** A runner kept because
+- **Deferred, for a bounded time (RUN-323).** A runner kept because
   deregistration could not be attempted or failed in a way that may pass
-  (docs/03 §3b) has its id remembered in memory. Following reconciles of the
-  pool retry those runners only, at the pace of the retry hold, until each is
-  recycled or no longer idle; runners spawned since are never touched. A runner
-  vetoed as busy on retry counts as busy in that same cycle. A supervisor
-  restart forgets the list.
+  (docs/03 §3b) is marked pending recycle in its tracked state (in memory,
+  preserved across audits). Following reconciles of the pool retry marked
+  runners only; runners spawned since are never touched. While marked, a runner
+  still counts toward `max_concurrency` but covers no queued job and is no
+  standby, and the pool health says it is waiting to be recycled. 10 minutes
+  after the first failed attempt it is terminated without deregistration, with
+  a warning and `dereg_error` in the removal record; only a busy veto keeps it
+  longer. A supervisor restart forgets the mark.
 - **Best-effort.** Failures (deregistration, removal, deadline) are logged
   by the controller with the pool id and never surface to the finished RPC.
 - **Observable.** While a pass sweeps, the pool's diagnostics carry
