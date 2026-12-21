@@ -96,7 +96,7 @@ function ShellMain() {
         {currentNav?.label ?? "Dashboard"}
       </div>
       <header className="sticky top-0 z-30 flex h-16 shrink-0 items-center justify-between gap-3 border-b bg-background/80 px-4 backdrop-blur-md transition-[width,height] ease-linear group-has-data-[collapsible=icon]/sidebar-wrapper:h-12 md:px-8">
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 items-center gap-2">
           <SidebarTrigger className="-ml-1" />
           <Separator
             orientation="vertical"
@@ -125,7 +125,7 @@ function ShellMain() {
           </Badge>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex shrink-0 items-center gap-3">
           {/* Realtime Stream Status Pill */}
           <Badge
             className={cn(
@@ -146,8 +146,10 @@ function ShellMain() {
             </span>
           </Badge>
 
-          {/* Active / Idle Runners Counter */}
-          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          {/* Active / Idle Runners Counter. Hidden below sm: with the sidebar
+              trigger, breadcrumb and theme switcher it is wider than a 360px
+              viewport, which widened the whole page (RUN-328). */}
+          <div className="hidden items-center gap-2 sm:flex text-xs text-muted-foreground">
             <span className="hidden font-medium text-foreground sm:inline">Runners:</span>
             <Badge variant="secondary" className="h-auto gap-1 py-1">
               <Activity className="text-success" />
