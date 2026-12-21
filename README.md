@@ -116,6 +116,10 @@ services.runnero.environmentFile = config.sops.templates."runnero.env".path;
 
 State lives in `/var/lib/runnero` (owned by the `runnero` system user, mode `0750`), logs go to the journal (`journalctl -u runnero`), and the CLI subcommands run through the `runnero-admin` wrapper as root, with the service's identity, config, and secrets: `sudo runnero-admin reset-password`, `sudo runnero-admin backup`, `sudo runnero-admin version`. A `nixos-rebuild switch` that changes the package or settings restarts the service, and running jobs are not affected. By default a supervisor stop or restart leaves every runner container running, and the next boot adopts them. Set `services.runnero.settings.shutdown-mode = "drain"` to have a stop drain and remove runners when decommissioning a host ([docs/03 §7](docs/03-lifecycle-and-orchestration.md)). Back up the encryption key separately from `/var/lib/runnero` ([docs/backup-and-recovery.md](docs/backup-and-recovery.md)).
 
+## 🗺️ Roadmap
+
+- **Transparent Local Actions Cache (docs/40):** *[Design Phase]* — `actions/cache` and the caching built into `setup-*` actions use storage on the runner host, with no workflow change, no mounted folders and no runner patch. Opt-in per GitHub pool: a small unprivileged cache container answers the cache calls of GitHub's results service and passes everything else (logs, artifacts) through. Entries are scoped by GitHub's signed job token, and jobs fall back to GitHub when the cache is unavailable ([docs/40-local-actions-cache.md](docs/40-local-actions-cache.md)).
+
 ## 🔐 Security Notes
 
 ### Docker daemon socket (`/var/run/docker.sock`)
