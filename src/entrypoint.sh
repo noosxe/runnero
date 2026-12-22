@@ -140,7 +140,9 @@ wait_for_agent() {
 			echo "A job is running: waiting up to ${limit}s for it to be cancelled and reported..."
 		fi
 		[ $((SECONDS - start)) -lt "${limit}" ] || break
-		sleep 0.1
+		# A signal to the whole process group kills the sleep, and set -e
+		# would end the script here.
+		sleep 0.1 || true
 	done
 }
 

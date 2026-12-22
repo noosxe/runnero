@@ -306,7 +306,16 @@ descends from the agent it started. A process of that name elsewhere, such as
 another runner's worker in a shared PID namespace, does not count. Signals that
 arrive during the stop are caught and dropped, not ignored: a child inherits an
 ignored signal, and the `timeout` of Ubuntu 26.04 passes it on, which would
-leave a hung removal call running.
+leave a hung removal call running. A signal to the entrypoint's whole process group, such as
+Ctrl-C, still kills the command the wait is running; the script carries on, and
+the wait holds.
+
+The wait does not help when the agent's own processes are signalled from
+outside, as when something sends `TERM` to every process in the container.
+`run.sh` drops its trap after the first signal, so a second `TERM` kills it,
+the entrypoint sees the agent gone and exits, and the container ends with the
+job unfinished. This was observed with a stub listener. Whether a host reboot
+signals container processes this way is not verified.
 
 ## 4. Security Review
 
