@@ -638,7 +638,8 @@ fi
 # run_job_case DIR WORKER_SECONDS SIGNALS [ENV=VAL...]: like run_gh_stop_case,
 # with a mock agent that runs a mock Runner.Worker and needs WORKER_SECONDS to
 # cancel after the stop signal ("never": it does not exit; "idle:N": no worker,
-# exit after N seconds). SIGNALS are sent to the entrypoint 1s apart.
+# exit after N seconds). SIGNALS are sent to the entrypoint 1s apart; "group:SIG"
+# goes to its whole process group, as Ctrl-C does.
 run_job_case() {
 	local dir="$1" duration="$2" signals="$3"
 	shift 3
@@ -698,7 +699,10 @@ MOCK
 	sleep 0.2
 	local start=${EPOCHREALTIME/./}
 	for signal in ${signals}; do
-		kill -"${signal}" "${pid}" 2>/dev/null || true
+		case "${signal}" in
+		group:*) kill -"${signal#group:}" -- "-${pid}" 2>/dev/null || true ;;
+		*) kill -"${signal}" "${pid}" 2>/dev/null || true ;;
+		esac
 		sleep 1
 	done
 	wait "${pid}" 2>/dev/null || true
@@ -771,5 +775,14 @@ else
 	echo "FAILED: INT and TERM must not be ignored during removal (SigIgn=${SIGIGN:-none})"
 	exit 1
 fi
+
+# A group signal also hits whatever command the wait is running.
+n=23
+for sig in TERM INT; do
+	echo -n "Test ${n}: SIG${sig} to the process group does not end the wait... "
+	run_job_case "${TEST_TMP}/job_group_${sig}" 4 "TERM group:${sig} group:${sig}" RUNNER_JOB_STOP_WAIT=10
+	expect_job_case "the wait must survive the signal" "${TEST_TMP}/job_group_${sig}" yes 3900 8000
+	n=$((n + 1))
+done
 
 echo "All entrypoint unit tests passed successfully!"
