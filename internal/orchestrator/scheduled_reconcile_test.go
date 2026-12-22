@@ -26,6 +26,13 @@ func (r *editablePoolRepo) set(pools ...db.RunnerPool) {
 	r.pools = pools
 }
 
+// fail makes listing the pools fail with err, until it is nil again.
+func (r *editablePoolRepo) fail(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.err = err
+}
+
 // remove deletes a pool the way DeletePool does, leaving a tombstone.
 func (r *editablePoolRepo) remove(id int64) {
 	r.mu.Lock()

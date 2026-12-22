@@ -2839,17 +2839,11 @@ func (c *PoolController) PoolDiagnostics(poolID int64) server.PoolDiagnostics {
 
 	diag, ok := c.diagnostics[poolID]
 	if !ok {
-		// A pool no reconcile has reached yet, a new one for instance, is not
-		// ready while the reconcile scheduled for it is still to run.
-		if c.reconcilePending() {
-			return server.PoolDiagnostics{
-				HealthStatus:  string(HealthProvisioning),
-				CurrentIntent: "Waiting for reconcile",
-			}
-		}
+		// Every reconcile of a pool records its state, so this one has not been
+		// reached yet: it is new, or the reconciles since have failed.
 		return server.PoolDiagnostics{
-			HealthStatus:  string(HealthHealthy),
-			CurrentIntent: "Ready",
+			HealthStatus:  string(HealthProvisioning),
+			CurrentIntent: "Waiting for reconcile",
 		}
 	}
 	return server.PoolDiagnostics{
