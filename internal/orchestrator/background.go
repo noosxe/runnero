@@ -75,13 +75,6 @@ func (c *PoolController) reconcileInBackground(ctx context.Context) error {
 	return err
 }
 
-// reconcilePending reports whether a scheduled reconcile has yet to finish.
-func (c *PoolController) reconcilePending() bool {
-	c.bgMu.Lock()
-	defer c.bgMu.Unlock()
-	return c.reconcileScheduled
-}
-
 // SchedulePoolDrain tears down a deleted pool's runners in the background, as
 // DrainPool does, reconciles afterwards, and returns at once. Until the drain
 // has finished, reconciles leave the pool to it: their removed-pool fallback

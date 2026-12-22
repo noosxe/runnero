@@ -3,6 +3,7 @@ package orchestrator_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -645,5 +646,23 @@ func TestScheduledDrainSupersedesFallbackDrain(t *testing.T) {
 
 	if got := f.ctrl.DrainLimitForTest(1); got != time.Hour {
 		t.Errorf("want the pool's lifetime as backstop, got %v", got)
+	}
+}
+
+// A pool is not reported ready before a reconcile has reached it, even once the
+// reconcile scheduled for it has failed.
+func TestPoolDiagnosticsAfterFailedReconcile(t *testing.T) {
+	f := newScheduleFixture(t)
+	f.repo.set(schedPool(1, 1))
+	f.repo.fail(fmt.Errorf("database is locked"))
+	f.converge()
+
+	if got := f.ctrl.PoolDiagnostics(1); got.HealthStatus != string(orchestrator.HealthProvisioning) {
+		t.Errorf("unreconciled pool must show as provisioning, got %+v", got)
+	}
+	f.repo.fail(nil)
+	f.converge()
+	if got := f.ctrl.PoolDiagnostics(1); got.HealthStatus != string(orchestrator.HealthHealthy) {
+		t.Errorf("reconciled pool must show as healthy, got %+v", got)
 	}
 }

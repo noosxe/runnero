@@ -244,9 +244,10 @@ is carried through and audited even if the caller goes away meanwhile.)
 - The shutdown signal cancels the worker, and shutdown waits for it; a
   cancelled cycle does nothing, and later requests are dropped. The next boot
   converges. Pool drains outlive the signal (docs/25 §4.2).
-- Failures are logged by the controller and show in the pool diagnostics. A
-  pool no reconcile has reached yet, such as a new one, reports
-  `provisioning` / "Waiting for reconcile" while a scheduled one is due.
+- Failures are logged by the controller. Those of one pool also show in its
+  diagnostics; one that stops the cycle before the pools, such as a failed
+  database read, is only logged. A pool no reconcile has reached yet, such as a
+  new one, reports `provisioning` / "Waiting for reconcile" until one does.
 
 When a recycle is scheduled the RPC asks for no reconcile of its own: the
 recycle pass ends with one. Renames are metadata-only (§5.4) and take the
