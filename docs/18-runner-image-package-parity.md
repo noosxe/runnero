@@ -265,7 +265,11 @@ itself (`Runner.Common/Terminal.cs:40-43`) and acts on that message
   2.5s the process tree is killed (`Runner.Sdk/ProcessInvoker.cs:32-33`,
   `443-465`);
 - **all remaining steps are skipped, `if: always()` and post steps included**
-  (`Runner.Worker/StepsRunner.cs:205-208`);
+  (`Runner.Worker/StepsRunner.cs:205-208`). There is a possible exception, read
+  from the source and not observed: the step's processes get the same
+  `SIGINT`, so a step that dies at once can finish as an ordinary failure
+  before the worker hears of the shutdown, and an `always()` step may then
+  start before it is cancelled;
 - the job gets the error annotation "The runner has received a shutdown
   signal" (`Runner.Worker/JobRunner.cs:125-143`) and concludes as **failed**,
   not cancelled (`StepsRunner.cs:152-154`);
@@ -288,7 +292,8 @@ with the runner, as for any killed runner.
 | Stop path | Stop timeout |
 |---|---|
 | Supervisor stop: idle drain, recycle, manual termination, lifetime limit, pool deletion, drain shutdown | 30s (`orchestrator.RunnerStopTimeout`) |
-| `docker stop`, Docker daemon shutdown, host reboot | the container's `StopTimeout`, 30s. The daemon raises its own shutdown timeout to the longest container timeout plus 5s |
+| `docker stop` | the container's `StopTimeout`, 30s |
+| Docker daemon shutdown, host reboot | the same, and the daemon raises its own shutdown timeout to the longest container timeout plus 5s. **Not with `live-restore` on**: the daemon then exits without stopping containers, so `StopTimeout` is not used. NixOS turns it on by default for `stateVersion` below 24.11 |
 | Standalone Compose service | `stop_grace_period: 30s` |
 | Plain `docker run` without `--stop-timeout` | Docker's default 10s: an idle runner is unaffected, a job may be cut off |
 

@@ -282,6 +282,7 @@ type PoolController struct {
 	bookedRounds  map[int64]map[string]recoveryRound // pool id -> target -> last recovery round (RUN-322)
 	state         ControllerState
 	lastHeartbeat time.Time
+	lifetimeStops int // Reconcile calls waiting for lifetime stops
 	logger        *slog.Logger
 
 	diagMu      sync.RWMutex
@@ -578,10 +579,25 @@ func (c *PoolController) Boot(ctx context.Context) error {
 
 // Reconcile executes a single reconciliation cycle across all pools:
 // audits running containers, detects exited containers, reaps them, and provisions replacements (docs/03 §1, §4).
-// Runners over their lifetime limit are stopped last, without provisionMu.
+// Runners over their lifetime limit are stopped last, without provisionMu, so
+// webhook and event driven spawning goes on. The call still waits for them, so
+// the control loop's periodic work pauses for up to about a runner stop.
 func (c *PoolController) Reconcile(ctx context.Context) error {
 	hung, err := c.reconcileCycle(ctx)
+	if len(hung) == 0 {
+		return err
+	}
+	c.mu.Lock()
+	c.lifetimeStops++
+	c.mu.Unlock()
+
 	c.terminateHungRunners(ctx, hung)
+
+	// The loop is alive: the next cycle gets a full heartbeat period.
+	c.mu.Lock()
+	c.lifetimeStops--
+	c.lastHeartbeat = time.Now()
+	c.mu.Unlock()
 	return err
 }
 
@@ -742,7 +758,8 @@ type hungRunner struct {
 // checkHungRunners picks the runners to lifetime-terminate and marks them as
 // stopping. The caller holds provisionMu and must pass the result to
 // terminateHungRunners after releasing it: stopping a runner waits for its job
-// to be cancelled (RUN-319), which must not delay spawning.
+// to be cancelled (RUN-319), which must not happen under the lock spawning
+// needs.
 func (c *PoolController) checkHungRunners(ctx context.Context, pools []db.RunnerPool) (hung []hungRunner) {
 	if c.engine == nil || c.reconciler == nil {
 		return nil
@@ -1327,7 +1344,13 @@ func (c *PoolController) ReadinessCheck() server.Check {
 		if c.state == StateStopped {
 			return server.StatusFail
 		}
-		if c.lastHeartbeat.IsZero() || time.Since(c.lastHeartbeat) > DefaultHeartbeatTimeout {
+		limit := DefaultHeartbeatTimeout
+		if c.lifetimeStops > 0 {
+			// The loop is waiting for runners to stop. The allowance is
+			// bounded, so a stop that never returns still shows.
+			limit += RunnerStopTimeout
+		}
+		if c.lastHeartbeat.IsZero() || time.Since(c.lastHeartbeat) > limit {
 			return server.StatusDegraded
 		}
 		return server.StatusOK
