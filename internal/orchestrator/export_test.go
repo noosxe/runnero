@@ -91,3 +91,6 @@ func (c *PoolController) DrainLimitForTest(poolID int64) time.Duration {
 
 // IsStoppingForTest reports whether a lifetime stop of the container is in flight.
 func (c *PoolController) IsStoppingForTest(containerID string) bool { return c.isStopping(containerID) }
+
+// SetRemovalTimeoutForTest shortens the bound on one runner removal.
+func (c *PoolController) SetRemovalTimeoutForTest(d time.Duration) { c.removalTimeout = d }

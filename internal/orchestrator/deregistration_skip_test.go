@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,6 +59,7 @@ type skipHarness struct {
 	gitProv  *listHookProvider
 	logs     *bytes.Buffer
 	fleet    []orchestrator.RunnerStatus // what the engine audit lists
+	fleetMu  sync.Mutex                  // shutdown passes stop runners at once
 	now      time.Time                   // the controller's clock
 	dataDir  string
 }
@@ -91,9 +93,13 @@ func newSkipHarness(t *testing.T, minIdle int64) *skipHarness {
 	h.dataDir = t.TempDir()
 	h.engine = &orchestrator.MockContainerProvider{
 		AuditRunnersFn: func(ctx context.Context) ([]orchestrator.RunnerStatus, error) {
+			h.fleetMu.Lock()
+			defer h.fleetMu.Unlock()
 			return slices.Clone(h.fleet), nil
 		},
 		SpawnRunnerFn: func(ctx context.Context, config orchestrator.RunnerConfig) (string, error) {
+			h.fleetMu.Lock()
+			defer h.fleetMu.Unlock()
 			h.fleet = append(h.fleet, orchestrator.RunnerStatus{
 				PoolID: skipPoolID, ID: config.Name, Name: config.Name, PoolName: config.PoolName,
 				State: "running", TargetURL: config.RepoURL,
@@ -101,6 +107,8 @@ func newSkipHarness(t *testing.T, minIdle int64) *skipHarness {
 			return config.Name, nil
 		},
 		TerminateRunnerFn: func(ctx context.Context, id string) error {
+			h.fleetMu.Lock()
+			defer h.fleetMu.Unlock()
 			h.fleet = slices.DeleteFunc(h.fleet, func(r orchestrator.RunnerStatus) bool { return r.ID == id })
 			return nil
 		},

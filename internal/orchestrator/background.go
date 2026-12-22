@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/noosxe/runnero/internal/server"
@@ -12,7 +13,7 @@ import (
 // calls the engine and the provider, which a response must not; removing a
 // container also changes host network links, which the embedded tsnet node
 // reacts to mid-response. It runs on the controller's lifecycle, never the
-// request's, and shutdown waits for it (stopBackground).
+// request's, and shutdown waits for it (awaitBackground).
 
 var (
 	_ server.PoolStatsProvider = (*PoolController)(nil)
@@ -49,7 +50,7 @@ func (c *PoolController) runScheduledReconcile() {
 		}
 
 		c.bgMu.Lock()
-		again := c.reconcileAgain && c.bgCtx.Err() == nil
+		again := c.reconcileAgain
 		c.reconcileAgain = false
 		c.reconcileScheduled = again
 		c.bgMu.Unlock()
@@ -112,15 +113,57 @@ func (c *PoolController) runPoolDrain(poolID int64, poolName string, lifetime ti
 
 	c.DrainPool(c.drainCtx, poolID, poolName, lifetime, graceful)
 	c.drainLateRunners(poolID, seen, graceful)
-
-	c.drainMu.Lock()
-	if c.pendingDrains[poolID]--; c.pendingDrains[poolID] <= 0 {
-		delete(c.pendingDrains, poolID)
-	}
-	c.drainMu.Unlock()
+	c.finishDrain(poolID)
 
 	// The removals freed capacity that queued requests and other pools wait for.
 	c.ScheduleReconcile()
+}
+
+// finishDrain ends one of the pool's scheduled drains or retries.
+func (c *PoolController) finishDrain(poolID int64) {
+	c.drainMu.Lock()
+	defer c.drainMu.Unlock()
+	if c.pendingDrains[poolID]--; c.pendingDrains[poolID] <= 0 {
+		delete(c.pendingDrains, poolID)
+	}
+}
+
+// retryDrain schedules another try on the runners a deleted pool's drain could
+// not stop, and reports whether there are any: until they are gone, the
+// reconcile has nothing else to do for the pool. The caller holds the
+// provisioning lock; the stops run without it.
+func (c *PoolController) retryDrain(poolID int64) bool {
+	c.bgMu.Lock()
+	defer c.bgMu.Unlock()
+	tracked := c.reconciler.TrackedPoolRunners(poolID)
+	c.drainMu.Lock()
+	defer c.drainMu.Unlock()
+
+	var retries []func()
+	for _, r := range tracked {
+		evenBusy, failed := c.unstopped[poolID][r.ID]
+		if failed && (evenBusy || !r.IsBusy) {
+			retries = append(retries, func() { c.drainRunner(c.drainCtx, poolID, r, evenBusy) })
+		}
+	}
+	if len(retries) == 0 {
+		return false
+	}
+	if c.bgClosed {
+		return true // left to the shutdown
+	}
+	c.pendingDrains[poolID]++
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		var wg sync.WaitGroup
+		for _, retry := range retries {
+			wg.Go(retry)
+		}
+		wg.Wait()
+		c.finishDrain(poolID)
+	}()
+	return true
 }
 
 // drainLateRunners removes runners a reconcile spawned for the deleted pool
@@ -139,16 +182,10 @@ func (c *PoolController) drainLateRunners(poolID int64, seen map[string]bool, gr
 	c.provisionMu.Unlock()
 
 	for _, r := range tracked {
-		if c.drainCtx.Err() != nil {
-			return
-		}
 		if seen[r.ID] || r.State != "running" || (graceful && r.IsBusy) {
 			continue
 		}
-		deregErr := c.deregisterRunner(c.drainCtx, r)
-		_, _ = c.terminateAndRecord(c.drainCtx, removalOpts{
-			poolID: poolID, r: r, reason: RemovalReasonPoolDrain, deregErr: deregErr, untrack: true,
-		})
+		c.drainRunner(c.drainCtx, poolID, r, !graceful)
 	}
 }
 
