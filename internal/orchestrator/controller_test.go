@@ -1286,6 +1286,7 @@ func TestPoolController_PerPoolSettingsRuntimeReload(t *testing.T) {
 
 	spawnCounter := 0
 	terminated := make([]string, 0)
+	var terminatedMu sync.Mutex // a drain stops runners at once
 	var reconciler *orchestrator.Reconciler
 	mockEngine := &orchestrator.MockContainerProvider{
 		SpawnRunnerFn: func(ctx context.Context, config orchestrator.RunnerConfig) (string, error) {
@@ -1293,6 +1294,8 @@ func TestPoolController_PerPoolSettingsRuntimeReload(t *testing.T) {
 			return fmt.Sprintf("%s-c%d", config.PoolName, spawnCounter), nil
 		},
 		TerminateRunnerFn: func(ctx context.Context, containerID string) error {
+			terminatedMu.Lock()
+			defer terminatedMu.Unlock()
 			terminated = append(terminated, containerID)
 			return nil
 		},

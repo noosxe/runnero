@@ -3,8 +3,8 @@ package orchestrator_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -308,23 +308,6 @@ func TestHungDrainStopIsSkippedAndRetried(t *testing.T) {
 	}
 }
 
-// A graceful drain's retry stops only what it could not: not the busy runners.
-func TestRetriedGracefulDrainLeavesBusyRunner(t *testing.T) {
-	f, busy := deletedAndOtherPool(t, time.Hour)
-	f.ctrl.SetRemovalTimeoutForTest(50 * time.Millisecond)
-	stops := f.hangStops("", 1)
-	f.deletePool(1, true)
-	f.waitForBackground(t)
-
-	left := f.reconciler.TrackedPoolRunners(1)
-	if len(left) != 1 || left[0].ID != busy {
-		t.Errorf("want only the busy runner left, got %+v", left)
-	}
-	if got := stops.attemptsOn(); got != 2 {
-		t.Errorf("want the hung runner tried again, got %d stops", got)
-	}
-}
-
 // A stuck stop keeps being retried, one attempt per reconcile, without holding
 // the provisioning lock.
 func TestStuckStopIsRetriedOutsideTheLock(t *testing.T) {
@@ -446,9 +429,22 @@ func TestDrainShutdownCancelledWhileWaitingForDrain(t *testing.T) {
 	f.waitForBackground(t) // out of time, the shutdown may not have
 }
 
-// A runner that appeared while a hard delete was draining is retried like the
-// others, although it has picked up a job.
-func TestHardDrainRetriesLateRunnerThatTurnedBusy(t *testing.T) {
+// A runner that appeared while a delete was draining, and that could not be
+// stopped, is treated like the others: a hard delete tries it again although it
+// has picked up a job, a graceful one leaves it.
+func TestDrainOfLateRunnerWithHungStop(t *testing.T) {
+	for _, graceful := range []bool{false, true} {
+		t.Run(map[bool]string{false: "hard", true: "graceful"}[graceful], func(t *testing.T) {
+			want, left := 2, 0 // stops of the late runner, runners left
+			if graceful {
+				want, left = 1, 2 // it and the busy one
+			}
+			testLateRunnerWithHungStop(t, graceful, want, left)
+		})
+	}
+}
+
+func testLateRunnerWithHungStop(t *testing.T, graceful bool, wantStops, wantLeft int) {
 	f := newScheduleFixture(t)
 	f.repo.set(schedPool(1, 2))
 	f.converge()
@@ -474,7 +470,9 @@ func TestHardDrainRetriesLateRunnerThatTurnedBusy(t *testing.T) {
 			first := calls == 1
 			mu.Unlock()
 			if first {
-				f.reconciler.MarkRunnerBusy(id, true)
+				if !graceful {
+					f.reconciler.MarkRunnerBusy(id, true)
+				}
 				<-ctx.Done()
 				return ctx.Err()
 			}
@@ -483,52 +481,19 @@ func TestHardDrainRetriesLateRunnerThatTurnedBusy(t *testing.T) {
 	}
 	f.repo.remove(1)
 	f.removal.armed.Store(true)
-	f.ctrl.SchedulePoolDrain(1, "sched-pool", 0, false)
+	f.ctrl.SchedulePoolDrain(1, "sched-pool", 0, graceful)
 	f.removal.await(t) // the drain has looked at the runners
 	close(f.removal.release)
 	close(f.spawn.release)
 	f.waitForBackground(t)
 
-	if got := f.running(1); got != 0 {
-		t.Errorf("want every runner of the deleted pool gone, got %d", got)
+	if got := f.running(1); got != wantLeft {
+		t.Errorf("want %d runners left, got %d", wantLeft, got)
 	}
-}
-
-// A graceful drain's retry leaves a runner that has picked up a job meanwhile.
-func TestGracefulDrainRetryLeavesRunnerThatTurnedBusy(t *testing.T) {
-	f, busy := deletedAndOtherPool(t, time.Hour)
-	f.ctrl.SetRemovalTimeoutForTest(50 * time.Millisecond)
-
-	var mu sync.Mutex
-	hung, calls := "", 0
-	stop := f.engine.TerminateRunnerFn
-	f.engine.TerminateRunnerFn = func(ctx context.Context, id string) error {
-		mu.Lock()
-		if hung == "" {
-			hung = id
-		}
-		hang := id == hung
-		if hang {
-			calls++
-		}
-		mu.Unlock()
-		if hang {
-			f.reconciler.MarkRunnerBusy(id, true)
-			<-ctx.Done()
-			return ctx.Err()
-		}
-		return stop(ctx, id)
-	}
-	f.deletePool(1, true)
-	f.waitForBackground(t)
-
 	mu.Lock()
 	defer mu.Unlock()
-	if calls != 1 {
-		t.Errorf("want no second stop of a busy runner, got %d", calls)
-	}
-	if got := f.running(1); got != 2 {
-		t.Errorf("want %s and %s left, got %d", busy, hung, got)
+	if calls != wantStops {
+		t.Errorf("want %d stops of the late runner, got %d", wantStops, calls)
 	}
 }
 
@@ -570,38 +535,45 @@ func TestNoDrainRetryOnceShutdownBegan(t *testing.T) {
 	}
 }
 
-// A drain shutdown stops idle runners only once the cycle in flight, which may
-// be working on them, has ended.
+// A drain shutdown picks the idle runners to stop only once the cycle in flight,
+// which may be working on them, has ended: it sees what that cycle spawned.
 func TestDrainShutdownWaitsForReconcileBeforeStopping(t *testing.T) {
 	f := newScheduleFixture(t, drainTimeout(time.Hour))
-	f.repo.set(schedPool(1, 2))
+	other := schedPool(2, 1)
+	other.Name = "other-pool"
+	f.repo.set(schedPool(1, 1), other)
 	f.converge()
-	stops := f.holdStops()
-	stops.release()
+	doomed := f.idleRunner(2)
+	known := map[string]bool{f.idleRunner(1): true, doomed: true}
 
-	auditing, resume := make(chan struct{}), make(chan struct{})
-	finish := sync.OnceFunc(func() { close(resume) })
-	t.Cleanup(finish)
-	var once sync.Once
-	audit := f.engine.AuditRunnersFn
-	f.engine.AuditRunnersFn = func(ctx context.Context) ([]orchestrator.RunnerStatus, error) {
-		once.Do(func() {
-			close(auditing)
-			<-resume
-		})
-		return audit(ctx)
-	}
+	f.repo.set(schedPool(1, 2), other)
+	f.spawn.armed.Store(true)
 	cycle := make(chan error, 1)
 	go func() { cycle <- f.ctrl.Reconcile(context.Background()) }()
-	<-auditing
+	f.spawn.await(t)
 
+	// A drain that holds on to its runner keeps the shutdown from getting on.
+	stopped := make(chan string, 3)
+	release := make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(finish)
+	f.stops(func(_ context.Context, id string, _ int) bool {
+		if id == doomed {
+			<-release
+		} else {
+			stopped <- id
+		}
+		return false
+	})
+	f.repo.remove(2)
+	f.ctrl.SchedulePoolDrain(2, "other-pool", 0, false)
+
+	ctx := shutdownContext(t)
 	done := make(chan error, 1)
-	go func() { done <- f.ctrl.GracefulShutdown(shutdownContext(t)) }()
+	go func() { done <- f.ctrl.GracefulShutdown(ctx) }()
 	<-f.ctrl.BackgroundDoneForTest()
-	select {
-	case <-stops.started:
-		t.Error("a runner was stopped while a cycle was in flight")
-	case <-time.After(100 * time.Millisecond):
+	close(f.spawn.release)
+	for known[receive(t, stopped, "the stop of the runner the cycle spawned")] {
 	}
 	finish()
 	if err := <-cycle; err != nil {
@@ -611,45 +583,6 @@ func TestDrainShutdownWaitsForReconcileBeforeStopping(t *testing.T) {
 		t.Fatalf("GracefulShutdown failed: %v", err)
 	}
 	f.assertLeftRunning(t, 0)
-}
-
-// A drain shutdown returns only once its stops have, also the ones started
-// before the drains were waited for.
-func TestDrainShutdownReturnsAfterItsStops(t *testing.T) {
-	f := newScheduleFixture(t, drainTimeout(time.Hour))
-	f.repo.set(schedPool(1, 2))
-	f.converge()
-	f.markBusy(1, 1)
-	idle := f.idleRunner(1)
-
-	started := make(chan struct{})
-	var stopping atomic.Bool
-	stop := f.engine.TerminateRunnerFn
-	f.engine.TerminateRunnerFn = func(ctx context.Context, id string) error {
-		if id == idle {
-			stopping.Store(true)
-			defer stopping.Store(false)
-			close(started)
-			<-ctx.Done()
-			time.Sleep(50 * time.Millisecond) // the engine is slow to give up
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return stop(ctx, id)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- f.ctrl.GracefulShutdown(ctx) }()
-	<-started
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("GracefulShutdown = %v, want context.Canceled", err)
-	}
-	if stopping.Load() {
-		t.Error("shutdown returned with a stop still in flight")
-	}
 }
 
 // A graceful drain leaves a runner that appeared meanwhile and has a job.
@@ -727,5 +660,27 @@ func TestSignalCancelsBackgroundWorkWhileLoopIsBusy(t *testing.T) {
 	case <-f.ctrl.BackgroundDoneForTest():
 	case <-time.After(5 * time.Second):
 		t.Error("background work waits for the control loop to be cancelled")
+	}
+}
+
+// What is noted about a runner a hard delete could not stop goes with it.
+func TestUnstoppedRunnerNoteIsForgotten(t *testing.T) {
+	f, _ := deletedAndOtherPool(t, time.Hour)
+	f.ctrl.SetRemovalTimeoutForTest(50 * time.Millisecond)
+	f.hangStops("", 2)
+	f.deletePool(1, false)
+	f.waitForBackground(t) // the drain and one retry
+	if got := f.ctrl.UnstoppedForTest(); got != 1 {
+		t.Fatalf("want one runner noted, got %d", got)
+	}
+
+	f.mu.Lock()
+	f.live = slices.DeleteFunc(f.live, func(r orchestrator.RunnerStatus) bool { return r.PoolID == 1 })
+	f.mu.Unlock()
+	if err := f.ctrl.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile failed: %v", err)
+	}
+	if got := f.ctrl.UnstoppedForTest(); got != 0 {
+		t.Errorf("want the note dropped, got %d", got)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand"
 	"os"
 	"slices"
@@ -259,16 +260,14 @@ type PoolController struct {
 	drainMu                 sync.Mutex
 	drainingPools           map[int64]drainEntry // pool id -> drain metadata for gracefully deleted pools (docs/25 §4.2)
 	pendingDrains           map[int64]int        // pool id -> scheduled drains not yet finished; guarded by drainMu
-	// deleted pool id -> runners its drain could not stop, true if they are to be
-	// stopped even while busy; guarded by drainMu
-	unstopped       map[int64]map[string]bool
-	ghostMu         sync.Mutex
-	removedMu       sync.Mutex
-	recentlyRemoved map[string]time.Time     // container id -> when we removed it (RUN-234 die-event suppression)
-	ghostCounters   map[int64]map[string]int // pool id -> runner name -> consecutive offline-untracked cycles (docs/20 §4.1)
-	foreignMu       sync.Mutex
-	foreignPools    map[int64]ForeignPool // pool id -> foreign discovery (RUN-239, docs/33 §3.2)
-	foreignWarned   map[int64]bool        // pool id -> warning already logged this boot
+	unstopped               map[string]bool      // runners a hard delete could not stop, tried again even while busy; guarded by drainMu
+	ghostMu                 sync.Mutex
+	removedMu               sync.Mutex
+	recentlyRemoved         map[string]time.Time     // container id -> when we removed it (RUN-234 die-event suppression)
+	ghostCounters           map[int64]map[string]int // pool id -> runner name -> consecutive offline-untracked cycles (docs/20 §4.1)
+	foreignMu               sync.Mutex
+	foreignPools            map[int64]ForeignPool // pool id -> foreign discovery (RUN-239, docs/33 §3.2)
+	foreignWarned           map[int64]bool        // pool id -> warning already logged this boot
 
 	pollMu      sync.Mutex
 	lastPollAt  map[int64]time.Time // pool id -> last completed demand poll (docs/24 §5.4)
@@ -421,7 +420,7 @@ func NewPoolController(opts ControllerOptions) *PoolController {
 		logger:                  logging.For("controller"),
 		drainingPools:           make(map[int64]drainEntry),
 		pendingDrains:           make(map[int64]int),
-		unstopped:               make(map[int64]map[string]bool),
+		unstopped:               make(map[string]bool),
 		recentlyRemoved:         make(map[string]time.Time),
 		foreignPools:            make(map[int64]ForeignPool),
 		foreignWarned:           make(map[int64]bool),
@@ -698,6 +697,7 @@ func (c *PoolController) reconcileCycle(ctx context.Context) (hung []hungRunner,
 			}
 		}
 		c.reconciler.mu.RUnlock()
+		c.forgetUnstopped()
 	}
 
 	for _, removed := range removedPools {
@@ -865,7 +865,7 @@ func (c *PoolController) checkHungRunners(ctx context.Context, pools []db.Runner
 			}
 			alive++
 			if !r.IsBusy {
-				continue // idle leftovers are not backstopped; none should exist post-drain
+				continue // only jobs are backstopped
 			}
 
 			anchor, _, ok := c.busyAnchor(entry.name, r)
@@ -1499,15 +1499,14 @@ func (c *PoolController) GracefulShutdown(ctx context.Context) error {
 	c.logger.Info("initiated drain shutdown protocol", "timeout", timeout)
 	c.cancelBackground()
 
-	// Runners this shutdown has started to stop; no later pass stops them again.
-	begun := make(map[string]bool)
+	stops := &shutdownStops{slots: newIdleStopSlots(), begun: make(map[string]bool)}
 
 	// Idle runners of pools nothing is draining need not wait for the drains.
 	c.provisionMu.Lock()
-	idle, _ := c.shutdownTargets(begun)
+	idle, _ := c.shutdownTargets(stops.begun)
 	c.provisionMu.Unlock()
 	idle = slices.DeleteFunc(idle, func(r RunnerStatus) bool { return c.drainScheduled(r.PoolID) })
-	early := c.startStops(ctx, begun, idle, "idle", shutdownTerminateConcurrency)
+	c.startStops(ctx, stops, idle, "idle")
 
 	// Pool drains finish first: their runners are stopped as the delete asked,
 	// not waited for like the other busy ones.
@@ -1524,68 +1523,60 @@ func (c *PoolController) GracefulShutdown(ctx context.Context) error {
 
 	// 1. Terminate the remaining IDLE runners immediately (in parallel: each
 	// stop can take seconds, and the daemon's shutdown budget is shared).
-	idle, activeRunners := c.shutdownTargets(begun)
-	late := c.startStops(ctx, begun, idle, "idle", shutdownTerminateConcurrency)
-	cutOff := func() int { return early() + late() }
-	defer cutOff() // no stop outlives the shutdown
+	idle, activeRunners := c.shutdownTargets(stops.begun)
+	c.startStops(ctx, stops, idle, "idle")
 
-	if len(activeRunners) == 0 && cutOff() == 0 {
-		c.logger.Info("no active runners remaining, graceful shutdown completed cleanly")
-		c.mu.Lock()
-		c.state = StateStopped
-		c.mu.Unlock()
-		return nil
-	}
+	if len(activeRunners) > 0 {
+		c.logger.Info("waiting for active runners to complete", "count", len(activeRunners), "timeout", timeout)
 
-	c.logger.Info("waiting for active runners to complete", "count", len(activeRunners), "timeout", timeout)
+		// 2. Poll active containers every shutdownPollInterval up to the drain
+		// timeout. The jobs ran on while the shutdown waited for background
+		// work, so that wait counts against it and the whole stays within the
+		// daemon's budget.
+		timeoutChan := time.After(timeout - c.now().Sub(started))
+		ticker := time.NewTicker(c.shutdownPollInterval)
+		defer ticker.Stop()
 
-	// 2. Poll active containers every shutdownPollInterval up to the drain
-	// timeout. The jobs ran on while the shutdown waited for background work, so
-	// that wait counts against it and the whole stays within the daemon's budget.
-	timeoutChan := time.After(timeout - c.now().Sub(started))
-	ticker := time.NewTicker(c.shutdownPollInterval)
-	defer ticker.Stop()
+	waiting:
+		for {
+			select {
+			case <-ctx.Done():
+				c.logger.Warn("context canceled during graceful shutdown, force-terminating remainder")
+				c.forceTerminateRemaining(ctx, stops)
+				break waiting
 
-	for {
-		select {
-		case <-ctx.Done():
-			c.logger.Warn("context canceled during graceful shutdown, force-terminating remainder")
-			c.forceTerminateRemaining(ctx, begun)
-			c.mu.Lock()
-			c.state = StateStopped
-			c.mu.Unlock()
-			return ctx.Err()
+			case <-timeoutChan:
+				c.logger.Warn("shutdown timeout exceeded, force-terminating remaining active runners", "timeout", timeout)
+				c.forceTerminateRemaining(ctx, stops)
+				break waiting
 
-		case <-timeoutChan:
-			c.logger.Warn("shutdown timeout exceeded, force-terminating remaining active runners", "timeout", timeout)
-			c.forceTerminateRemaining(ctx, begun)
-			c.mu.Lock()
-			c.state = StateStopped
-			c.mu.Unlock()
-			if cutOff() > 0 {
-				return ctx.Err()
-			}
-			return nil
-
-		case <-ticker.C:
-			// Audit host containers to detect finished jobs
-			report, err := c.reconciler.Audit(ctx)
-			if err == nil {
-				for _, exited := range report.Exited {
-					c.reapContainer(ctx, exited.ID, exited.PoolID, exited.PoolName, exited.ExitCode, true)
+			case <-ticker.C:
+				// Audit host containers to detect finished jobs
+				report, err := c.reconciler.Audit(ctx)
+				if err == nil {
+					for _, exited := range report.Exited {
+						c.reapContainer(ctx, exited.ID, exited.PoolID, exited.PoolName, exited.ExitCode, true)
+					}
 				}
-			}
 
-			if c.TotalActiveRunners() == 0 {
-				c.logger.Info("all active runners finished jobs cleanly, graceful shutdown complete")
-				c.mu.Lock()
-				c.state = StateStopped
-				c.mu.Unlock()
-				return nil
+				if c.TotalActiveRunners() == 0 {
+					break waiting
+				}
+				c.logger.Info("active runners still in progress", "remaining", c.TotalActiveRunners())
 			}
-			c.logger.Info("active runners still in progress", "remaining", c.TotalActiveRunners())
 		}
 	}
+
+	stops.wg.Wait()
+	c.mu.Lock()
+	c.state = StateStopped
+	c.mu.Unlock()
+	// Only ctx cuts a stop off, so its error stands for any runner left running.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.logger.Info("graceful shutdown completed")
+	return nil
 }
 
 // drainWaitLimit is how long a drain shutdown waits for pool drains: at most
@@ -1598,9 +1589,13 @@ func drainWaitLimit(ctx context.Context, timeout time.Duration) time.Duration {
 	return max(timeout, 0)
 }
 
-// shutdownTerminateConcurrency bounds how many idle runner containers a drain
-// shutdown stops at once. The force pass is unbounded.
-const shutdownTerminateConcurrency = 8
+// shutdownStops are the runner stops of a drain shutdown. None is waited for
+// where it starts, so one the engine hangs on delays nothing else.
+type shutdownStops struct {
+	wg    sync.WaitGroup
+	slots chan struct{}   // for the stops of idle runners
+	begun map[string]bool // runners a stop was started for; no later pass starts another
+}
 
 // shutdownTargets splits the running runners a drain shutdown has not begun to
 // stop into those to stop at once (idle ones, and those a deleted pool's drain
@@ -1623,7 +1618,7 @@ func (c *PoolController) shutdownTargets(begun map[string]bool) (stopNow, busy [
 	for _, r := range running {
 		switch {
 		case begun[r.ID]:
-		case !r.IsBusy || c.stopEvenBusy(r.PoolID, r.ID):
+		case !r.IsBusy || c.couldNotStop(r.ID):
 			stopNow = append(stopNow, r)
 		default:
 			busy = append(busy, r)
@@ -1632,53 +1627,38 @@ func (c *PoolController) shutdownTargets(begun map[string]bool) (stopNow, busy [
 	return stopNow, busy
 }
 
-// startStops deregisters and terminates runners concurrently during a drain
-// shutdown, at most limit at a time, and returns without waiting, so a stop the
-// engine hangs on delays nothing else. A stopped runner is untracked; one whose
-// stop was cut off stays tracked, and wait, which returns once every stop has
-// ended, reports how many did. A runner is marked until its stop ends, so the
-// poll for finished jobs leaves it alone, and is added to begun. kind labels
-// the log.
-func (c *PoolController) startStops(ctx context.Context, begun map[string]bool, runners []RunnerStatus, kind string, limit int) (wait func() (cutOff int)) {
-	sem := make(chan struct{}, max(limit, 1))
-	var wg sync.WaitGroup
-	var cut atomic.Int32
+// startStops begins to deregister and terminate runners during a drain
+// shutdown, as stopRunners does. A stopped runner is untracked; one whose stop
+// was cut off stays tracked. A runner is marked until its stop ends, so the
+// poll for finished jobs leaves it alone. kind labels the log.
+func (c *PoolController) startStops(ctx context.Context, stops *shutdownStops, runners []RunnerStatus, kind string) {
 	for _, r := range runners {
-		begun[r.ID] = true
+		stops.begun[r.ID] = true
 		c.markStopping(r.ID)
-		wg.Go(func() {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			defer c.unmarkStopping(r.ID)
-			c.logger.Info("terminating runner during graceful shutdown", "kind", kind, "pool", r.PoolName, "id", r.ID, "name", r.Name)
-			// Shutdown is explicitly best-effort (docs/25): a busy veto here
-			// must not block teardown, the ghost sweep reconciles leftovers.
-			deregErr := c.deregisterRunner(ctx, r)
-			_, err := c.terminateAndRecord(ctx, removalOpts{
-				r: r, reason: RemovalReasonShutdown, deregErr: deregErr,
-			})
-			if errors.Is(err, errStopCutOff) {
-				cut.Add(1)
-				return
-			}
-			c.reconciler.UntrackRunner(r.PoolID, r.ID)
+	}
+	stopRunners(&stops.wg, stops.slots, runners, func(r RunnerStatus) {
+		defer c.unmarkStopping(r.ID)
+		c.logger.Info("terminating runner during graceful shutdown", "kind", kind, "pool", r.PoolName, "id", r.ID, "name", r.Name)
+		// Shutdown is explicitly best-effort (docs/25): a busy veto here
+		// must not block teardown, the ghost sweep reconciles leftovers.
+		deregErr := c.deregisterRunner(ctx, r)
+		_, err := c.terminateAndRecord(ctx, removalOpts{
+			r: r, reason: RemovalReasonShutdown, deregErr: deregErr,
 		})
-	}
-	return func() int {
-		wg.Wait()
-		return int(cut.Load())
-	}
+		if !errors.Is(err, errStopCutOff) {
+			c.reconciler.UntrackRunner(r.PoolID, r.ID)
+		}
+	})
 }
 
-// forceTerminateRemaining stops every runner still tracked as running that this
-// shutdown has not begun to stop. Background loops are already stopped by
-// GracefulShutdown and provisionMu is held, so nothing re-adds runners.
-func (c *PoolController) forceTerminateRemaining(ctx context.Context, begun map[string]bool) {
-	stopNow, busy := c.shutdownTargets(begun)
-	remaining := append(stopNow, busy...)
-	// Unbounded: the pass must fit the short post-drain headroom
-	// (daemonShutdownTimeout), so every busy runner is stopped at once.
-	c.startStops(ctx, begun, remaining, "force", len(remaining))()
+// forceTerminateRemaining starts a stop for every runner still tracked as
+// running that this shutdown has not begun to stop, all busy ones at once: the
+// pass must fit the short post-drain headroom (daemonShutdownTimeout).
+// Background loops are already stopped by GracefulShutdown and provisionMu is
+// held, so nothing re-adds runners.
+func (c *PoolController) forceTerminateRemaining(ctx context.Context, stops *shutdownStops) {
+	idle, busy := c.shutdownTargets(stops.begun)
+	c.startStops(ctx, stops, append(idle, busy...), "force")
 }
 
 // deregisterRunner deregisters the runner via the provider API. It returns:
@@ -3309,13 +3289,9 @@ func (c *PoolController) drainPool(ctx context.Context, poolID int64, poolName s
 	// The check-to-spawn window itself is unavoidable.
 	c.purgeQueueForPool(poolID)
 
-	tracked := c.reconciler.TrackedPoolRunners(poolID)
+	var targets []RunnerStatus
 	busyLeft := 0
-	// A hard drain stops busy runners, each of which can take seconds to
-	// cancel its job (RUN-319): stop them all at once.
-	var wg sync.WaitGroup
-	var left atomic.Int32
-	for _, r := range tracked {
+	for _, r := range c.reconciler.TrackedPoolRunners(poolID) {
 		if r.State != "running" {
 			continue
 		}
@@ -3327,62 +3303,83 @@ func (c *PoolController) drainPool(ctx context.Context, poolID int64, poolName s
 			busyLeft++
 			continue
 		}
-		// Pool deletion is destructive by definition (docs/25 §4.2): a busy veto
-		// must not block hard cleanup, the removed-pool fallback reconciles.
-		stop := func() {
-			if !c.drainRunner(ctx, poolID, r, !graceful) {
-				left.Add(1)
-			}
-		}
-		if !r.IsBusy {
-			stop() // an idle runner stops at once
-			continue
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			stop()
-		}()
+		targets = append(targets, r)
 	}
+	// Pool deletion is destructive by definition (docs/25 §4.2): a busy veto
+	// must not block hard cleanup, the removed-pool fallback reconciles.
+	var wg sync.WaitGroup
+	var notStopped atomic.Int32
+	stopRunners(&wg, newIdleStopSlots(), targets, func(r RunnerStatus) {
+		if !c.drainRunner(ctx, poolID, r, graceful) {
+			notStopped.Add(1)
+		}
+	})
 	wg.Wait()
-
-	if n := left.Load(); n > 0 {
-		c.logger.Warn("pool drain left runners it could not stop, they are tried again",
-			"pool", poolName, "pool_id", poolID, "left_running", n)
-	}
+	left := int(notStopped.Load())
 
 	// Diagnostics removal happens in both modes: the pool row is gone either
 	// way (docs/25 §4.2). The queue was purged first (above).
 	c.removePoolDiagnostics(poolID)
 	c.purgeBookingState(poolID)
 
-	if !graceful {
-		c.logger.Info("pool drained (hard)", "pool", poolName, "pool_id", poolID)
-		return
-	}
-
-	if busyLeft == 0 {
-		c.logger.Info("pool drained gracefully, no busy runners remained", "pool", poolName, "pool_id", poolID)
-		return
-	}
-
 	limit := lifetime
 	if limit <= 0 {
 		limit = DefaultDrainBackstop
 	}
-	c.drainMu.Lock()
-	c.drainingPools[poolID] = drainEntry{name: poolName, limit: limit}
-	c.drainMu.Unlock()
-	c.logger.Info("pool draining gracefully", "pool", poolName, "pool_id", poolID,
-		"busy_left", busyLeft, "lifetime_backstop", limit)
+	// Runners left to a job keep a lifetime kill switch, also those the drain
+	// could not stop (drainRunner).
+	if graceful && busyLeft+left > 0 {
+		c.drainMu.Lock()
+		c.drainingPools[poolID] = drainEntry{name: poolName, limit: limit}
+		c.drainMu.Unlock()
+	}
+
+	log := c.logger.With("pool", poolName, "pool_id", poolID)
+	switch {
+	case left > 0 && ctx.Err() != nil:
+		log.Warn("pool drain cut short by the shutdown, not every runner was stopped", "left_running", left)
+	case left > 0 && graceful:
+		log.Warn("graceful pool drain could not stop every idle runner; they may take a job, so they are counted as busy",
+			"left_running", left, "lifetime_backstop", limit)
+	case left > 0:
+		log.Warn("pool drain could not stop every runner, trying again", "left_running", left)
+	case !graceful:
+		log.Info("pool drained (hard)")
+	case busyLeft == 0:
+		log.Info("pool drained gracefully, no busy runners remained")
+	default:
+		log.Info("pool draining gracefully", "busy_left", busyLeft, "lifetime_backstop", limit)
+	}
+}
+
+// idleStopConcurrency bounds how many idle runner containers a pool drain or a
+// drain shutdown stops at once.
+const idleStopConcurrency = 8
+
+func newIdleStopSlots() chan struct{} { return make(chan struct{}, idleStopConcurrency) }
+
+// stopRunners starts stop for every runner, each on a goroutine counted by wg,
+// and returns. Idle runners take a slot each. A busy one, whose stop cancels
+// its job and takes long, starts at once.
+func stopRunners(wg *sync.WaitGroup, slots chan struct{}, runners []RunnerStatus, stop func(RunnerStatus)) {
+	for _, r := range runners {
+		wg.Go(func() {
+			if !r.IsBusy {
+				slots <- struct{}{}
+				defer func() { <-slots }()
+			}
+			stop(r)
+		})
+	}
 }
 
 // drainRunner deregisters and removes a runner of a deleted pool, and reports
 // whether it got it stopped. The stop has a time limit, so an engine that hangs
-// on one runner holds nothing else up. A runner that could not be stopped stays
-// tracked and is noted for another try (retryDrain); evenBusy says whether that
-// try may cut a job short.
-func (c *PoolController) drainRunner(ctx context.Context, poolID int64, r RunnerStatus, evenBusy bool) bool {
+// on one runner does not hold the drain up for good. A runner that could not be
+// stopped stays tracked. A hard delete tries it again (retryDrain). A graceful
+// one must not kill a job, and nothing syncs the busy state of a deleted pool's
+// runners: if the stop hung, the runner counts as busy from then on.
+func (c *PoolController) drainRunner(ctx context.Context, poolID int64, r RunnerStatus, graceful bool) bool {
 	deregErr := c.deregisterRunner(ctx, r)
 	stopCtx, cancelStop := context.WithTimeout(ctx, c.removalTimeout)
 	defer cancelStop()
@@ -3393,21 +3390,40 @@ func (c *PoolController) drainRunner(ctx context.Context, poolID int64, r Runner
 		return true
 	}
 
-	c.drainMu.Lock()
-	defer c.drainMu.Unlock()
-	if c.unstopped[poolID] == nil {
-		c.unstopped[poolID] = make(map[string]bool)
+	switch {
+	case !graceful:
+		c.drainMu.Lock()
+		defer c.drainMu.Unlock()
+		c.unstopped[r.ID] = true
+	case ctx.Err() == nil: // not merely cut off by a shutdown
+		c.reconciler.MarkRunnerBusy(r.ID, true)
 	}
-	c.unstopped[poolID][r.ID] = evenBusy
 	return false
 }
 
-// stopEvenBusy reports whether a deleted pool's drain failed to stop a runner
-// whose job it does not wait for.
-func (c *PoolController) stopEvenBusy(poolID int64, containerID string) bool {
+// couldNotStop reports whether a hard delete's drain failed to stop the runner.
+func (c *PoolController) couldNotStop(containerID string) bool {
 	c.drainMu.Lock()
 	defer c.drainMu.Unlock()
-	return c.unstopped[poolID][containerID]
+	return c.unstopped[containerID]
+}
+
+// forgetUnstopped drops the notes about runners that are no longer tracked.
+func (c *PoolController) forgetUnstopped() {
+	c.drainMu.Lock()
+	defer c.drainMu.Unlock()
+	if len(c.unstopped) == 0 {
+		return
+	}
+	c.reconciler.mu.RLock()
+	defer c.reconciler.mu.RUnlock()
+	tracked := make(map[string]bool)
+	for _, poolMap := range c.reconciler.tracked {
+		for id := range poolMap {
+			tracked[id] = true
+		}
+	}
+	maps.DeleteFunc(c.unstopped, func(id string, _ bool) bool { return !tracked[id] })
 }
 
 // RecycleIdleRunners deregisters and terminates all non-busy tracked runners
