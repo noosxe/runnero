@@ -88,3 +88,6 @@ func (c *PoolController) DrainLimitForTest(poolID int64) time.Duration {
 	defer c.drainMu.Unlock()
 	return c.drainingPools[poolID].limit
 }
+
+// IsStoppingForTest reports whether a lifetime stop of the container is in flight.
+func (c *PoolController) IsStoppingForTest(containerID string) bool { return c.isStopping(containerID) }

@@ -236,7 +236,8 @@ is carried through and audited even if the caller goes away meanwhile.)
 - `ScheduleReconcile` runs the reconcile on the controller's lifecycle, never
   the request context, in a worker of its own. The control loop would not do:
   it pauses while lifetime stops are in flight, although the provisioning lock
-  is free then.
+  is free then. For the same reason neither this worker nor the idle recycle's
+  (§6.2) waits for the lifetime stops its reconciles start; shutdown does.
 - Requests coalesce. Any number made while a scheduled reconcile runs cause
   exactly one more after it, so a change committed after a cycle read the
   pools is never missed and rapid edits cannot pile up work.

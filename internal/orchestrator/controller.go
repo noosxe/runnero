@@ -826,7 +826,7 @@ func (c *PoolController) checkHungRunners(ctx context.Context, pools []db.Runner
 					"anchor_source", anchorSrc,
 				)
 
-				if c.markStopping(r.ID) {
+				if c.claimStop(p.ID, r.ID) {
 					hung = append(hung, hungRunner{poolID: p.ID, poolName: p.Name, r: r, anchor: anchor, now: now})
 				}
 			}
@@ -872,7 +872,7 @@ func (c *PoolController) checkHungRunners(ctx context.Context, pools []db.Runner
 					"anchor", anchor,
 				)
 
-				if c.markStopping(r.ID) {
+				if c.claimStop(poolID, r.ID) {
 					hung = append(hung, hungRunner{poolID: poolID, poolName: entry.name, r: r, anchor: anchor, now: now})
 				}
 			}
@@ -1064,6 +1064,22 @@ func (c *PoolController) terminateAndRecord(ctx context.Context, o removalOpts) 
 		Capture:      capture,
 	})
 	return capture.File, termErr
+}
+
+// claimStop marks a lifetime stop of a tracked runner as in flight. It returns
+// false when one already is, and when the runner is no longer tracked: a stop
+// that ended since the caller's snapshot untracked it before unmarking it.
+func (c *PoolController) claimStop(poolID int64, containerID string) bool {
+	if !c.markStopping(containerID) {
+		return false
+	}
+	for _, r := range c.reconciler.TrackedPoolRunners(poolID) {
+		if r.ID == containerID {
+			return true
+		}
+	}
+	c.unmarkStopping(containerID)
+	return false
 }
 
 // markStopping records that a lifetime stop of the container is in flight. It
@@ -3517,7 +3533,7 @@ func (c *PoolController) idleRecyclePass(poolID int64) {
 		c.logger.Warn("background idle recycle aborted", "pool_id", poolID, "err", ctx.Err())
 		return
 	}
-	if err := c.Reconcile(ctx); err != nil {
+	if err := c.reconcileInBackground(ctx); err != nil {
 		c.logger.Warn("reconcile after idle recycle failed", "pool_id", poolID, "err", err)
 	}
 }

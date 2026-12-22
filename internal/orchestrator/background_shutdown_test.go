@@ -3,13 +3,16 @@ package orchestrator_test
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/noosxe/runnero/internal/logging"
 	"github.com/noosxe/runnero/internal/orchestrator"
 )
 
@@ -422,6 +425,184 @@ func TestCancelledDrainSkipsProvisioningLock(t *testing.T) {
 	if err := <-held; err != nil {
 		t.Fatalf("Reconcile failed: %v", err)
 	}
+}
+
+// A lifetime stop takes up to RunnerStopTimeout: a reconcile scheduled
+// meanwhile runs, whichever reconcile picked the runner.
+func TestScheduledReconcileIsNotHeldByLifetimeStop(t *testing.T) {
+	for _, source := range []string{"scheduled reconcile", "control loop"} {
+		t.Run(source, func(t *testing.T) {
+			f := newScheduleFixture(t)
+			first := schedPool(1, 0)
+			first.MaxRunnerLifetimeSeconds = 60
+			second := schedPool(2, 1)
+			second.Name = "second-pool"
+			f.repo.set(first)
+			f.addHungRunner(1)
+
+			provisioned := make(chan struct{})
+			spawn := f.engine.SpawnRunnerFn
+			f.engine.SpawnRunnerFn = func(ctx context.Context, cfg orchestrator.RunnerConfig) (string, error) {
+				defer close(provisioned)
+				return spawn(ctx, cfg)
+			}
+			stops := f.holdStops()
+			t.Cleanup(stops.release)
+
+			loop := make(chan error, 1)
+			if source == "control loop" {
+				go func() { loop <- f.ctrl.Reconcile(context.Background()) }()
+			} else {
+				f.ctrl.ScheduleReconcile()
+				close(loop)
+			}
+			stops.await(t)
+
+			f.repo.set(first, second)
+			f.ctrl.ScheduleReconcile()
+			select {
+			case <-provisioned:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the lifetime stop holds up the scheduled reconcile")
+			}
+
+			stops.release()
+			if err := <-loop; err != nil {
+				t.Fatalf("Reconcile failed: %v", err)
+			}
+			f.ctrl.WaitForBackgroundForTest()
+			if got := stops.calls.Load(); got != 1 {
+				t.Errorf("want the hung runner stopped once, got %d stops", got)
+			}
+			if got := f.running(1); got != 0 {
+				t.Errorf("want the hung runner gone, got %d", got)
+			}
+		})
+	}
+}
+
+// The reconcile ending an idle recycle must not hold the next edit's recycle.
+func TestIdleRecycleIsNotHeldByLifetimeStop(t *testing.T) {
+	f := newScheduleFixture(t)
+	p := schedPool(1, 0)
+	p.MaxRunnerLifetimeSeconds = 60
+	f.repo.set(p)
+	f.addHungRunner(1)
+
+	hung, recycled := make(chan struct{}), make(chan struct{})
+	release := make(chan struct{})
+	finish := sync.OnceFunc(func() {
+		close(release)
+		f.ctrl.WaitForBackgroundForTest()
+	})
+	t.Cleanup(finish)
+	sawRecycle := sync.OnceFunc(func() { close(recycled) })
+	stop := f.engine.TerminateRunnerFn
+	f.engine.TerminateRunnerFn = func(ctx context.Context, id string) error {
+		if id == "hung" {
+			close(hung)
+			<-release
+		} else {
+			sawRecycle()
+		}
+		return stop(ctx, id)
+	}
+
+	f.ctrl.ScheduleIdleRecycle(1)
+	select {
+	case <-hung:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no lifetime stop started")
+	}
+	f.addRunner(orchestrator.RunnerStatus{
+		ID: "idle", Name: "idle", PoolID: 1, PoolName: p.Name, State: "running", SpawnedAt: time.Now(),
+	})
+	f.ctrl.ScheduleIdleRecycle(1)
+	select {
+	case <-recycled:
+	case <-time.After(5 * time.Second):
+		t.Error("the lifetime stop holds up the next recycle")
+	}
+	finish()
+}
+
+// logHook runs hook as each record is logged, to act in the middle of a check.
+type logHook struct{ hook func(msg string) }
+
+func (h logHook) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h logHook) WithGroup(string) slog.Handler { return h }
+
+func (h logHook) Handle(_ context.Context, r slog.Record) error {
+	h.hook(r.Message)
+	return nil
+}
+
+func (h logHook) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+// A stop that ends while a later check is looking at its runner is not repeated.
+func TestLifetimeStopThatJustFinishedIsNotRepeated(t *testing.T) {
+	var onHung atomic.Pointer[func()]
+	if err := logging.Setup(logging.Options{Level: "info", Handler: logHook{func(msg string) {
+		if fn := onHung.Load(); fn != nil && msg == "hung runner exceeded max lifetime, force terminating" {
+			(*fn)()
+		}
+	}}}); err != nil {
+		t.Fatalf("logging setup: %v", err)
+	}
+	t.Cleanup(func() { _ = logging.Setup(logging.Options{Level: "info"}) })
+	f := newScheduleFixture(t)
+	p := schedPool(1, 0)
+	p.MaxRunnerLifetimeSeconds = 60
+	f.repo.set(p)
+	f.addHungRunner(1)
+	stops := f.holdStops()
+	t.Cleanup(stops.release)
+
+	first := make(chan error, 1)
+	go func() { first <- f.ctrl.CheckHungRunners(context.Background()) }()
+	stops.await(t)
+
+	finish := func() {
+		stops.release()
+		for deadline := time.Now().Add(5 * time.Second); f.ctrl.IsStoppingForTest("hung"); runtime.Gosched() {
+			if time.Now().After(deadline) {
+				t.Error("the first stop never finished")
+				return
+			}
+		}
+	}
+	onHung.Store(&finish)
+	if err := f.ctrl.CheckHungRunners(context.Background()); err != nil {
+		t.Fatalf("CheckHungRunners failed: %v", err)
+	}
+	if err := <-first; err != nil {
+		t.Fatalf("CheckHungRunners failed: %v", err)
+	}
+	if got := stops.calls.Load(); got != 1 {
+		t.Errorf("want the runner stopped once, got %d stops", got)
+	}
+}
+
+// Shutdown waits for a lifetime stop a scheduled reconcile left running.
+func TestShutdownWaitsForScheduledLifetimeStop(t *testing.T) {
+	f := newScheduleFixture(t)
+	p := schedPool(1, 0)
+	p.MaxRunnerLifetimeSeconds = 60
+	f.repo.set(p)
+	f.addHungRunner(1)
+	stops := f.holdStops()
+	t.Cleanup(stops.release)
+	f.ctrl.ScheduleReconcile()
+	stops.await(t)
+
+	if err := f.ctrl.DetachShutdown(shutdownContext(t)); err != nil {
+		t.Fatalf("DetachShutdown failed: %v", err)
+	}
+	if got := stops.inFlight.Load(); got != 0 {
+		t.Errorf("shutdown returned with %d stops in flight", got)
+	}
+	f.assertLeftRunning(t, 1)
 }
 
 // A runner the graceful drain saw busy is left to finish, even if it turns idle
