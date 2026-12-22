@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"context"
 	"time"
 
 	"github.com/noosxe/runnero/internal/server"
@@ -21,7 +22,7 @@ var (
 // ScheduleReconcile asks for a reconcile in the background and returns at
 // once. It has a worker of its own rather than a turn in the control loop,
 // which pauses while lifetime stops are in flight although the provisioning
-// lock is free then. Requests coalesce: however many arrive while a reconcile runs,
+// lock is free then (see reconcileInBackground). Requests coalesce: however many arrive while a reconcile runs,
 // exactly one more follows it.
 func (c *PoolController) ScheduleReconcile() {
 	c.bgMu.Lock()
@@ -43,7 +44,7 @@ func (c *PoolController) runScheduledReconcile() {
 	defer c.bgWG.Done()
 	for {
 		c.logger.Info("reconciling after a pool change")
-		if err := c.Reconcile(c.bgCtx); err != nil {
+		if err := c.reconcileInBackground(c.bgCtx); err != nil {
 			c.logger.Warn("reconcile after a pool change failed", "err", err)
 		}
 
@@ -56,6 +57,22 @@ func (c *PoolController) runScheduledReconcile() {
 			return
 		}
 	}
+}
+
+// reconcileInBackground is Reconcile for the workers, which must not hold the
+// next request for up to RunnerStopTimeout: lifetime stops are left running,
+// tracked by bgWG, and markStopping keeps later cycles off their runners. Only
+// a goroutine bgWG counts may call it.
+func (c *PoolController) reconcileInBackground(ctx context.Context) error {
+	hung, err := c.reconcileCycle(ctx)
+	if len(hung) > 0 {
+		c.bgWG.Add(1)
+		go func() {
+			defer c.bgWG.Done()
+			c.terminateHungRunners(c.bgCtx, hung)
+		}()
+	}
+	return err
 }
 
 // reconcilePending reports whether a scheduled reconcile has yet to finish.
