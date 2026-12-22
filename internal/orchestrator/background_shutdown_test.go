@@ -134,7 +134,7 @@ func (f *scheduleFixture) addRunner(r orchestrator.RunnerStatus) {
 
 func shutdownContext(t *testing.T) context.Context {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
 	return ctx
 }
@@ -150,6 +150,20 @@ func (f *scheduleFixture) assertLeftRunning(t *testing.T, want int) {
 	}
 	if tracked != want {
 		t.Errorf("want %d runners tracked, got %d", want, tracked)
+	}
+}
+
+// assertDrained checks that the pool drain itself removed n runners.
+func assertDrained(t *testing.T, dataDir string, n int) {
+	t.Helper()
+	got := 0
+	for _, r := range readRemovalRecords(t, dataDir) {
+		if r.Reason == orchestrator.RemovalReasonPoolDrain {
+			got++
+		}
+	}
+	if got != n {
+		t.Errorf("want %d runners removed by the pool drain, got %d", n, got)
 	}
 }
 
@@ -198,6 +212,8 @@ func TestShutdownWithDrainInFlight(t *testing.T) {
 				t.Fatalf("GracefulShutdown failed: %v", err)
 			}
 			f.assertLeftRunning(t, 0)
+			drained := map[bool]int{false: 4, true: 2}[graceful]
+			assertDrained(t, f.dataDir, drained)
 		})
 
 		t.Run("detach shutdown, "+kind, func(t *testing.T) {

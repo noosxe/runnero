@@ -374,9 +374,9 @@ sequenceDiagram
     participant RC as Runner Containers
 
     OS->>SV: SIGTERM / SIGINT (shutdown-mode: drain)
-    SV->>SV: Finish the drains of deleted pools, cancel other background work
-    SV->>SV: Pause pool replenishing loop
+    SV->>SV: Pause pool replenishing loop, cancel background work except pool drains
     SV->>GP: Deregister & terminate IDLE runners
+    SV->>SV: Meanwhile give the drains of deleted pools time to finish
     SV->>RC: Allow ACTIVE runners to complete (up to shutdown_timeout_seconds)
     Note over SV,RC: Default: 300s, configurable via app_settings
     loop Check every 5s
@@ -391,12 +391,20 @@ sequenceDiagram
     end
 ```
 
-**Deleted pools first.** A pool drain still running (docs/25 §4.2) is finished
-before the steps above, so a hard delete stops its busy runners instead of
-waiting for their jobs. The signal cancels the other background work. A stop it
-cuts off leaves its runner tracked, and the drain shutdown stops it like any
-other. The time spent waiting counts against `shutdown_timeout_seconds`, so it
-does not extend the budget.
+**Deleted pools.** A pool drain still running (docs/25 §4.2) is given time to
+finish, so a hard delete stops its busy runners instead of waiting for their
+jobs. The idle runners of other pools are stopped meanwhile. The wait lasts at
+most `shutdown_timeout_seconds`, and ends early enough to leave the last 30s of
+the daemon's shutdown budget, the time one runner stop may take, for what
+follows. A drain still running then is cancelled, and the shutdown stops its
+remaining runners itself: the idle ones, and after a hard delete the busy ones
+too. No runner stop holds up the rest of the shutdown, so one the engine hangs
+on leaves only its own runner behind, tracked, for the next start. The time
+spent waiting counts against `shutdown_timeout_seconds`, so it does not extend
+the budget.
+
+The signal cancels the other background work. A stop it cuts off leaves its
+runner tracked, and the drain shutdown stops it like any other.
 
 The daemon's shutdown budget in drain mode is `shutdown_timeout_seconds` plus
 30s for the final force-terminate pass (one runner stop) plus 10s for the HTTP
