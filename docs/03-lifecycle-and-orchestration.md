@@ -314,7 +314,9 @@ sequenceDiagram
 2. Pause the control loop, so no new reconcile cycle or container-event reap
    starts. Cancel background work (scheduled reconciles, pool drains, idle
    recycles). Wait, bounded by the 10s budget, for it and for an in-flight
-   cycle to finish.
+   cycle to finish. A container stop cut off this way leaves its runner
+   counted as running, for the next boot to adopt; no removal is recorded
+   for it (docs/28 §5.2).
 3. Mark the controller stopped and log the busy and idle counts left running.
 4. Exit. Nothing is deregistered, stopped or removed.
 
@@ -372,6 +374,7 @@ sequenceDiagram
     participant RC as Runner Containers
 
     OS->>SV: SIGTERM / SIGINT (shutdown-mode: drain)
+    SV->>SV: Finish the drains of deleted pools, cancel other background work
     SV->>SV: Pause pool replenishing loop
     SV->>GP: Deregister & terminate IDLE runners
     SV->>RC: Allow ACTIVE runners to complete (up to shutdown_timeout_seconds)
@@ -387,6 +390,13 @@ sequenceDiagram
         SV->>OS: Exit cleanly (code 0)
     end
 ```
+
+**Deleted pools first.** A pool drain still running (docs/25 §4.2) is finished
+before the steps above, so a hard delete stops its busy runners instead of
+waiting for their jobs. The signal cancels the other background work. A stop it
+cuts off leaves its runner tracked, and the drain shutdown stops it like any
+other. The time spent waiting counts against `shutdown_timeout_seconds`, so it
+does not extend the budget.
 
 The daemon's shutdown budget in drain mode is `shutdown_timeout_seconds` plus
 30s for the final force-terminate pass (one runner stop) plus 10s for the HTTP

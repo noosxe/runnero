@@ -101,6 +101,11 @@ The three scattered `ContainerRemove` call sites in
 3. **Appends the removal record** to `removals.jsonl` and echoes a one-line
    summary to the supervisor stream.
 
+One case ends without a record. When the removal is cut off — its context ends
+before the engine confirms it, as on shutdown — the container may well still be
+running: the runner stays tracked, to be stopped by a drain shutdown or adopted
+by the next start (docs/03 §7).
+
 Capture-before-remove covers the normal paths (drain, idle-reap, job
 completion, create-failure rollback, orphan sweep).
 

@@ -79,6 +79,7 @@ func (m *mockGitProviderResolver) ResolveProvider(ctx context.Context, authProfi
 }
 
 type mockGitProvider struct {
+	deregMu         sync.Mutex
 	tokensIssued    []string
 	deregistered    []string
 	deregTargets    []string
@@ -122,6 +123,9 @@ func (m *mockGitProvider) GetRegistrationToken(ctx context.Context, scope provid
 }
 
 func (m *mockGitProvider) DeregisterRunner(ctx context.Context, scope provider.RegistrationScope, targetURL, runnerName string) error {
+	// Shutdown and hard drains deregister in parallel.
+	m.deregMu.Lock()
+	defer m.deregMu.Unlock()
 	m.deregCalls++
 	m.deregTargets = append(m.deregTargets, targetURL)
 	if m.deregErrByName != nil {

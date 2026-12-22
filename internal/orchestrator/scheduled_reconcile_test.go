@@ -81,19 +81,21 @@ type scheduleFixture struct {
 
 	audit, spawn, removal *engineGate
 	audits, removals      atomic.Int32
+	dataDir               string
 
 	mu   sync.Mutex
 	live []orchestrator.RunnerStatus
 }
 
 // newScheduleFixture returns a booted controller without any pool or runner.
-func newScheduleFixture(t *testing.T) *scheduleFixture {
+func newScheduleFixture(t *testing.T, options ...func(*orchestrator.ControllerOptions)) *scheduleFixture {
 	t.Helper()
 	f := &scheduleFixture{
 		repo:    &editablePoolRepo{mockPoolRepo: mockPoolRepo{tombstones: map[int64]bool{}, targets: map[int64][]string{}}},
 		audit:   newEngineGate(),
 		spawn:   newEngineGate(),
 		removal: newEngineGate(),
+		dataDir: t.TempDir(),
 	}
 	for id := int64(1); id <= 3; id++ {
 		f.repo.targets[id] = []string{"https://github.com/acme/widgets"}
@@ -129,12 +131,18 @@ func newScheduleFixture(t *testing.T) *scheduleFixture {
 	}
 	f.engine = engine
 	f.reconciler = orchestrator.NewReconciler(engine)
-	f.ctrl = orchestrator.NewPoolController(orchestrator.ControllerOptions{
+	opts := orchestrator.ControllerOptions{
 		DB:               f.repo,
 		ContainerEngine:  engine,
 		Reconciler:       f.reconciler,
 		ProviderResolver: &mockGitProviderResolver{providers: map[int64]provider.GitProvider{1: &mockGitProvider{}}},
-	})
+		DataDir:          f.dataDir,
+		RemovalLog:       orchestrator.NewRemovalLogger(f.dataDir, "bootid42"),
+	}
+	for _, o := range options {
+		o(&opts)
+	}
+	f.ctrl = orchestrator.NewPoolController(opts)
 	if err := f.ctrl.Boot(context.Background()); err != nil {
 		t.Fatalf("Boot failed: %v", err)
 	}
