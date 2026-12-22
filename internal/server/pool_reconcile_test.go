@@ -349,3 +349,59 @@ func TestPoolMutationsAnswerWhileRemovalHangs(t *testing.T) {
 	close(f.engine.release)
 	f.awaitRemovals(t, doomedRunners...)
 }
+
+// The UI closes its confirm dialog while the runner is still being stopped, and
+// leaving the page cancels the request. The stop asked for still happens, and
+// is audited.
+func TestTerminateRunnerFinishesWhenTheCallerLeaves(t *testing.T) {
+	f := newReconcileFixture(t)
+	ctx, cancelTest := context.WithTimeout(context.Background(), reconcileWait)
+	defer cancelTest()
+	pool, err := f.create(ctx, "left-pool")
+	if err != nil {
+		t.Fatalf("CreatePool failed: %v", err)
+	}
+	runner := f.awaitSpawns(t, pool.Id, 1)[0]
+
+	stopping := make(chan struct{})
+	entered := sync.OnceFunc(func() { close(stopping) })
+	stop := f.engine.TerminateRunnerFn
+	f.engine.TerminateRunnerFn = func(ctx context.Context, id string) error {
+		entered()
+		return stop(ctx, id)
+	}
+	f.engine.holdRemove.Store(true)
+
+	svc := server.NewPoolService(f.database, f.ctrl, f.ctrl)
+	reqCtx, leave := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.TerminateRunner(reqCtx, connect.NewRequest(&supervisorv1.TerminateRunnerRequest{PoolId: pool.Id, ContainerId: runner}))
+		done <- err
+	}()
+	select {
+	case <-stopping:
+	case <-ctx.Done():
+		t.Fatal("the runner stop never started")
+	}
+	leave()
+	close(f.engine.release)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("TerminateRunner failed: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("TerminateRunner never returned")
+	}
+	f.awaitRemovals(t, runner)
+
+	logs, err := f.database.ListAuditLogs(ctx, db.ListAuditLogsParams{Limit: 20})
+	if err != nil {
+		t.Fatalf("ListAuditLogs failed: %v", err)
+	}
+	if !slices.ContainsFunc(logs, func(l db.AuditLog) bool { return l.Action == "runner.terminate" }) {
+		t.Errorf("the termination must be audited, got %+v", logs)
+	}
+}

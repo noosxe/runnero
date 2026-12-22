@@ -230,7 +230,8 @@ respond without waiting for the provisioning lock, the engine or the provider
 that the reconcile needs. That work takes seconds, queues behind any recycle
 or stop holding the lock, and changes host network links — which the embedded
 tsnet node reacts to, losing the response. (`TerminateRunner` still stops its
-runner before it answers: the outcome of that stop is the response.)
+runner before it answers: the outcome of that stop is the response. The stop
+is carried through and audited even if the caller goes away meanwhile.)
 
 - `ScheduleReconcile` runs the reconcile on the controller's lifecycle, never
   the request context, in a worker of its own. The control loop would not do:

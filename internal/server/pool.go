@@ -885,7 +885,8 @@ func (s *PoolService) TerminateRunner(ctx context.Context, req *connect.Request[
 		}
 	}
 
-	recordAuditLog(ctx, s.db, "runner.terminate", "runner_container", &p.ID, map[string]any{
+	// The stop happened even if the caller has left meanwhile: audit it anyway.
+	recordAuditLog(context.WithoutCancel(ctx), s.db, "runner.terminate", "runner_container", &p.ID, map[string]any{
 		"container_id": containerID,
 		"pool_name":    p.Name,
 		"pool_id":      p.ID,

@@ -3519,7 +3519,11 @@ func (c *PoolController) PoolRunners(poolID int64) []server.RunnerInstanceInfo {
 }
 
 // TerminateRunner manually terminates a runner container and reconciles pool tracking state.
+// Once asked for, the stop is carried through even if the caller goes away: the
+// UI closes its confirm dialog at once, and leaving the page cancels the request.
 func (c *PoolController) TerminateRunner(ctx context.Context, poolID int64, containerID string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.captureTimeout+2*RunnerStopTimeout)
+	defer cancel()
 	_, err := c.terminateAndRecord(ctx, removalOpts{
 		poolID:  poolID,
 		r:       RunnerStatus{ID: containerID},
