@@ -637,7 +637,7 @@ export function PoolDetailPage({ tab }: { tab: PoolDetailTab }) {
                         aria-label="Copy labels"
                         onClick={copyRunnerLabels}
                         disabled={!pool.labels || pool.labels.length === 0}
-                        className="mt-1 h-auto w-full flex-wrap justify-start gap-1 text-left font-normal"
+                        className="-mx-3 mt-0 h-auto w-[calc(100%+24px)] flex-wrap justify-start gap-1 rounded-lg border-x-0 py-1 text-left font-normal"
                       />
                     }
                   >
