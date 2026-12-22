@@ -668,7 +668,8 @@ stop() {
 trap stop SIGTERM SIGINT
 case "${duration}" in
 idle:*) ;;
-*) ./Runner.Worker worker.sh "${PWD}/worker.done" & ;;
+# As under the real run.sh, the worker is not a direct child of the agent.
+*) bash -c '"$@" & wait' _ ./Runner.Worker worker.sh "${PWD}/worker.done" & ;;
 esac
 echo "started" >>agent.log
 while :; do sleep 0.1; done
@@ -739,5 +740,36 @@ expect_job_case "an idle stop must be immediate" "${TEST_TMP}/job_idle" yes 0 25
 echo -n "Test 20: repeated signals during the wait do no harm... "
 run_job_case "${TEST_TMP}/job_repeat" 4 "TERM TERM INT" RUNNER_JOB_STOP_WAIT=10
 expect_job_case "a second signal must not cut the wait short" "${TEST_TMP}/job_repeat" yes 3900 8000
+
+echo -n "Test 21: an unrelated Runner.Worker does not make a runner busy... "
+# CI runs these tests inside a job, next to a real Runner.Worker.
+mkdir -p "${TEST_TMP}/foreign"
+ln -s "$(command -v bash)" "${TEST_TMP}/foreign/Runner.Worker"
+"${TEST_TMP}/foreign/Runner.Worker" -c 'for _ in {1..600}; do sleep 0.1; done' &
+FOREIGN_PID=$!
+run_job_case "${TEST_TMP}/job_foreign" idle:30 TERM RUNNER_STOP_WAIT=1 RUNNER_JOB_STOP_WAIT=20
+kill "${FOREIGN_PID}" 2>/dev/null || true
+expect_job_case "only the agent's own worker counts" "${TEST_TMP}/job_foreign" no 0 4000
+
+echo -n "Test 22: removal runs with stop signals not ignored... "
+# An ignored signal is inherited, and some timeout builds (Ubuntu's) pass it on,
+# so a hung removal could not be cut off. Read what timeout is started with.
+mkdir -p "${TEST_TMP}/bin_sig"
+cat <<'MOCK' >"${TEST_TMP}/bin_sig/timeout"
+#!/usr/bin/env bash
+awk '/^SigIgn/ {print $2}' "/proc/$$/status" >>"${SIGIGN_LOG}"
+exec "${REAL_TIMEOUT}" "$@"
+MOCK
+chmod +x "${TEST_TMP}/bin_sig/timeout"
+run_gh_stop_case "${TEST_TMP}/work_stop_sig" "exit 0" PATH="${TEST_TMP}/bin_sig:${PATH}" \
+	REAL_TIMEOUT="$(command -v timeout)" SIGIGN_LOG="${TEST_TMP}/sigign.log"
+SIGIGN="$(head -n1 "${TEST_TMP}/sigign.log" 2>/dev/null || true)"
+# SIGINT is bit 0x2, SIGTERM bit 0x4000.
+if [ -n "${SIGIGN}" ] && [ $((0x${SIGIGN} & 0x4002)) -eq 0 ]; then
+	echo "PASSED"
+else
+	echo "FAILED: INT and TERM must not be ignored during removal (SigIgn=${SIGIGN:-none})"
+	exit 1
+fi
 
 echo "All entrypoint unit tests passed successfully!"

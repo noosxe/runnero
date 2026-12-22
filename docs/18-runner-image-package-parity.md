@@ -301,6 +301,13 @@ A host shutdown therefore takes as long as cancelling the running jobs: a few
 seconds as a rule, 25s at most. Gitea and Forgejo agents have no
 `Runner.Worker` process and keep the 4s cap.
 
+The entrypoint takes a runner for busy only when a `Runner.Worker` process
+descends from the agent it started. A process of that name elsewhere, such as
+another runner's worker in a shared PID namespace, does not count. Signals that
+arrive during the stop are caught and dropped, not ignored: a child inherits an
+ignored signal, and the `timeout` of Ubuntu 26.04 passes it on, which would
+leave a hung removal call running.
+
 ## 4. Security Review
 
 | Concern | Assessment |

@@ -113,10 +113,19 @@ case "${RUNNER_STOP_WAIT}" in '' | *[!0-9]*) RUNNER_STOP_WAIT=4 ;; *) RUNNER_STO
 case "${RUNNER_JOB_STOP_WAIT}" in '' | *[!0-9]*) RUNNER_JOB_STOP_WAIT=25 ;; *) RUNNER_JOB_STOP_WAIT=$((10#${RUNNER_JOB_STOP_WAIT})) ;; esac
 case "${RUNNER_REMOVE_TIMEOUT}" in '' | *[!0-9]*) RUNNER_REMOVE_TIMEOUT=2 ;; *) RUNNER_REMOVE_TIMEOUT=$((10#${RUNNER_REMOVE_TIMEOUT})) ;; esac
 
-# job_running: whether the GitHub agent has a job. The listener runs each job
-# in a Runner.Worker process. The search is limited to this session.
+# job_running AGENT_PID: whether the GitHub agent has a job. The listener runs
+# each job in a Runner.Worker process, a descendant of the agent. The name alone
+# would also match another runner's worker, for example in a shared PID
+# namespace.
 job_running() {
-	pgrep -s 0 -x Runner.Worker >/dev/null 2>&1
+	local agent="$1" pid
+	for pid in $(pgrep -x Runner.Worker 2>/dev/null); do
+		while [ "${pid:-0}" -gt 1 ]; do
+			[ "${pid}" != "${agent}" ] || return 0
+			pid="$(ps -o ppid= -p "${pid}" 2>/dev/null | tr -d ' ')"
+		done
+	done
+	return 1
 }
 
 # wait_for_agent PID: returns once PID is gone or the wait for its state
@@ -125,7 +134,7 @@ job_running() {
 wait_for_agent() {
 	local pid="$1" start=${SECONDS} limit="${RUNNER_STOP_WAIT}" busy=""
 	while kill -0 "${pid}" 2>/dev/null; do
-		if [ -z "${busy}" ] && job_running; then
+		if [ -z "${busy}" ] && job_running "${pid}"; then
 			busy=1
 			limit="${RUNNER_JOB_STOP_WAIT}"
 			echo "A job is running: waiting up to ${limit}s for it to be cancelled and reported..."
@@ -138,8 +147,10 @@ wait_for_agent() {
 # Graceful cleanup and deregistration handler (docs/04 §3)
 cleanup() {
 	# A repeated signal must not restart the handler: a second TERM would hit
-	# run.sh after it dropped its own trap and orphan the listener.
-	trap '' SIGINT SIGTERM
+	# run.sh after it dropped its own trap and orphan the listener. The signals
+	# are caught, not ignored: children inherit an ignored signal, and some
+	# `timeout` builds then cannot stop a hung removal.
+	trap ':' SIGINT SIGTERM
 	echo ""
 	echo "======================================================="
 	echo "Shutting down ${PROVIDER_MODE} runner gracefully..."
