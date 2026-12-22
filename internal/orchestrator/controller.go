@@ -3322,22 +3322,18 @@ func (c *PoolController) drainPool(ctx context.Context, poolID int64, poolName s
 	c.removePoolDiagnostics(poolID)
 	c.purgeBookingState(poolID)
 
-	limit := lifetime
-	if limit <= 0 {
-		limit = DefaultDrainBackstop
-	}
 	// Runners left to a job keep a lifetime kill switch, also those the drain
-	// could not stop (drainRunner).
-	if graceful && busyLeft+left > 0 {
-		c.drainMu.Lock()
-		c.drainingPools[poolID] = drainEntry{name: poolName, limit: limit}
-		c.drainMu.Unlock()
+	// could not stop (drainRunner). A drain cut short records none while runners
+	// are left to stop: it would keep a later drain from stopping them.
+	var limit time.Duration
+	if graceful && busyLeft+left > 0 && (left == 0 || ctx.Err() == nil) {
+		limit = c.backstopDrain(poolID, poolName, lifetime)
 	}
 
 	log := c.logger.With("pool", poolName, "pool_id", poolID)
 	switch {
 	case left > 0 && ctx.Err() != nil:
-		log.Warn("pool drain cut short by the shutdown, not every runner was stopped", "left_running", left)
+		log.Warn("pool drain cut short, not every runner was stopped", "left_running", left, "err", ctx.Err())
 	case left > 0 && graceful:
 		log.Warn("graceful pool drain could not stop every idle runner; they may take a job, so they are counted as busy",
 			"left_running", left, "lifetime_backstop", limit)
@@ -3350,6 +3346,19 @@ func (c *PoolController) drainPool(ctx context.Context, poolID int64, poolName s
 	default:
 		log.Info("pool draining gracefully", "busy_left", busyLeft, "lifetime_backstop", limit)
 	}
+}
+
+// backstopDrain records that runners of a gracefully deleted pool are left to a
+// job, so that checkHungRunners stops any of them past the pool's lifetime, and
+// returns that limit.
+func (c *PoolController) backstopDrain(poolID int64, poolName string, lifetime time.Duration) time.Duration {
+	if lifetime <= 0 {
+		lifetime = DefaultDrainBackstop
+	}
+	c.drainMu.Lock()
+	defer c.drainMu.Unlock()
+	c.drainingPools[poolID] = drainEntry{name: poolName, limit: lifetime}
+	return lifetime
 }
 
 // idleStopConcurrency bounds how many idle runner containers a pool drain or a
@@ -3395,8 +3404,15 @@ func (c *PoolController) drainRunner(ctx context.Context, poolID int64, r Runner
 		c.drainMu.Lock()
 		defer c.drainMu.Unlock()
 		c.unstopped[r.ID] = true
-	case ctx.Err() == nil: // not merely cut off by a shutdown
-		c.reconciler.MarkRunnerBusy(r.ID, true)
+	case ctx.Err() == nil: // the stop hung, the caller did not give up
+		// The backstop runs from now: an adopted runner is anchored at its
+		// spawn, and would be past it at once.
+		c.reconciler.update(r.ID, func(s *RunnerStatus) {
+			s.IsBusy = true
+			s.BusySince = time.Now().UTC()
+		})
+		c.logger.Warn("runner stop hung in a graceful drain, counting the runner as busy",
+			"pool_id", poolID, "name", r.Name, "id", r.ID)
 	}
 	return false
 }

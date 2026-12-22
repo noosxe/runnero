@@ -277,12 +277,10 @@ func TestDetachShutdownDuringDrain(t *testing.T) {
 			if got := f.ctrl.BookingStateForTest(1); got != 0 {
 				t.Errorf("want the pool's bookings dropped, got %d", got)
 			}
-			wantLimit := time.Duration(0)
-			if graceful {
-				wantLimit = orchestrator.DefaultDrainBackstop
-			}
-			if got := f.ctrl.DrainLimitForTest(1); got != wantLimit {
-				t.Errorf("want drain backstop %s, got %s", wantLimit, got)
+			// With runners left to stop, the drain is not recorded as running:
+			// that would keep a later one from stopping them.
+			if got := f.ctrl.DrainLimitForTest(1); got != 0 {
+				t.Errorf("want no drain backstop, got %s", got)
 			}
 			// Stops cut off by the shutdown, not by a hung engine, leave idle
 			// runners idle: a drain shutdown stops them at once.
@@ -338,5 +336,134 @@ func TestGracefulDeleteDoesNotRetryAFailedStop(t *testing.T) {
 	}
 	if got := f.ctrl.DrainLimitForTest(1); got != 90*time.Minute {
 		t.Errorf("want the pool's lifetime as backstop, got %s", got)
+	}
+}
+
+// adopt puts an idle runner on the engine that started age ago, and has the
+// audit adopt it, as after a restart.
+func (f *scheduleFixture) adopt(t *testing.T, id string, age time.Duration) {
+	t.Helper()
+	f.mu.Lock()
+	f.live = append(f.live, orchestrator.RunnerStatus{
+		ID: id, Name: id, PoolID: 1, PoolName: "sched-pool",
+		State: "running", SpawnedAt: time.Now().Add(-age),
+	})
+	f.mu.Unlock()
+	if _, err := f.reconciler.Audit(context.Background()); err != nil {
+		t.Fatalf("Audit failed: %v", err)
+	}
+}
+
+// The backstop of a runner counted as busy for a hung stop runs from then, also
+// for an adopted one, however long it has been up.
+func TestHungGracefulStopOfAdoptedRunnerIsNotBackstoppedAtOnce(t *testing.T) {
+	cases := []struct {
+		name  string
+		age   time.Duration // past the backstop the drain records
+		drain func(f *scheduleFixture)
+	}{
+		{"scheduled drain", 2 * time.Hour, func(f *scheduleFixture) {
+			f.repo.remove(1)
+			f.ctrl.SchedulePoolDrain(1, "sched-pool", time.Hour, true)
+		}},
+		{"fallback drain", orchestrator.DefaultDrainBackstop + time.Hour, func(f *scheduleFixture) {
+			f.repo.remove(1)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newScheduleFixture(t)
+			p := schedPool(1, 0)
+			p.MaxRunnerLifetimeSeconds = 3600
+			f.repo.set(p)
+			f.adopt(t, "old", tc.age)
+			f.ctrl.SetRemovalTimeoutForTest(50 * time.Millisecond)
+			attempts := f.stops(func(_ context.Context, _ string, attempt int) bool { return attempt == 1 })
+
+			tc.drain(f)
+			for range 2 {
+				f.waitForBackground(t)
+				if err := f.ctrl.Reconcile(context.Background()); err != nil {
+					t.Fatalf("Reconcile failed: %v", err)
+				}
+			}
+
+			if got := attempts("old"); got != 1 {
+				t.Errorf("want one stop, got %d", got)
+			}
+			if got := f.running(1); got != 1 {
+				t.Errorf("want the runner left, got %d", got)
+			}
+		})
+	}
+}
+
+// A runner that appeared while a graceful delete was draining, and whose stop
+// hangs, is backstopped at the pool's own lifetime, and the log says why.
+func TestHungStopOfLateRunnerKeepsPoolLifetime(t *testing.T) {
+	logged := captureLogs(t)
+	f := newScheduleFixture(t)
+	f.repo.set(schedPool(1, 2))
+	f.converge()
+	known := map[string]bool{}
+	for _, r := range f.reconciler.TrackedPoolRunners(1) {
+		known[r.ID] = true
+	}
+
+	// The next cycle replaces a runner that has exited.
+	f.finishJobs(f.idleRunner(1))
+	f.spawn.armed.Store(true)
+	f.ctrl.ScheduleReconcile()
+	f.spawn.await(t)
+
+	f.ctrl.SetRemovalTimeoutForTest(50 * time.Millisecond)
+	attempts := f.stops(func(_ context.Context, id string, attempt int) bool { return !known[id] && attempt == 1 })
+	f.repo.remove(1)
+	f.removal.armed.Store(true)
+	f.ctrl.SchedulePoolDrain(1, "sched-pool", 90*time.Minute, true)
+	f.removal.await(t) // the drain has looked at the runners
+	close(f.removal.release)
+	close(f.spawn.release)
+	f.waitForBackground(t)
+
+	left := f.reconciler.TrackedPoolRunners(1)
+	if len(left) != 1 || known[left[0].ID] || attempts(left[0].ID) != 1 {
+		t.Fatalf("want the late runner left after one stop, got %+v", left)
+	}
+	if got := f.ctrl.DrainLimitForTest(1); got != 90*time.Minute {
+		t.Errorf("want the pool's lifetime as backstop, got %s", got)
+	}
+	if !logged("counting the runner as busy") {
+		t.Error("want it logged that the runner counts as busy")
+	}
+}
+
+// A drain cut short, here by a deadline of its caller's, leaves the idle runners
+// it did not stop to a later one, also with busy runners in the pool.
+func TestCutShortGracefulDrainIsTakenUpAgain(t *testing.T) {
+	logged := captureLogs(t)
+	f, busy := onePool(t, 2, 1)
+	f.stops(func(_ context.Context, _ string, attempt int) bool { return attempt == 1 })
+	f.repo.remove(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	f.ctrl.DrainPool(ctx, 1, "sched-pool", 0, true)
+	if got := f.running(1); got != 3 {
+		t.Fatalf("want the drain cut short, got %d runners", got)
+	}
+	if !logged("pool drain cut short") || logged("shutdown") {
+		t.Error("want the drain logged as cut short, without blaming a shutdown")
+	}
+
+	if err := f.ctrl.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile failed: %v", err)
+	}
+	left := f.reconciler.TrackedPoolRunners(1)
+	if len(left) != 1 || !busy[left[0].ID] {
+		t.Errorf("want only the busy runner left, got %+v", left)
+	}
+	if got := f.ctrl.DrainLimitForTest(1); got != orchestrator.DefaultDrainBackstop {
+		t.Errorf("want the busy runner backstopped, got %s", got)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/noosxe/runnero/internal/server"
@@ -113,7 +114,7 @@ func (c *PoolController) runPoolDrain(poolID int64, poolName string, lifetime ti
 	c.drainMu.Unlock()
 
 	c.DrainPool(c.drainCtx, poolID, poolName, lifetime, graceful)
-	c.drainLateRunners(poolID, seen, graceful)
+	c.drainLateRunners(poolID, poolName, lifetime, seen, graceful)
 	c.finishDrain(poolID)
 
 	// The removals freed capacity that queued requests and other pools wait for.
@@ -169,7 +170,7 @@ func (c *PoolController) retryDrain(poolID int64) bool {
 // drainLateRunners removes runners a reconcile spawned for the deleted pool
 // while it was being drained, having loaded the pools before the delete. A
 // graceful drain that left busy runners would never revisit them.
-func (c *PoolController) drainLateRunners(poolID int64, seen map[string]bool, graceful bool) {
+func (c *PoolController) drainLateRunners(poolID int64, poolName string, lifetime time.Duration, seen map[string]bool, graceful bool) {
 	if c.reconciler == nil || c.engine == nil {
 		return
 	}
@@ -185,10 +186,16 @@ func (c *PoolController) drainLateRunners(poolID int64, seen map[string]bool, gr
 		return seen[r.ID] || r.State != "running" || (graceful && r.IsBusy)
 	})
 	var wg sync.WaitGroup
+	var notStopped atomic.Bool
 	stopRunners(&wg, newIdleStopSlots(), tracked, func(r RunnerStatus) {
-		c.drainRunner(c.drainCtx, poolID, r, graceful)
+		if !c.drainRunner(c.drainCtx, poolID, r, graceful) {
+			notStopped.Store(true)
+		}
 	})
 	wg.Wait()
+	if graceful && notStopped.Load() && c.drainCtx.Err() == nil {
+		c.backstopDrain(poolID, poolName, lifetime)
+	}
 }
 
 // drainScheduled reports whether a deleted pool's own drain has yet to finish.
