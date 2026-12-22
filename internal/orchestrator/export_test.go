@@ -67,12 +67,24 @@ func (c *PoolController) SetClockForTest(now func() time.Time) { c.now = now }
 // SetDeregisterBudgetForTest shortens the per-cycle deregistration budget.
 func (c *PoolController) SetDeregisterBudgetForTest(d time.Duration) { c.deregisterBudget = d }
 
-// WaitForRecyclesForTest blocks until every scheduled idle recycle has finished.
-func (c *PoolController) WaitForRecyclesForTest() { c.recycleWG.Wait() }
+// WaitForBackgroundForTest blocks until all scheduled background work
+// (reconciles, drains, idle recycles) has finished.
+func (c *PoolController) WaitForBackgroundForTest() { c.bgWG.Wait() }
 
 // AgeHeartbeatForTest moves the control loop's last heartbeat back by d.
 func (c *PoolController) AgeHeartbeatForTest(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lastHeartbeat = time.Now().Add(-d)
+}
+
+// BackgroundDoneForTest is closed once shutdown has cancelled background work.
+func (c *PoolController) BackgroundDoneForTest() <-chan struct{} { return c.bgCtx.Done() }
+
+// DrainLimitForTest returns the lifetime backstop of a pool's graceful drain,
+// zero when none is recorded.
+func (c *PoolController) DrainLimitForTest(poolID int64) time.Duration {
+	c.drainMu.Lock()
+	defer c.drainMu.Unlock()
+	return c.drainingPools[poolID].limit
 }

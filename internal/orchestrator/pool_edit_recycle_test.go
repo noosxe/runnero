@@ -104,7 +104,7 @@ func (h *editHarness) edit(t *testing.T) {
 	if _, err := h.service.UpdatePool(context.Background(), connect.NewRequest(&supervisorv1.UpdatePoolRequest{Pool: h.pool})); err != nil {
 		t.Fatalf("UpdatePool: %v", err)
 	}
-	h.ctrl.WaitForRecyclesForTest()
+	h.ctrl.WaitForBackgroundForTest()
 	if len(h.engine.TerminatedIDs) != 0 {
 		t.Fatalf("the recycle must be deferred, terminated %v", h.engine.TerminatedIDs)
 	}

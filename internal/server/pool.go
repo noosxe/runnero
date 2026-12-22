@@ -52,12 +52,15 @@ type PoolDiagnostics struct {
 	LastPollError       string
 }
 
-// PoolStatsProvider provides live active/idle runner counts, diagnostic state, and runtime reload capabilities.
+// PoolStatsProvider provides live active/idle runner counts and diagnostic state, and takes requests to reconcile.
 // *orchestrator.PoolController satisfies this interface.
 type PoolStatsProvider interface {
 	PoolStats(poolID int64) (active int32, idle int32)
 	PoolDiagnostics(poolID int64) PoolDiagnostics
-	Reload(ctx context.Context) error
+	// ScheduleReconcile asks for the pool definitions and settings to be
+	// applied to the runners and returns immediately: the reconcile runs in the
+	// background, on the controller's lifecycle, and logs its own failures.
+	ScheduleReconcile()
 }
 
 // IdleRecycler recycles a pool's idle runners so subsequent spawns pick up changed
@@ -75,14 +78,14 @@ type IdleRecycler interface {
 
 // PoolDrainer tears down a deleted pool's runners after the pool row is gone
 // (docs/25 §4.2). *orchestrator.PoolController satisfies this interface;
-// PoolService discovers it by interface assertion on statsProvider so absent
-// controllers (unit fakes, web-only operation) degrade to a no-op.
+// PoolService discovers it by interface assertion on statsProvider, like
+// IdleRecycler.
 type PoolDrainer interface {
-	// DrainPool terminates (graceful=false) or gracefully drains (graceful=true)
-	// the pool's runners. lifetime is the deleted pool's max_runner_lifetime as a
-	// duration (0 = the controller applies DefaultDrainBackstop) used as the
-	// graceful backstop for busy runners.
-	DrainPool(ctx context.Context, poolID int64, poolName string, lifetime time.Duration, graceful bool)
+	// SchedulePoolDrain queues the teardown of the deleted pool's runners,
+	// followed by a reconcile, and returns immediately. Hard mode (graceful =
+	// false) stops every runner; graceful mode leaves busy runners to finish,
+	// bounded by lifetime or a default backstop (docs/25 §4.4).
+	SchedulePoolDrain(poolID int64, poolName string, lifetime time.Duration, graceful bool)
 }
 
 // RunnerInstanceInfo represents an active runner container's runtime state.
@@ -605,9 +608,7 @@ func (s *PoolService) CreatePool(ctx context.Context, req *connect.Request[super
 		"max_concurrency": created.MaxConcurrency,
 	})
 
-	if s.statsProvider != nil {
-		_ = s.statsProvider.Reload(ctx)
-	}
+	s.scheduleReconcile()
 
 	return connect.NewResponse(&supervisorv1.CreatePoolResponse{
 		Pool: s.toProto(ctx, created),
@@ -730,19 +731,25 @@ func (s *PoolService) UpdatePool(ctx context.Context, req *connect.Request[super
 		"changes":  poolConfigChanges(existing, existingTargets, updated, newTargets, pool, renovateBefore, renovateBeforeErr),
 	})
 
-	// The response must not wait on the recycle (docs/22 §5.5): deregistering
-	// and removing containers takes seconds and changes host network links
-	// mid-response. When a recycle is scheduled, its pass ends with the
-	// reconcile that Reload would run, so the RPC skips the synchronous Reload
-	// — it would otherwise queue behind the recycle on the provisioning lock.
+	// The response must not wait on container work (docs/22 §5.5): it takes
+	// seconds and changes host network links mid-response. A scheduled recycle
+	// ends with a reconcile; anything else asks for one.
 	recycleScheduled := identityChanged && s.scheduleIdleRecycle(existing.ID)
-	if s.statsProvider != nil && !recycleScheduled {
-		_ = s.statsProvider.Reload(ctx)
+	if !recycleScheduled {
+		s.scheduleReconcile()
 	}
 
 	return connect.NewResponse(&supervisorv1.UpdatePoolResponse{
 		Pool: s.toProto(ctx, updated),
 	}), nil
+}
+
+// scheduleReconcile asks the controller (when present) to converge the runners
+// on the committed change in the background (docs/22 §5.5).
+func (s *PoolService) scheduleReconcile() {
+	if s.statsProvider != nil {
+		s.statsProvider.ScheduleReconcile()
+	}
 }
 
 // scheduleIdleRecycle asks the controller (when present) to recycle the
@@ -757,7 +764,7 @@ func (s *PoolService) scheduleIdleRecycle(poolID int64) bool {
 	return true
 }
 
-// DeletePool removes a runner pool from the database, emits an audit log, and notifies the controller.
+// DeletePool removes a runner pool from the database, schedules the drain of its runners, and emits an audit log.
 func (s *PoolService) DeletePool(ctx context.Context, req *connect.Request[supervisorv1.DeletePoolRequest]) (*connect.Response[supervisorv1.DeletePoolResponse], error) {
 	if req.Msg.Id <= 0 {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid pool id"))
@@ -777,22 +784,21 @@ func (s *PoolService) DeletePool(ctx context.Context, req *connect.Request[super
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("deleting runner pool: %w", err))
 	}
 
+	// The runners are torn down in the background. Scheduled right after the
+	// commit: the reconciler's removed-pool fallback does not know the pool's
+	// lifetime switch and drain mode, this path does (docs/25 §4.2, §4.4).
+	if drainer, ok := s.statsProvider.(PoolDrainer); ok && drainer != nil {
+		drainer.SchedulePoolDrain(existing.ID, existing.Name,
+			time.Duration(existing.MaxRunnerLifetimeSeconds)*time.Second, req.Msg.DrainGraceful)
+	} else {
+		s.scheduleReconcile()
+	}
+
 	recordAuditLog(ctx, s.db, "pool.delete", "runner_pool", &existing.ID, map[string]any{
 		"name":           existing.Name,
 		"provider":       existing.Provider,
 		"drain_graceful": req.Msg.DrainGraceful,
 	})
-
-	// Tear the runners down explicitly, before the Reload-triggered reconcile
-	// reaches the removed-pool fallback: the RPC path knows the pool's lifetime
-	// switch and drain mode, the fallback does not (docs/25 §4.2, §4.4).
-	if drainer, ok := s.statsProvider.(PoolDrainer); ok && drainer != nil {
-		drainer.DrainPool(ctx, existing.ID, existing.Name,
-			time.Duration(existing.MaxRunnerLifetimeSeconds)*time.Second, req.Msg.DrainGraceful)
-	}
-	if s.statsProvider != nil {
-		_ = s.statsProvider.Reload(ctx)
-	}
 
 	return connect.NewResponse(&supervisorv1.DeletePoolResponse{
 		Success: true,
@@ -885,9 +891,8 @@ func (s *PoolService) TerminateRunner(ctx context.Context, req *connect.Request[
 		"pool_id":      p.ID,
 	})
 
-	if s.statsProvider != nil {
-		_ = s.statsProvider.Reload(ctx)
-	}
+	// The runner is stopped; its replacement follows in the background.
+	s.scheduleReconcile()
 
 	return connect.NewResponse(&supervisorv1.TerminateRunnerResponse{
 		Success: true,

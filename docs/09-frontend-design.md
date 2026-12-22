@@ -706,13 +706,14 @@ sequenceDiagram
     UI->>Server: UpdatePool({ id, min_idle_runners: 3 })
     Server->>DB: UPDATE runner_pools SET min_idle_runners = 3
     Server->>DB: INSERT INTO audit_logs (pool_update)
-    Server->>Ctrl: Reload(ctx)
-    Note over Ctrl: Control loop immediately reconciles<br/>target idle deficit without restart
+    Server->>Ctrl: ScheduleReconcile()
     Server-->>UI: UpdatePoolResponse
-    UI->>User: Show Success Toast & Update Active Count
+    UI->>User: Show Success Toast
+    Note over Ctrl: Reconciles the target idle deficit<br/>in the background, without restart
+    Ctrl-->>UI: WatchPools / runner stream show it converging
 ```
 
-**Edit semantics (docs/22 §5.5):** before the DB write, the server validates the payload, rejects provider changes (`CodeInvalidArgument`), guards renames on zero busy runners via `PoolStats` (`CodeFailedPrecondition`), and — after the write, when a spawn-identity field changed — asks the controller to `ScheduleIdleRecycle` so respawns pick up the new configuration. The recycle runs in the background: the RPC answers once the row is persisted, the edit dialog closes on that response, and the pool intent (`WatchPools`) plus the runner stream show the recycle as it progresses. Busy runners are never touched. Duplicate names surface as `CodeAlreadyExists`; `pool_targets` rows are rewritten only when the normalized target set changed; the audit entry records before/after values restricted to changed fields.
+**Edit semantics (docs/22 §5.5):** before the DB write, the server validates the payload, rejects provider changes (`CodeInvalidArgument`), guards renames on zero busy runners via `PoolStats` (`CodeFailedPrecondition`), and — after the write, when a spawn-identity field changed — asks the controller to `ScheduleIdleRecycle` so respawns pick up the new configuration. All container work, after this and every other pool mutation, runs in the background: the RPC answers once the row is persisted, the edit dialog closes on that response, and the pool intent (`WatchPools`) plus the runner stream show the recycle as it progresses. Busy runners are never touched. Duplicate names surface as `CodeAlreadyExists`; `pool_targets` rows are rewritten only when the normalized target set changed; the audit entry records before/after values restricted to changed fields.
 
 ---
 

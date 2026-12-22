@@ -1319,8 +1319,8 @@ func TestPoolController_PerPoolSettingsRuntimeReload(t *testing.T) {
 
 	// 2. Acceptance: Edit min_idle live (1 -> 3) -> pool converges upwards to 3
 	repo.pools[0].MinIdleRunners = 3
-	if err := ctrl.Reload(ctx); err != nil {
-		t.Fatalf("Reload after increasing min_idle failed: %v", err)
+	if err := ctrl.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile after increasing min_idle failed: %v", err)
 	}
 
 	if ctrl.TotalActiveRunners() != 3 {
@@ -1329,8 +1329,8 @@ func TestPoolController_PerPoolSettingsRuntimeReload(t *testing.T) {
 
 	// 3. Acceptance: Edit min_idle live (3 -> 1) -> pool converges downwards to 1
 	repo.pools[0].MinIdleRunners = 1
-	if err := ctrl.Reload(ctx); err != nil {
-		t.Fatalf("Reload after decreasing min_idle failed: %v", err)
+	if err := ctrl.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile after decreasing min_idle failed: %v", err)
 	}
 
 	if ctrl.TotalActiveRunners() != 1 {
@@ -1343,8 +1343,8 @@ func TestPoolController_PerPoolSettingsRuntimeReload(t *testing.T) {
 	// 4. Acceptance: Edit max_concurrency live (capped at 2 while min_idle is 4) -> converges to 2
 	repo.pools[0].MinIdleRunners = 4
 	repo.pools[0].MaxConcurrency = 2
-	if err := ctrl.Reload(ctx); err != nil {
-		t.Fatalf("Reload after setting max_concurrency failed: %v", err)
+	if err := ctrl.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile after setting max_concurrency failed: %v", err)
 	}
 
 	if ctrl.TotalActiveRunners() != 2 {
@@ -1356,8 +1356,8 @@ func TestPoolController_PerPoolSettingsRuntimeReload(t *testing.T) {
 	// would classify the tracked pool as foreign and skip the drain.
 	repo.pools = []db.RunnerPool{} // pool deleted from DB
 	repo.tombstones[100] = true
-	if err := ctrl.Reload(ctx); err != nil {
-		t.Fatalf("Reload after deleting pool failed: %v", err)
+	if err := ctrl.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile after deleting pool failed: %v", err)
 	}
 
 	if ctrl.TotalActiveRunners() != 0 {

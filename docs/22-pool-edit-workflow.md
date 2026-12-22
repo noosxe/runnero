@@ -220,15 +220,34 @@ ID-keyed tracking (§11, RUN-126).
 6. if spawn-identity changed:
        ScheduleIdleRecycle(id)                // returns at once; recycle + reconcile run in the background
    else:
-       statsProvider.Reload(ctx)              // converge min_idle/max_concurrency synchronously
+       statsProvider.ScheduleReconcile()      // returns at once; min_idle/max_concurrency converge in the background
 7. respond with the persisted pool
 ```
 
-When a recycle is scheduled the RPC skips the synchronous `Reload`: the
-background pass ends with the same reconcile, and a `Reload` issued from the
-RPC would only queue behind the recycle on the controller's provisioning
-lock — blocking the response all over again. Renames are metadata-only
-(§5.4) and take the `Reload` branch.
+**Pool mutations answer on commit.** No pool RPC waits for container work:
+`CreatePool`, `UpdatePool`, `DeletePool` (docs/25 §4.2) and `TerminateRunner`
+respond without waiting for the provisioning lock, the engine or the provider
+that the reconcile needs. That work takes seconds, queues behind any recycle
+or stop holding the lock, and changes host network links — which the embedded
+tsnet node reacts to, losing the response. (`TerminateRunner` still stops its
+runner before it answers: the outcome of that stop is the response.)
+
+- `ScheduleReconcile` runs the reconcile on the controller's lifecycle, never
+  the request context, in a worker of its own. The control loop would not do:
+  it pauses while lifetime stops are in flight, although the provisioning lock
+  is free then.
+- Requests coalesce. Any number made while a scheduled reconcile runs cause
+  exactly one more after it, so a change committed after a cycle read the
+  pools is never missed and rapid edits cannot pile up work.
+- Shutdown cancels the worker and waits for it; a cancelled cycle does
+  nothing, and later requests are dropped. The next boot converges.
+- Failures are logged by the controller and show in the pool diagnostics. A
+  pool no reconcile has reached yet, such as a new one, reports
+  `provisioning` / "Waiting for reconcile" while a scheduled one is due.
+
+When a recycle is scheduled the RPC asks for no reconcile of its own: the
+recycle pass ends with one. Renames are metadata-only (§5.4) and take the
+`ScheduleReconcile` branch.
 
 ## 6. Backend Changes
 
@@ -380,8 +399,10 @@ in edit mode:
   (audit + idle recycle + reload ordering); rename with busy runners →
   `CodeFailedPrecondition`; duplicate name → `CodeAlreadyExists`; unknown id →
   `CodeNotFound`; provider change → `CodeInvalidArgument`; spawn-identity
-  change schedules `ScheduleIdleRecycle` and skips the synchronous reload,
-  control-field change does neither; against a real controller with a
+  change schedules `ScheduleIdleRecycle` and no separate reconcile, a
+  control-field change schedules only a reconcile; against a real controller
+  whose engine blocks, every pool mutation answers while the reconcile or
+  removal is still in flight (`pool_reconcile_test.go`); against one with a
   blocking engine, `UpdatePool` answers while the recycle is still in flight,
   the recycle completes afterwards, a failing removal does not fail the RPC,
   and shutdown mid-recycle does not hang (`pool_recycle_test.go`);

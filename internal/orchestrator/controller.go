@@ -257,6 +257,7 @@ type PoolController struct {
 	stopping                sync.Map // container id -> lifetime stop in flight
 	drainMu                 sync.Mutex
 	drainingPools           map[int64]drainEntry // pool id -> drain metadata for gracefully deleted pools (docs/25 §4.2)
+	pendingDrains           map[int64]int        // pool id -> scheduled drains not yet finished; guarded by drainMu
 	ghostMu                 sync.Mutex
 	removedMu               sync.Mutex
 	recentlyRemoved         map[string]time.Time     // container id -> when we removed it (RUN-234 die-event suppression)
@@ -288,17 +289,20 @@ type PoolController struct {
 	diagMu      sync.RWMutex
 	diagnostics map[int64]PoolDiagnosticState
 
-	// Background idle recycle (docs/22 §6.2): spawn-identity edits schedule a
-	// per-pool recycle pass on bgCtx — the controller's lifecycle, never the
-	// request — so the UpdatePool RPC returns as soon as the row is persisted.
+	// Background work the pool RPCs schedule, so they return as soon as the
+	// database is changed (docs/22 §5.5): reconciles, drains of deleted pools
+	// and, for spawn-identity edits, per-pool idle recycles (docs/22 §6.2). It
+	// all runs on bgCtx — the controller's lifecycle, never the request.
 	bgCtx              context.Context
 	bgCancel           context.CancelFunc
 	idleRecycleTimeout time.Duration
-	recycleMu          sync.Mutex
+	bgMu               sync.Mutex
 	recycleRuns        map[int64]bool // pool id -> pass in flight; true = rerun requested by a newer edit
-	recycleWG          sync.WaitGroup
+	reconcileScheduled bool           // a scheduled reconcile has yet to finish
+	reconcileAgain     bool           // another was asked for since the worker's cycle began
+	bgWG               sync.WaitGroup
 	// deregisterHolds maps a pool target to when discretionary removals may
-	// try to deregister on it again. Guarded by recycleMu.
+	// try to deregister on it again. Guarded by bgMu.
 	deregisterHolds  map[string]time.Time
 	deregisterBudget time.Duration    // per cycle, see idleDeregisterBudget
 	now              func() time.Time // clock for deferral bookkeeping
@@ -401,6 +405,7 @@ func NewPoolController(opts ControllerOptions) *PoolController {
 		poolIDsByName:           make(map[string]int64),
 		logger:                  logging.For("controller"),
 		drainingPools:           make(map[int64]drainEntry),
+		pendingDrains:           make(map[int64]int),
 		recentlyRemoved:         make(map[string]time.Time),
 		foreignPools:            make(map[int64]ForeignPool),
 		foreignWarned:           make(map[int64]bool),
@@ -612,7 +617,9 @@ func (c *PoolController) reconcileCycle(ctx context.Context) (hung []hungRunner,
 	state := c.state
 	c.mu.RUnlock()
 
-	if state == StatePaused || state == StateStopped {
+	// A cancelled cycle does nothing: a scheduled one may have waited for the
+	// lock past the start of a shutdown.
+	if ctx.Err() != nil || state == StatePaused || state == StateStopped {
 		return nil, nil
 	}
 
@@ -676,6 +683,9 @@ func (c *PoolController) reconcileCycle(ctx context.Context) (hung []hungRunner,
 	}
 
 	for _, removed := range removedPools {
+		if c.drainScheduled(removed.id) {
+			continue // DeletePool's own drain is tearing it down
+		}
 		if c.engineOwnership != config.EngineOwnershipAdoptAll {
 			// Ownership gate (RUN-239, docs/33 §3.2): a tracked pool missing from
 			// the database is only "removed" if this database deleted it
@@ -1302,8 +1312,8 @@ func (c *PoolController) Start(ctx context.Context) error {
 		}
 	}
 
-	// Background work (idle recycles) is bound to the control loop's
-	// lifecycle: when the loop's context ends, in-flight passes abort.
+	// Background work (scheduled reconciles, drains, idle recycles) is bound to
+	// the control loop's lifecycle: when the loop's context ends, it aborts.
 	stopBg := context.AfterFunc(ctx, c.bgCancel)
 	defer stopBg()
 
@@ -1708,16 +1718,16 @@ func (c *PoolController) deregisterHeld(r RunnerStatus) bool {
 	if !r.DeregisterFailedAt.IsZero() && now.Before(r.DeregisterFailedAt.Add(2*deregisterRetryInterval)) {
 		return true
 	}
-	c.recycleMu.Lock()
-	defer c.recycleMu.Unlock()
+	c.bgMu.Lock()
+	defer c.bgMu.Unlock()
 	return now.Before(c.deregisterHolds[deregisterTargetKey(r)])
 }
 
 func (c *PoolController) holdDeregister(r RunnerStatus) {
 	now := c.now()
 	c.reconciler.update(r.ID, func(s *RunnerStatus) { s.DeregisterFailedAt = now })
-	c.recycleMu.Lock()
-	defer c.recycleMu.Unlock()
+	c.bgMu.Lock()
+	defer c.bgMu.Unlock()
 	for key, until := range c.deregisterHolds {
 		if !now.Before(until) {
 			delete(c.deregisterHolds, key)
@@ -2771,6 +2781,14 @@ func (c *PoolController) PoolDiagnostics(poolID int64) server.PoolDiagnostics {
 
 	diag, ok := c.diagnostics[poolID]
 	if !ok {
+		// A pool no reconcile has reached yet, a new one for instance, is not
+		// ready while the reconcile scheduled for it is still to run.
+		if c.reconcilePending() {
+			return server.PoolDiagnostics{
+				HealthStatus:  string(HealthProvisioning),
+				CurrentIntent: "Waiting for reconcile",
+			}
+		}
 		return server.PoolDiagnostics{
 			HealthStatus:  string(HealthHealthy),
 			CurrentIntent: "Ready",
@@ -3086,13 +3104,6 @@ func formatLabels(raw string) string {
 	return raw
 }
 
-// Reload immediately reloads pool definitions and application settings from the database at runtime,
-// converging active pools up or down to new min_idle/max_concurrency targets and draining deleted pools (docs/02 §4, docs/03 §4).
-func (c *PoolController) Reload(ctx context.Context) error {
-	c.logger.Info("reloading pool configurations and settings from database")
-	return c.Reconcile(ctx)
-}
-
 // drainEntry records a pool being gracefully drained: the deleted pool's
 // lifetime switch (or DefaultDrainBackstop) applied to its leftover busy
 // runners (docs/25 §4.2, §4.4).
@@ -3102,19 +3113,18 @@ type drainEntry struct {
 }
 
 // DrainPool tears down a deleted pool's runners after the pool row is gone
-// (docs/25 §4.2). Hard mode (graceful=false) is the pre-RUN-127 behavior:
-// every running runner is deregistered, terminated, and untracked. Graceful
-// mode terminates idle runners immediately and leaves busy runners to finish
-// their current job — the ephemeral runner exits, the container exits, and
-// the generic audit reap path cleans it up (docs/25 §4.3); a lifetime
-// backstop bounds hung leftovers (docs/25 §4.4). DeletePool calls this
-// directly; the reconciler's removed-pool detection reaches it through the
-// graceful fallback (docs/25 §4.5).
+// (docs/25 §4.2), and returns when it has. Hard mode (graceful=false) is the
+// pre-RUN-127 behavior: every running runner is deregistered, terminated, and
+// untracked. Graceful mode terminates idle runners immediately and leaves busy
+// runners to finish their current job — the ephemeral runner exits, the
+// container exits, and the generic audit reap path cleans it up (docs/25
+// §4.3); a lifetime backstop bounds hung leftovers (docs/25 §4.4). DeletePool
+// reaches it through
+// SchedulePoolDrain; the reconciler's removed-pool detection uses the graceful
+// fallback (docs/25 §4.5).
 func (c *PoolController) DrainPool(ctx context.Context, poolID int64, poolName string, lifetime time.Duration, graceful bool) {
 	c.drainPool(ctx, poolID, poolName, lifetime, graceful)
 }
-
-var _ server.PoolDrainer = (*PoolController)(nil)
 
 // poolHasTombstone reports whether this database deleted the pool (RUN-239,
 // docs/33 §3.1). A missing repository or a repository without tombstone
@@ -3408,15 +3418,13 @@ func (c *PoolController) retryPendingRecycles(ctx context.Context, p db.RunnerPo
 // ScheduleIdleRecycle queues a background recycle of the pool's idle runners
 // followed by a reconcile that respawns them under the pool's current
 // configuration (docs/22 §6.2). It returns immediately: UpdatePool must not
-// block on deregistrations and container removals — removing a container
-// changes host network links mid-response, which the embedded tsnet node
-// reacts to (docs/22 §5.5). Passes are serialized per pool; an edit landing
-// while a pass is in flight coalesces into exactly one rerun. Progress is
-// published through the pool diagnostics (current intent), which WatchPools
-// streams to the UI.
+// block on deregistrations and container removals (docs/22 §5.5). Passes are
+// serialized per pool; an edit landing while a pass is in flight coalesces into
+// exactly one rerun. Progress is published through the pool diagnostics
+// (current intent), which WatchPools streams to the UI.
 func (c *PoolController) ScheduleIdleRecycle(poolID int64) {
-	c.recycleMu.Lock()
-	defer c.recycleMu.Unlock()
+	c.bgMu.Lock()
+	defer c.bgMu.Unlock()
 	if c.bgCtx.Err() != nil {
 		c.logger.Warn("idle recycle not scheduled: controller is shutting down", "pool_id", poolID)
 		return
@@ -3426,25 +3434,25 @@ func (c *PoolController) ScheduleIdleRecycle(poolID int64) {
 		return
 	}
 	c.recycleRuns[poolID] = false
-	c.recycleWG.Add(1)
+	c.bgWG.Add(1)
 	go c.runIdleRecycle(poolID)
 }
 
 // runIdleRecycle is the per-pool recycle worker: it runs passes until no
 // newer edit requested a rerun, or the controller shuts down.
 func (c *PoolController) runIdleRecycle(poolID int64) {
-	defer c.recycleWG.Done()
+	defer c.bgWG.Done()
 	for {
 		c.idleRecyclePass(poolID)
 
-		c.recycleMu.Lock()
+		c.bgMu.Lock()
 		if !c.recycleRuns[poolID] || c.bgCtx.Err() != nil {
 			delete(c.recycleRuns, poolID)
-			c.recycleMu.Unlock()
+			c.bgMu.Unlock()
 			return
 		}
 		c.recycleRuns[poolID] = false
-		c.recycleMu.Unlock()
+		c.bgMu.Unlock()
 	}
 }
 
@@ -3467,22 +3475,23 @@ func (c *PoolController) idleRecyclePass(poolID int64) {
 	}
 }
 
-// stopBackground cancels background work (idle recycles) and waits for the
-// workers to exit, bounded by ctx, so shutdown never races a recycle pass.
+// stopBackground cancels background work (scheduled reconciles, drains, idle
+// recycles) and waits for the workers to exit, bounded by ctx, so shutdown
+// never races them.
 func (c *PoolController) stopBackground(ctx context.Context) {
-	c.recycleMu.Lock()
+	c.bgMu.Lock()
 	c.bgCancel()
-	c.recycleMu.Unlock()
+	c.bgMu.Unlock()
 
 	done := make(chan struct{})
 	go func() {
-		c.recycleWG.Wait()
+		c.bgWG.Wait()
 		close(done)
 	}()
 	select {
 	case <-done:
 	case <-ctx.Done():
-		c.logger.Warn("shutdown proceeding with idle recycle still in flight", "err", ctx.Err())
+		c.logger.Warn("shutdown proceeding with background work still in flight", "err", ctx.Err())
 	}
 }
 
