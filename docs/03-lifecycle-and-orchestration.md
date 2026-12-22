@@ -234,7 +234,7 @@ Both scaling paths converge into the same Target Pool Replenisher and Quota Satu
 
 ## 3c. Pool Deletion & Graceful Drain (docs/25, RUN-127)
 
-Deleting a pool removes its row and tears down its runners. `DeletePool` carries an optional `drain_graceful` flag (wire default `false`, preserving the original hard-terminate behavior); the mode is recorded in the `pool.delete` audit metadata. The RPC path passes the flag — plus the deleted pool's `max_runner_lifetime_seconds` — straight to the controller's `DrainPool`, so the choice applies immediately rather than waiting for the reconcile tick.
+Deleting a pool removes its row and tears down its runners. `DeletePool` carries an optional `drain_graceful` flag (wire default `false`, preserving the original hard-terminate behavior); the mode is recorded in the `pool.delete` audit metadata. The RPC path passes the flag — plus the deleted pool's `max_runner_lifetime_seconds` — to the controller's `SchedulePoolDrain`, so the choice applies at once rather than waiting for the reconcile tick. The drain runs in the background: the RPC answers as soon as the row is deleted (docs/22 §5.5, docs/25 §4.2).
 
 - **Hard drain (`drain_graceful=false`)**: every running runner is deregistered, terminated, and untracked. Busy runners are stopped in parallel, so the delete waits for one job cancellation, not one per runner (RUN-319).
 - **Graceful drain (`drain_graceful=true`)**: idle runners are removed immediately; **busy runners are left untouched**. When the job finishes, the `--ephemeral` runner exits, the container exits, and the generic audit reap path (Section 3) cleans it up — container exit is the completion signal, so no busy-state plumbing is needed for the deleted pool (both webhook matching and busy-sync are pool-row-bound). Job-history rows of a deleted pool are cascade-deleted with the pool row, so post-delete closes are benign no-ops.
@@ -312,8 +312,9 @@ sequenceDiagram
 
 1. Stop the HTTP server and the embedded Tailscale node.
 2. Pause the control loop, so no new reconcile cycle or container-event reap
-   starts. Cancel background work (idle recycles). Wait, bounded by the 10s
-   budget, for an in-flight cycle to finish.
+   starts. Cancel background work (scheduled reconciles, pool drains, idle
+   recycles). Wait, bounded by the 10s budget, for it and for an in-flight
+   cycle to finish.
 3. Mark the controller stopped and log the busy and idle counts left running.
 4. Exit. Nothing is deregistered, stopped or removed.
 

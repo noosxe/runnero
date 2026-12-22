@@ -21,7 +21,7 @@ import (
 
 type mockStatsProvider struct {
 	mu           sync.Mutex
-	reloadsCount int
+	reconciles   int
 	activeCounts map[int64]int32
 	idleCounts   map[int64]int32
 	diagnostics  map[int64]server.PoolDiagnostics
@@ -55,11 +55,10 @@ func (m *mockStatsProvider) PoolDiagnostics(poolID int64) server.PoolDiagnostics
 	}
 }
 
-func (m *mockStatsProvider) Reload(ctx context.Context) error {
+func (m *mockStatsProvider) ScheduleReconcile() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.reloadsCount++
-	return nil
+	m.reconciles++
 }
 
 // ScheduleIdleRecycle records recycle requests so tests can assert the
@@ -83,9 +82,9 @@ func (m *mockStatsProvider) recycledCount(poolID int64) int {
 	return n
 }
 
-// DrainPool records drain requests so tests can assert the delete-path drain
-// mode pass-through of DeletePool (RUN-127, docs/25 §4.2).
-func (m *mockStatsProvider) DrainPool(ctx context.Context, poolID int64, poolName string, lifetime time.Duration, graceful bool) {
+// SchedulePoolDrain records drain requests so tests can assert the delete-path
+// drain mode pass-through of DeletePool (RUN-127, docs/25 §4.2).
+func (m *mockStatsProvider) SchedulePoolDrain(poolID int64, poolName string, lifetime time.Duration, graceful bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.drains = append(m.drains, drainCall{poolID: poolID, poolName: poolName, lifetime: lifetime, graceful: graceful})
@@ -250,10 +249,10 @@ func TestPoolServiceCRUDAndValidation(t *testing.T) {
 		t.Errorf("stats not populated properly: active=%d, idle=%d", p0.ActiveRunners, p0.IdleRunners)
 	}
 
-	// Verify reload was triggered and audit log was recorded
+	// Verify a reconcile was scheduled and audit log was recorded
 	stats.mu.Lock()
-	if stats.reloadsCount != 1 {
-		t.Errorf("expected 1 reload, got: %d", stats.reloadsCount)
+	if stats.reconciles != 1 {
+		t.Errorf("expected 1 scheduled reconcile, got: %d", stats.reconciles)
 	}
 	stats.mu.Unlock()
 
@@ -317,7 +316,7 @@ func TestPoolServiceCRUDAndValidation(t *testing.T) {
 		t.Errorf("ListPools stats mismatch: %+v", listRes.Msg.Pools[0])
 	}
 
-	// 5. UpdatePool updates properties and triggers reload
+	// 5. UpdatePool updates properties and schedules their application
 	updateReq := connect.NewRequest(&supervisorv1.UpdatePoolRequest{
 		Pool: &supervisorv1.Pool{
 			Id:                       createdPool.Id,
@@ -346,17 +345,17 @@ func TestPoolServiceCRUDAndValidation(t *testing.T) {
 	}
 
 	// A spawn-identity edit schedules a background recycle, whose pass ends
-	// with the reconcile — the RPC itself does not reload (docs/22 §5.5).
+	// with the reconcile — the RPC itself asks for none (docs/22 §5.5).
 	stats.mu.Lock()
-	if stats.reloadsCount != 1 {
-		t.Errorf("expected 1 reload, got: %d", stats.reloadsCount)
+	if stats.reconciles != 1 {
+		t.Errorf("expected 1 scheduled reconcile, got: %d", stats.reconciles)
 	}
 	stats.mu.Unlock()
 	if got := stats.recycledCount(createdPool.Id); got != 1 {
 		t.Errorf("expected 1 scheduled recycle, got: %d", got)
 	}
 
-	// 6. DeletePool removes the pool and triggers reload
+	// 6. DeletePool removes the pool and schedules its drain
 	deleteReq := connect.NewRequest(&supervisorv1.DeletePoolRequest{
 		Id: createdPool.Id,
 	})
@@ -370,8 +369,10 @@ func TestPoolServiceCRUDAndValidation(t *testing.T) {
 	}
 
 	stats.mu.Lock()
-	if stats.reloadsCount != 2 {
-		t.Errorf("expected 2 reloads, got: %d", stats.reloadsCount)
+	// The scheduled drain ends with the reconcile, so the RPC asks for none.
+	if stats.reconciles != 1 || len(stats.drains) != 1 {
+		t.Errorf("expected the delete to schedule one drain and no reconcile, got %d drains and %d reconciles in total",
+			len(stats.drains), stats.reconciles)
 	}
 	stats.mu.Unlock()
 
@@ -1252,7 +1253,7 @@ func TestPoolServiceUpdatePoolEditSemantics(t *testing.T) {
 
 	// 2. Spawn-identity edit (labels): schedules an idle recycle.
 	stats.mu.Lock()
-	reloadsBeforeIdentity := stats.reloadsCount
+	reconcilesBeforeIdentity := stats.reconciles
 	stats.mu.Unlock()
 	identity := editPoolPayload(poolID, profile.ID, "edit-pool")
 	identity.Labels = []string{"self-hosted", "gpu"}
@@ -1263,13 +1264,13 @@ func TestPoolServiceUpdatePoolEditSemantics(t *testing.T) {
 		t.Errorf("spawn-identity edit must recycle idle runners once, got %d recycles", got)
 	}
 	// The scheduled recycle pass ends with the reconcile, so the RPC itself
-	// must not Reload — that would queue it behind the recycle (docs/22 §5.5).
+	// asks for none of its own (docs/22 §5.5).
 	stats.mu.Lock()
-	reloadsAfterIdentity := stats.reloadsCount
+	reconcilesAfterIdentity := stats.reconciles
 	stats.mu.Unlock()
-	if reloadsAfterIdentity != reloadsBeforeIdentity {
-		t.Errorf("spawn-identity edit must leave the reload to the recycle pass, reloads %d -> %d",
-			reloadsBeforeIdentity, reloadsAfterIdentity)
+	if reconcilesAfterIdentity != reconcilesBeforeIdentity {
+		t.Errorf("spawn-identity edit must leave the reconcile to the recycle pass, scheduled %d -> %d",
+			reconcilesBeforeIdentity, reconcilesAfterIdentity)
 	}
 
 	// 3. Provider is immutable.
