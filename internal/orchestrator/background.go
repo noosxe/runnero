@@ -11,7 +11,7 @@ import (
 // calls the engine and the provider, which a response must not; removing a
 // container also changes host network links, which the embedded tsnet node
 // reacts to mid-response. It runs on the controller's lifecycle, never the
-// request's, and shutdown cancels and waits for it (stopBackground).
+// request's, and shutdown waits for it (stopBackground).
 
 var (
 	_ server.PoolStatsProvider = (*PoolController)(nil)
@@ -21,8 +21,8 @@ var (
 // ScheduleReconcile asks for a reconcile in the background and returns at
 // once. It has a worker of its own rather than a turn in the control loop,
 // which pauses while lifetime stops are in flight although the provisioning
-// lock is free then. Requests coalesce: however many arrive while a reconcile
-// runs, exactly one more follows it.
+// lock is free then. Requests coalesce: however many arrive while a reconcile runs,
+// exactly one more follows it.
 func (c *PoolController) ScheduleReconcile() {
 	c.bgMu.Lock()
 	defer c.bgMu.Unlock()
@@ -72,7 +72,8 @@ func (c *PoolController) reconcilePending() bool {
 func (c *PoolController) SchedulePoolDrain(poolID int64, poolName string, lifetime time.Duration, graceful bool) {
 	c.bgMu.Lock()
 	defer c.bgMu.Unlock()
-	if c.bgCtx.Err() != nil {
+	// Accepted after the signal too, while the last requests are answered.
+	if c.bgClosed {
 		c.logger.Warn("pool drain not scheduled: controller is shutting down, the next start drains the pool gracefully",
 			"pool", poolName, "pool_id", poolID)
 		return
@@ -99,7 +100,7 @@ func (c *PoolController) runPoolDrain(poolID int64, poolName string, lifetime ti
 	delete(c.drainingPools, poolID)
 	c.drainMu.Unlock()
 
-	c.DrainPool(c.bgCtx, poolID, poolName, lifetime, graceful)
+	c.DrainPool(c.drainCtx, poolID, poolName, lifetime, graceful)
 	c.drainLateRunners(poolID, seen, graceful)
 
 	c.drainMu.Lock()
@@ -119,20 +120,23 @@ func (c *PoolController) drainLateRunners(poolID int64, seen map[string]bool, gr
 	if c.reconciler == nil || c.engine == nil {
 		return
 	}
+	if c.drainCtx.Err() != nil {
+		return
+	}
 	// The lock holder may still be spawning: wait for it.
 	c.provisionMu.Lock()
 	tracked := c.reconciler.TrackedPoolRunners(poolID)
 	c.provisionMu.Unlock()
 
 	for _, r := range tracked {
-		if c.bgCtx.Err() != nil {
+		if c.drainCtx.Err() != nil {
 			return
 		}
 		if seen[r.ID] || r.State != "running" || (graceful && r.IsBusy) {
 			continue
 		}
-		deregErr := c.deregisterRunner(c.bgCtx, r)
-		_, _ = c.terminateAndRecord(c.bgCtx, removalOpts{
+		deregErr := c.deregisterRunner(c.drainCtx, r)
+		_, _ = c.terminateAndRecord(c.drainCtx, removalOpts{
 			poolID: poolID, r: r, reason: RemovalReasonPoolDrain, deregErr: deregErr, untrack: true,
 		})
 	}

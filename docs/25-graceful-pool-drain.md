@@ -49,6 +49,7 @@ Today the server→controller boundary is implicit: the server only deletes the 
 
 - New narrow interface on the controller (mirroring the `IdleRecycler` pattern from docs/22), discovered by interface assertion on `statsProvider`: `PoolDrainer { SchedulePoolDrain(poolID int64, poolName string, lifetime time.Duration, graceful bool) }`. `DeletePool` calls it as soon as the row delete commits — passing the pool's name and lifetime switch, which only the RPC path still knows — and the reconciler's removed-pool detection remains as the fallback for restarts and out-of-band deletes (see §4.5 — it degrades to graceful with the default backstop).
 - **The drain runs in the background** (docs/22 §5.5), so `DeletePool` answers without waiting for any container work. It runs on the controller's lifecycle and ends with a reconcile, which puts the freed capacity to use.
+  - The shutdown signal does not cancel it. A drain shutdown (docs/03 §7) finishes it before its own teardown, so a hard delete still stops its busy runners; a delete answered after the signal, while the HTTP server is closing, is drained too. A detach shutdown cancels it and leaves what was not stopped, still tracked, to the next start (§4.5).
   - Until it has finished, the removed-pool fallback leaves the pool alone. Otherwise a reconcile could drain it first, with the default backstop instead of the pool's lifetime, or gracefully where a hard drain was asked for.
   - A reconcile that read the pools before the delete may still be spawning for this one. The drain therefore waits for the provisioning lock once and removes any runner that appeared meanwhile, except a busy one in graceful mode.
 - **Hard mode (default, unchanged)**: current `drainPool` behavior verbatim — deregister/terminate/untrack every running runner, purge queue, drop diagnostics.
@@ -75,7 +76,7 @@ Ungraceful deaths (OOM, `docker kill`, host reboot) need no new handling: the co
 
 The draining set is in-memory and intentionally **not** persisted. If the supervisor restarts mid-drain, the boot audit adopts the dead pool's containers under their label pool ID (§2), removed-pool detection fires, and the design changes the fallback semantics: **removed-pool detection always drains gracefully** (idle → terminate now; busy → let finish, subject to §4.4 backstop). Consequences:
 
-- Explicit user-chosen hard drains only apply within the live session; a restart — also one that cuts a background drain short, or a delete arriving while the supervisor is already shutting down — degrades leftovers to graceful. Accepted: after a restart the user's "now" intent is unrecoverable, and graceful is the conservative choice for mid-job work.
+- Explicit user-chosen hard drains only apply within the live session; a restart — also a detach shutdown that cuts a background drain short, or a drain shutdown that runs out of its budget first — degrades leftovers to graceful. Accepted: after a restart the user's "now" intent is unrecoverable, and graceful is the conservative choice for mid-job work.
 - Deletes performed out-of-band (SQL) — unreachable by the RPC — also converge gracefully instead of killing busy jobs. Strictly better than today.
 
 ### 4.6 Registration cleanup without pool credentials

@@ -240,8 +240,9 @@ is carried through and audited even if the caller goes away meanwhile.)
 - Requests coalesce. Any number made while a scheduled reconcile runs cause
   exactly one more after it, so a change committed after a cycle read the
   pools is never missed and rapid edits cannot pile up work.
-- Shutdown cancels the worker and waits for it; a cancelled cycle does
-  nothing, and later requests are dropped. The next boot converges.
+- The shutdown signal cancels the worker, and shutdown waits for it; a
+  cancelled cycle does nothing, and later requests are dropped. The next boot
+  converges. Pool drains outlive the signal (docs/25 §4.2).
 - Failures are logged by the controller and show in the pool diagnostics. A
   pool no reconcile has reached yet, such as a new one, reports
   `provisioning` / "Waiting for reconcile" while a scheduled one is due.
@@ -416,7 +417,10 @@ in edit mode:
   before the pass completes and publishes progress in the pool intent;
   passes of one pool are serialized and mid-pass edits coalesce into a
   rerun; failures and deadlines do not wedge the worker; shutdown cancels an
-  in-flight pass and drops later requests.
+  in-flight pass and drops later requests. Shutting down with a pool drain or
+  a stop in flight (`background_shutdown_test.go`): a drain shutdown leaves no
+  container of a deleted pool running, a detach shutdown leaves the rest
+  running and tracked, and a cut-off stop is not recorded.
 - **Frontend (Vitest):** edit modal prefills all steps from `pool`; auth
   selector family-locked; review step shows diff; spawn-identity change shows
   recycle banner; rename shows rename banner; submit sends full Pool with id;
