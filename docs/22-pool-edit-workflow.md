@@ -423,8 +423,9 @@ in edit mode:
   a stop in flight (`background_shutdown_test.go`): a drain shutdown leaves no
   container of a deleted pool running, a detach shutdown leaves the rest
   running and tracked, and a cut-off stop is not recorded. With an engine that
-  hangs on a stop (`drain_hang_test.go`), the drain moves on and retries, and a
-  drain shutdown still stops every other runner.
+  hangs on a stop (`drain_hang_test.go`, `drain_stops_test.go`), the drain's
+  other stops go on, a hard delete tries the runner again and a graceful one
+  leaves it, and a drain shutdown still stops every busy runner it can.
 - **Frontend (Vitest):** edit modal prefills all steps from `pool`; auth
   selector family-locked; review step shows diff; spawn-identity change shows
   recycle banner; rename shows rename banner; submit sends full Pool with id;

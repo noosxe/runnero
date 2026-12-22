@@ -94,3 +94,10 @@ func (c *PoolController) IsStoppingForTest(containerID string) bool { return c.i
 
 // SetRemovalTimeoutForTest shortens the bound on one runner removal.
 func (c *PoolController) SetRemovalTimeoutForTest(d time.Duration) { c.removalTimeout = d }
+
+// UnstoppedForTest counts the runners noted as not stopped by a hard delete.
+func (c *PoolController) UnstoppedForTest() int {
+	c.drainMu.Lock()
+	defer c.drainMu.Unlock()
+	return len(c.unstopped)
+}

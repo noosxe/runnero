@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -128,8 +129,8 @@ func (c *PoolController) finishDrain(poolID int64) {
 	}
 }
 
-// retryDrain schedules another try on the runners a deleted pool's drain could
-// not stop, and reports whether there are any: until they are gone, the
+// retryDrain schedules another try on the runners a deleted pool's hard drain
+// could not stop, and reports whether there are any: until they are gone, the
 // reconcile has nothing else to do for the pool. The caller holds the
 // provisioning lock; the stops run without it.
 func (c *PoolController) retryDrain(poolID int64) bool {
@@ -139,14 +140,13 @@ func (c *PoolController) retryDrain(poolID int64) bool {
 	c.drainMu.Lock()
 	defer c.drainMu.Unlock()
 
-	var retries []func()
+	var targets []RunnerStatus
 	for _, r := range tracked {
-		evenBusy, failed := c.unstopped[poolID][r.ID]
-		if failed && (evenBusy || !r.IsBusy) {
-			retries = append(retries, func() { c.drainRunner(c.drainCtx, poolID, r, evenBusy) })
+		if c.unstopped[r.ID] {
+			targets = append(targets, r)
 		}
 	}
-	if len(retries) == 0 {
+	if len(targets) == 0 {
 		return false
 	}
 	if c.bgClosed {
@@ -157,9 +157,9 @@ func (c *PoolController) retryDrain(poolID int64) bool {
 	go func() {
 		defer c.bgWG.Done()
 		var wg sync.WaitGroup
-		for _, retry := range retries {
-			wg.Go(retry)
-		}
+		stopRunners(&wg, newIdleStopSlots(), targets, func(r RunnerStatus) {
+			c.drainRunner(c.drainCtx, poolID, r, false)
+		})
 		wg.Wait()
 		c.finishDrain(poolID)
 	}()
@@ -181,12 +181,14 @@ func (c *PoolController) drainLateRunners(poolID int64, seen map[string]bool, gr
 	tracked := c.reconciler.TrackedPoolRunners(poolID)
 	c.provisionMu.Unlock()
 
-	for _, r := range tracked {
-		if seen[r.ID] || r.State != "running" || (graceful && r.IsBusy) {
-			continue
-		}
-		c.drainRunner(c.drainCtx, poolID, r, !graceful)
-	}
+	tracked = slices.DeleteFunc(tracked, func(r RunnerStatus) bool {
+		return seen[r.ID] || r.State != "running" || (graceful && r.IsBusy)
+	})
+	var wg sync.WaitGroup
+	stopRunners(&wg, newIdleStopSlots(), tracked, func(r RunnerStatus) {
+		c.drainRunner(c.drainCtx, poolID, r, graceful)
+	})
+	wg.Wait()
 }
 
 // drainScheduled reports whether a deleted pool's own drain has yet to finish.

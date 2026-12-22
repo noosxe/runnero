@@ -236,8 +236,8 @@ Both scaling paths converge into the same Target Pool Replenisher and Quota Satu
 
 Deleting a pool removes its row and tears down its runners. `DeletePool` carries an optional `drain_graceful` flag (wire default `false`, preserving the original hard-terminate behavior); the mode is recorded in the `pool.delete` audit metadata. The RPC path passes the flag — plus the deleted pool's `max_runner_lifetime_seconds` — to the controller's `SchedulePoolDrain`, so the choice applies at once rather than waiting for the reconcile tick. The drain runs in the background: the RPC answers as soon as the row is deleted (docs/22 §5.5, docs/25 §4.2).
 
-- **Hard drain (`drain_graceful=false`)**: every running runner is deregistered, terminated, and untracked. Busy runners are stopped in parallel, so the delete waits for one job cancellation, not one per runner (RUN-319).
-- **Graceful drain (`drain_graceful=true`)**: idle runners are removed immediately; **busy runners are left untouched**. When the job finishes, the `--ephemeral` runner exits, the container exits, and the generic audit reap path (Section 3) cleans it up — container exit is the completion signal, so no busy-state plumbing is needed for the deleted pool (both webhook matching and busy-sync are pool-row-bound). Job-history rows of a deleted pool are cascade-deleted with the pool row, so post-delete closes are benign no-ops.
+- **Hard drain (`drain_graceful=false`)**: every running runner is deregistered, terminated, and untracked. Busy runners are stopped in parallel, so the drain takes one job cancellation, not one per runner (RUN-319).
+- **Graceful drain (`drain_graceful=true`)**: idle runners are removed immediately; **busy runners are left untouched**. When the job finishes, the `--ephemeral` runner exits, the container exits, and the generic audit reap path (Section 3) cleans it up — container exit is the completion signal, so no busy-state plumbing is needed for the deleted pool (both webhook matching and busy-sync are pool-row-bound). Job-history rows of a deleted pool are cascade-deleted with the pool row, so post-delete closes are benign no-ops. An idle runner whose stop hangs is not tried again but counted as busy, as it may take a job (docs/25 §4.2).
 - **Registration cleanup without pool credentials**: the supervisor makes no provider calls for drained runners; the ephemeral runner self-deregisters at exit, and the ghost sweep (docs/20) backstops anything that died ungracefully.
 - **Lifetime backstop (docs/25 §4.4)**: draining pools are tracked in an in-memory draining set and checked every cycle by the hung-runner logic — a still-running drained busy runner is force-terminated at the deleted pool's `max_runner_lifetime_seconds`, or at `DefaultDrainBackstop` (6h) when the pool set none. The entry retires once the pool's last container is gone.
 - **Restart / out-of-band deletes (docs/25 §4.5)**: the reconciler's removed-pool detection always drains **gracefully** — supervisor restarts mid-drain and manual row deletes converge to the safe path (idle terminated now, busy spared under the backstop) without durable drain bookkeeping. An explicit hard drain via the RPC supersedes any in-flight graceful drain.
@@ -396,12 +396,14 @@ finish, so a hard delete stops its busy runners instead of waiting for their
 jobs. The idle runners of other pools are stopped meanwhile. The wait lasts at
 most `shutdown_timeout_seconds`, and ends early enough to leave the last 30s of
 the daemon's shutdown budget, the time one runner stop may take, for what
-follows. A drain still running then is cancelled, and the shutdown stops its
-remaining runners itself: the idle ones, and after a hard delete the busy ones
-too. No runner stop holds up the rest of the shutdown, so one the engine hangs
-on leaves only its own runner behind, tracked, for the next start. The time
-spent waiting counts against `shutdown_timeout_seconds`, so it does not extend
-the budget.
+follows. A drain still running then is cancelled, and the shutdown stops what
+is left itself: idle runners, and after a hard delete the busy ones too, all at
+once. No runner stop is waited for before the next step, so one the engine hangs
+on delays no busy runner's stop. Its runner stays tracked for the next start,
+and the shutdown reports that it ran out of time. Idle stops run eight at a
+time, so eight hanging at once hold back the other idle ones. The time spent
+waiting counts against `shutdown_timeout_seconds`, so it does not extend the
+budget.
 
 The signal cancels the other background work. A stop it cuts off leaves its
 runner tracked, and the drain shutdown stops it like any other.
