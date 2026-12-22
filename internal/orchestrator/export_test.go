@@ -69,3 +69,10 @@ func (c *PoolController) SetDeregisterBudgetForTest(d time.Duration) { c.deregis
 
 // WaitForRecyclesForTest blocks until every scheduled idle recycle has finished.
 func (c *PoolController) WaitForRecyclesForTest() { c.recycleWG.Wait() }
+
+// AgeHeartbeatForTest moves the control loop's last heartbeat back by d.
+func (c *PoolController) AgeHeartbeatForTest(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastHeartbeat = time.Now().Add(-d)
+}

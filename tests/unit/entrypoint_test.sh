@@ -654,7 +654,8 @@ MOCK
 #!/usr/bin/env bash
 duration="${JOB_DURATION}"
 stop() {
-	trap '' SIGINT SIGTERM
+	# Like the real run.sh, drop the trap: a repeated signal would kill it.
+	trap - SIGINT SIGTERM
 	if [ "${duration}" = "never" ]; then
 		while :; do sleep 0.1; done
 	fi
