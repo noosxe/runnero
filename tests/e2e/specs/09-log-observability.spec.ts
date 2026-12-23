@@ -24,9 +24,10 @@ test.describe("Flow 09: Log Observability", () => {
     const followToggle = page.getByTestId("logs-follow-toggle");
     await expect(followToggle).toBeVisible();
 
-    // Supervisor boot log content renders in the terminal.
+    // Supervisor boot log content renders in the terminal. The replay is the
+    // file's tail, so match any record's level tag rather than the header line.
     await expect(page.getByText("Supervisor Boot Log").first()).toBeVisible();
-    await expect(page.getByText("[stdout]").first()).toBeVisible();
+    await expect(page.getByText(/\[(DEBUG|INFO|WARN)\]/).first()).toBeVisible();
 
     // Follow connects live against the running supervisor.
     await followToggle.click();
