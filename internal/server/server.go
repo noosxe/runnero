@@ -383,6 +383,7 @@ func (s *Server) Start() error {
 func (s *Server) Shutdown(ctx context.Context) error {
 	// From here on, streams that end are ending with the server.
 	s.rpcLog.stopping.Store(true)
+	defer s.rpcLog.reportSuppressed(true)
 	if err := s.http.Shutdown(ctx); err != nil {
 		return err
 	}

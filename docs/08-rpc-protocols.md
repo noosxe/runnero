@@ -672,21 +672,32 @@ The supervisor writes one log record for every ConnectRPC request (any path unde
 | `write_failed` | Warn | Writing or flushing the response failed. `code` says what the handler returned. |
 | `client_gone` | Warn | A unary call whose client left before the response was complete. With `code=ok` the action **was performed**, but the browser never saw the answer. |
 | `slow` | Warn | A successful unary call that took 5 seconds or more. Streams are never slow. |
-| `client_closed` | Debug | A stream the client ended (tab closed, navigation, lost connection). |
+| `client_closed` | Debug | A stream the client ended (tab closed, navigation, lost or timed-out connection). |
 | `server_shutdown` | Debug | A stream that ended while the supervisor was shutting down. |
 | `aborted` | Warn | The handler panicked; `net/http` reports the panic separately. |
 
 One refusal is routine and stays at Debug: `AuthService/GetSession` without a session cookie, which is how the web UI asks whether it is signed in. A `GetSession` that sends a cookie the server rejects is a Warn like any other.
 
-A stream that ends with an error of its own, or fails to write for a reason other than the client leaving, is a Warn (`error`, `write_failed`). A stream is logged once, when it ends.
+A stream that ends with an error of its own, or fails to write for a reason other than a lost connection (`write_error` `deadline` or `other`), is a Warn (`error`, `write_failed`). A stream is logged once, when it ends.
 
 ### Rate limit
 
-Anyone who can reach a listener can cause warnings without signing in, so warnings for calls **without a validated session** are limited to 10 per minute on each listener. The first one over the limit logs a notice, the rest are logged at Debug, and the count is reported (`suppressed unauthenticated rpc warnings`) with the next such warning after the minute ends. Calls with a valid session are never limited. A burst from someone else can therefore hide the detail of a failed sign-in; turn on Debug to see it.
+Anyone who can reach a listener can cause warnings without signing in, so warnings for calls **without a validated session** are limited to 10 per minute. Each listener has two such allowances:
+
+- `sign_in`: `AuthService/Login` and `AuthService/FinishPasskeyLogin` attempts that reach the sign-in logic. Nothing else can use it up, so junk requests do not hide a failed sign-in. A request to those procedures refused earlier (cross-origin, wrong content type, malformed message) does not count here.
+- `general`: everything else without a validated session.
+
+The first warning over a limit logs a notice, and the rest are logged at Debug and counted. The count is reported (`suppressed unauthenticated rpc warnings`, with `allowance`) by the first RPC call of any kind after the minute ends, or at shutdown.
+
+Only a call whose session the server actually checked is exempt. A signed-in user's call that is refused before that check (cross-origin, wrong content type, malformed message) is limited like any other.
 
 ### What is never logged
 
 Bodies, headers, cookies, query strings, client addresses, error messages (they can carry provider responses, URLs or input) and unrecognized paths. The `code` is the only description of a failure.
+
+### Response framing
+
+To see a failed write the supervisor flushes each response itself. It holds back as much of a non-stream response as `net/http` would have buffered (2048 bytes on HTTP/1.x, 4096 on HTTP/2) and sets `Content-Length` when the response ends within that, so clients and proxies receive the same framing as without the log.
 
 ### What the server cannot detect
 
@@ -702,7 +713,7 @@ Search the supervisor log (container or service output, or **Logs → Supervisor
 - **A Warn with `outcome=error`:** the server refused or failed the call; `code` says which way. Other records around it may give the cause.
 - **`client_gone` or `write_failed`:** the response did not get out. Check the state in the UI before repeating the action when `code=ok`.
 - **`slow`:** the call succeeded, but the browser or a proxy may have given up first.
-- **Nothing:** successful calls are Debug, so either the call succeeded as far as the server can tell, or it never arrived. To tell the two apart, set `SUPERVISOR_LOG_LEVEL=debug` (or `--log-level debug`), restart the supervisor and repeat the action: every call is then logged.
+- **Nothing:** successful calls are Debug, so either the call succeeded as far as the server can tell, or it never arrived. To tell the two apart, set `SUPERVISOR_LOG_LEVEL=debug` (or `--log-level debug`), restart the supervisor and repeat the action: every call is then logged. That adds a line per call, so **Logs → Supervisor**, which replays the last 500 records, then reaches less far back; search the full log output instead.
 
 ## Reverse Proxy & Streaming Considerations
 
