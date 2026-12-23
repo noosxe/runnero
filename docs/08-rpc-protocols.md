@@ -684,10 +684,10 @@ A stream that ends with an error of its own, or fails to write for a reason othe
 
 Anyone who can reach a listener can cause warnings without signing in, so warnings for calls **without a validated session** are limited to 10 per minute. Each listener has two such allowances:
 
-- `sign_in`: `AuthService/Login` and `AuthService/FinishPasskeyLogin` attempts that reach the sign-in logic. Nothing else can use it up, so junk requests do not hide a failed sign-in. A request to those procedures refused earlier (cross-origin, wrong content type, malformed message) does not count here.
+- `sign_in`: real sign-in attempts, meaning an `AuthService/Login` with a username and password (including one refused by the lockout) or an `AuthService/FinishPasskeyLogin` with a readable passkey assertion. Other requests, including ones to those two procedures, cannot use it up: a request refused before that point (cross-origin, wrong content type, malformed or incomplete message, unreadable assertion) is counted under `general`, so junk does not hide a failed sign-in. Someone who sends well-formed wrong credentials does use it up, and each of those is also in the audit log.
 - `general`: everything else without a validated session.
 
-The first warning over a limit logs a notice, and the rest are logged at Debug and counted. The count is reported (`suppressed unauthenticated rpc warnings`, with `allowance`) by the first RPC call of any kind after the minute ends, or at shutdown.
+The first warning over a limit logs a notice, and the rest are logged at Debug and counted. The count is reported (`suppressed unauthenticated rpc warnings`, with `allowance`) by the first RPC call of any kind after the minute ends, or at shutdown once both listeners have stopped.
 
 Only a call whose session the server actually checked is exempt. A signed-in user's call that is refused before that check (cross-origin, wrong content type, malformed message) is limited like any other.
 

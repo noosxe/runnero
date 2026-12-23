@@ -114,6 +114,9 @@ type rpcCall struct {
 	// a failed send, as opposed to a failure of its own.
 	cancelled     bool
 	authenticated bool
+	// signInAttempt is set by the sign-in handlers once a request is a real
+	// attempt, which picks the allowance its warnings are counted against.
+	signInAttempt bool
 	// sessionProbe marks GetSession without a session cookie: the web UI
 	// asking whether it is signed in, where "no" is an ordinary answer.
 	sessionProbe bool
@@ -131,6 +134,15 @@ func rpcCallFrom(ctx context.Context) *rpcCall {
 func markRPCAuthenticated(ctx context.Context) {
 	if call := rpcCallFrom(ctx); call != nil {
 		call.authenticated = true
+	}
+}
+
+// markRPCSignInAttempt records that the call carries credentials the server
+// is about to check. Requests refused before that point, by middleware,
+// validation or the handler itself, must not use up the sign-in allowance.
+func markRPCSignInAttempt(ctx context.Context) {
+	if call := rpcCallFrom(ctx); call != nil {
+		call.signInAttempt = true
 	}
 }
 
@@ -254,9 +266,7 @@ func (l *rpcLog) emit(limits *listenerLimits, listener string, call *rpcCall, le
 	// Anyone who reaches the listener can cause these, so they are rationed.
 	if level >= slog.LevelWarn && !call.authenticated {
 		limiter, allowance := &limits.general, allowanceGeneral
-		// Only an attempt that reached the sign-in logic counts as one: a
-		// request refused earlier, such as a cross-origin one, does not.
-		if call.handled && isSignInProcedure(call.procedure) {
+		if call.signInAttempt {
 			limiter, allowance = &limits.signIn, allowanceSignIn
 		}
 		allowed, first, ended := limiter.admit(l.now())
@@ -272,11 +282,6 @@ func (l *rpcLog) emit(limits *listenerLimits, listener string, call *rpcCall, le
 		}
 	}
 	l.logger.LogAttrs(context.Background(), level, "rpc call", attrs...)
-}
-
-func isSignInProcedure(procedure string) bool {
-	return procedure == supervisorv1connect.AuthServiceLoginProcedure ||
-		procedure == supervisorv1connect.AuthServiceFinishPasskeyLoginProcedure
 }
 
 // reportSuppressed logs the counts of refused warnings whose window has
