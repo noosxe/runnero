@@ -196,6 +196,7 @@ type Server struct {
 	cronScheduler    CronScheduler
 	renovateExecutor RenovateExecutor
 	imageUpdateSvc   *ImageUpdateService
+	rpcLog           *rpcLog
 }
 
 // New builds the server and its routes. Construction is infallible: routes
@@ -218,6 +219,7 @@ func New(opts Options) *Server {
 		webhookReceiver:  opts.WebhookReceiver,
 		cronScheduler:    opts.CronScheduler,
 		renovateExecutor: opts.RenovateExecutor,
+		rpcLog:           newRPCLog(),
 	}
 	if s.health == nil {
 		s.health = NewHealth()
@@ -332,7 +334,7 @@ func New(opts Options) *Server {
 
 	s.http = &http.Server{
 		Addr:    fmt.Sprintf(":%d", opts.Port),
-		Handler: e,
+		Handler: s.Handler(),
 	}
 	return s
 }
@@ -340,7 +342,9 @@ func New(opts Options) *Server {
 // ConnectHandlerOptions returns the standard Connect HandlerOptions enforcing binary transport
 // and (if configured) authentication interception on protected RPCs.
 func (s *Server) ConnectHandlerOptions() []connect.HandlerOption {
-	opts := BinaryConnectHandlerOptions()
+	// The call log's recorder comes first, so it is outermost and sees what
+	// every other interceptor returns (RUN-316).
+	opts := append([]connect.HandlerOption{connect.WithInterceptors(rpcRecorder{})}, BinaryConnectHandlerOptions()...)
 	if s.authDB != nil {
 		opts = append(opts, connect.WithInterceptors(NewAuthInterceptor(s.authDB, s.sessionCfg)))
 	}
@@ -354,9 +358,13 @@ func (s *Server) ConnectHandlerOptions() []connect.HandlerOption {
 // register their checks without holding a second reference.
 func (s *Server) Health() *Health { return s.health }
 
-// Handler exposes the routing http.Handler. Tests drive the endpoints
-// through it without binding a port.
-func (s *Server) Handler() http.Handler { return s.echo }
+// Handler exposes the direct listener's http.Handler. Tests drive the
+// endpoints through it without binding a port.
+func (s *Server) Handler() http.Handler { return s.rpcLog.handler(listenerDirect, s.echo) }
+
+// TailnetHandler is the handler for the Tailscale management listener: the
+// same routes as Handler, logged under their own listener name.
+func (s *Server) TailnetHandler() http.Handler { return s.rpcLog.handler(listenerTSNet, s.echo) }
 
 // Start binds the configured port and serves until Shutdown is called. It
 // blocks; callers run it in its own goroutine. A clean shutdown yields a
@@ -373,6 +381,8 @@ func (s *Server) Start() error {
 // window; after it expires Shutdown returns ctx.Err() and the caller
 // decides whether to force-quit.
 func (s *Server) Shutdown(ctx context.Context) error {
+	// From here on, streams that end are ending with the server.
+	s.rpcLog.stopping.Store(true)
 	if err := s.http.Shutdown(ctx); err != nil {
 		return err
 	}

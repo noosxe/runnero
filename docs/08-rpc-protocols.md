@@ -645,6 +645,65 @@ message ListRemovalRecordsResponse {
 Removal records reuse the writer's schema (orchestrator.RemovalRecord,
 docs/28 §5.4); a round-trip test guards the projection against drift.
 
+## RPC call log (RUN-316)
+
+The supervisor writes one log record for every ConnectRPC request (any path under `/supervisor.v1.`) on its two management listeners, so that after a failed action in the web UI the log shows whether the request arrived, what it was, how long it took and how it ended. The public Funnel listener serves only webhooks and is not covered.
+
+### Fields
+
+```json
+{"level":"WARN","msg":"rpc call","module":"server","procedure":"/supervisor.v1.PoolService/DeletePool","listener":"tsnet","duration":"12.4s","outcome":"client_gone","code":"ok","status":200}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `procedure` | The procedure path, or `unknown` for a path that names none. |
+| `listener` | `direct` (the HTTP port, including through a reverse proxy) or `tsnet` (the embedded Tailscale listener). |
+| `duration` | From the arrival of the request's headers to the end of the response. |
+| `outcome` | How the call ended (table below). |
+| `code` | The Connect code, `ok` on success. Absent on `aborted`. |
+| `status` | The HTTP status. A stream reports its error inside a `200` response. |
+| `write_error` | Present when writing the response failed: `client_disconnected`, `deadline` or `other`. |
+
+| `outcome` | Level | Meaning |
+| --- | --- | --- |
+| `ok` | Debug | Success. |
+| `error` | Warn | The call ended with a non-OK code, including requests refused before the handler (authentication, origin, content type, malformed message, unknown procedure). |
+| `write_failed` | Warn | Writing or flushing the response failed. `code` says what the handler returned. |
+| `client_gone` | Warn | A unary call whose client left before the response was complete. With `code=ok` the action **was performed**, but the browser never saw the answer. |
+| `slow` | Warn | A successful unary call that took 5 seconds or more. Streams are never slow. |
+| `client_closed` | Debug | A stream the client ended (tab closed, navigation, lost connection). |
+| `server_shutdown` | Debug | A stream that ended while the supervisor was shutting down. |
+| `aborted` | Warn | The handler panicked; `net/http` reports the panic separately. |
+
+One refusal is routine and stays at Debug: `AuthService/GetSession` without a session cookie, which is how the web UI asks whether it is signed in. A `GetSession` that sends a cookie the server rejects is a Warn like any other.
+
+A stream that ends with an error of its own, or fails to write for a reason other than the client leaving, is a Warn (`error`, `write_failed`). A stream is logged once, when it ends.
+
+### Rate limit
+
+Anyone who can reach a listener can cause warnings without signing in, so warnings for calls **without a validated session** are limited to 10 per minute on each listener. The first one over the limit logs a notice, the rest are logged at Debug, and the count is reported (`suppressed unauthenticated rpc warnings`) with the next such warning after the minute ends. Calls with a valid session are never limited. A burst from someone else can therefore hide the detail of a failed sign-in; turn on Debug to see it.
+
+### What is never logged
+
+Bodies, headers, cookies, query strings, client addresses, error messages (they can carry provider responses, URLs or input) and unrecognized paths. The `code` is the only description of a failure.
+
+### What the server cannot detect
+
+- A write that succeeds has only reached the server's kernel or Tailscale buffer. It does not show that the browser received or processed the response: an `ok` call may still have been lost on the way.
+- A client that disappears without closing the connection (a sleeping device, a dropped network) is noticed late or not at all.
+- Behind a reverse proxy the supervisor sees only the connection to the proxy.
+- Requests that `net/http` or TLS refuse before a handler runs (broken HTTP, oversized headers, failed handshakes) produce no record.
+
+### Reading it after a failed action
+
+Search the supervisor log (container or service output, or **Logs → Supervisor** in the UI) for `rpc call` around the time of the failure.
+
+- **A Warn with `outcome=error`:** the server refused or failed the call; `code` says which way. Other records around it may give the cause.
+- **`client_gone` or `write_failed`:** the response did not get out. Check the state in the UI before repeating the action when `code=ok`.
+- **`slow`:** the call succeeded, but the browser or a proxy may have given up first.
+- **Nothing:** successful calls are Debug, so either the call succeeded as far as the server can tell, or it never arrived. To tell the two apart, set `SUPERVISOR_LOG_LEVEL=debug` (or `--log-level debug`), restart the supervisor and repeat the action: every call is then logged.
+
 ## Reverse Proxy & Streaming Considerations
 
 ConnectRPC server-streaming RPCs (`LogService.StreamRunnerLogs`, `LogService.StreamSupervisorLog`, `DashboardService.WatchDashboard`, `PoolService.WatchPools`, `PoolService.WatchRunners`) push chunks over long-lived HTTP/2 or chunked HTTP/1.1 connections.

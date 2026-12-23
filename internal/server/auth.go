@@ -397,6 +397,8 @@ func (a *AuthInterceptor) authenticate(ctx context.Context, header http.Header, 
 		return nil, "", err
 	}
 
+	markRPCAuthenticated(ctx)
+
 	userCtx := &UserContext{
 		UserID:    user.ID,
 		Username:  user.Username,
