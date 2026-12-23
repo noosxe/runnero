@@ -47,7 +47,7 @@ const (
 	slowRPCThreshold = 5 * time.Second
 
 	// Warnings about calls without a validated session are limited per
-	// listener to rpcWarnBurst records in each rpcWarnWindow.
+	// listener and allowance to rpcWarnBurst records in each rpcWarnWindow.
 	rpcWarnBurst  = 10
 	rpcWarnWindow = time.Minute
 
@@ -56,6 +56,11 @@ const (
 	// errorBodyCap bounds how much of an error response is kept to read
 	// its Connect code, which comes first in the body.
 	errorBodyCap = 128
+
+	// How much of a response net/http holds before it commits to a framing.
+	// A response that ends within it gets a Content-Length.
+	http1ResponseBuffer = 2048
+	http2ResponseBuffer = 4096
 )
 
 // Outcomes logged in the "outcome" field.
@@ -76,8 +81,21 @@ type rpcLog struct {
 	now      func() time.Time
 	stopping atomic.Bool
 
-	direct, tsnet warnLimiter
+	direct, tsnet listenerLimits
 }
+
+// listenerLimits rations one listener's unauthenticated warnings. Failed
+// sign-ins have an allowance of their own, so that other requests cannot
+// use it up.
+type listenerLimits struct {
+	general, signIn warnLimiter
+}
+
+// Allowance names logged in the "allowance" field.
+const (
+	allowanceGeneral = "general"
+	allowanceSignIn  = "sign_in"
+)
 
 func newRPCLog() *rpcLog {
 	return &rpcLog{logger: logger, now: time.Now}
@@ -119,9 +137,9 @@ func markRPCAuthenticated(ctx context.Context) {
 // handler wraps next, logging every ConnectRPC request that arrives on the
 // named listener. Other requests pass through untouched.
 func (l *rpcLog) handler(listener string, next http.Handler) http.Handler {
-	limiter := &l.direct
+	limits := &l.direct
 	if listener == listenerTSNet {
-		limiter = &l.tsnet
+		limits = &l.tsnet
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, rpcPathPrefix) {
@@ -129,7 +147,10 @@ func (l *rpcLog) handler(listener string, next http.Handler) http.Handler {
 			return
 		}
 		start := l.now()
-		writer := &rpcWriter{ResponseWriter: w}
+		writer := &rpcWriter{ResponseWriter: w, head: r.Method == http.MethodHead, limit: http1ResponseBuffer}
+		if r.ProtoMajor >= 2 {
+			writer.limit = http2ResponseBuffer
+		}
 		call := &rpcCall{writer: writer, procedure: unknownProcedure}
 		writer.call = call
 		// The path is client input: log it only when it names a procedure
@@ -145,7 +166,7 @@ func (l *rpcLog) handler(listener string, next http.Handler) http.Handler {
 		defer func() {
 			if !completed {
 				// The handler panicked; net/http reports the panic itself.
-				l.emit(limiter, listener, call, slog.LevelWarn, outcomeAborted, l.now().Sub(start), "")
+				l.emit(limits, listener, call, slog.LevelWarn, outcomeAborted, l.now().Sub(start), "")
 			}
 		}()
 		next.ServeHTTP(writer, r)
@@ -155,15 +176,15 @@ func (l *rpcLog) handler(listener string, next http.Handler) http.Handler {
 		// have the whole response, so a cancellation seen here means it left
 		// too early.
 		gone := r.Context().Err() != nil
-		// net/http buffers small responses and drops the error of the final
-		// flush, so flush here to see it.
+		// net/http drops the error of its final flush, so send the response
+		// and flush here to see it.
 		writer.finalFlush()
 
-		l.finish(limiter, listener, call, l.now().Sub(start), gone)
+		l.finish(limits, listener, call, l.now().Sub(start), gone)
 	})
 }
 
-func (l *rpcLog) finish(limiter *warnLimiter, listener string, call *rpcCall, duration time.Duration, gone bool) {
+func (l *rpcLog) finish(limits *listenerLimits, listener string, call *rpcCall, duration time.Duration, gone bool) {
 	writer := call.writer
 	code := call.code
 	if !call.handled || (code == 0 && writer.status >= http.StatusBadRequest) {
@@ -183,7 +204,9 @@ func (l *rpcLog) finish(limiter *warnLimiter, listener string, call *rpcCall, du
 		switch {
 		case l.stopping.Load():
 			outcome = outcomeShutdown
-		case writeError != "" && writeError != writeErrorDisconnected && (!gone || writeError == writeErrorDeadline):
+		// On HTTP/1.x any failed write also cancels the request, so "gone"
+		// does not excuse a write that failed for another reason.
+		case writeError != "" && writeError != writeErrorDisconnected:
 			level, outcome = slog.LevelWarn, outcomeWriteFailed
 		case code != 0 && (!left || !call.cancelled):
 			level, outcome = slog.LevelWarn, outcomeError
@@ -204,10 +227,10 @@ func (l *rpcLog) finish(limiter *warnLimiter, listener string, call *rpcCall, du
 		level = slog.LevelDebug
 	}
 
-	l.emit(limiter, listener, call, level, outcome, duration, writeError, slog.String("code", codeName(code)))
+	l.emit(limits, listener, call, level, outcome, duration, writeError, slog.String("code", codeName(code)))
 }
 
-func (l *rpcLog) emit(limiter *warnLimiter, listener string, call *rpcCall, level slog.Level, outcome string,
+func (l *rpcLog) emit(limits *listenerLimits, listener string, call *rpcCall, level slog.Level, outcome string,
 	duration time.Duration, writeError string, extra ...slog.Attr,
 ) {
 	attrs := []slog.Attr{
@@ -224,23 +247,61 @@ func (l *rpcLog) emit(limiter *warnLimiter, listener string, call *rpcCall, leve
 		attrs = append(attrs, slog.String("write_error", writeError))
 	}
 
+	// Counts left over from a window that has ended go out with the next
+	// call of any kind.
+	l.reportSuppressed(false)
+
 	// Anyone who reaches the listener can cause these, so they are rationed.
 	if level >= slog.LevelWarn && !call.authenticated {
-		allowed, first, suppressed := limiter.admit(l.now())
-		if suppressed > 0 {
-			l.logger.LogAttrs(context.Background(), slog.LevelWarn, "suppressed unauthenticated rpc warnings",
-				slog.String("listener", listener), slog.Uint64("count", suppressed))
+		limiter, allowance := &limits.general, allowanceGeneral
+		// Only an attempt that reached the sign-in logic counts as one: a
+		// request refused earlier, such as a cross-origin one, does not.
+		if call.handled && isSignInProcedure(call.procedure) {
+			limiter, allowance = &limits.signIn, allowanceSignIn
 		}
+		allowed, first, ended := limiter.admit(l.now())
+		l.logSuppressed(listener, allowance, ended)
 		if !allowed {
 			if first {
 				l.logger.LogAttrs(context.Background(), slog.LevelWarn,
 					"too many unauthenticated rpc warnings; further ones are logged at debug and counted",
-					slog.String("listener", listener), slog.String("interval", rpcWarnWindow.String()))
+					slog.String("listener", listener), slog.String("allowance", allowance),
+					slog.String("interval", rpcWarnWindow.String()))
 			}
 			level = slog.LevelDebug
 		}
 	}
 	l.logger.LogAttrs(context.Background(), level, "rpc call", attrs...)
+}
+
+func isSignInProcedure(procedure string) bool {
+	return procedure == supervisorv1connect.AuthServiceLoginProcedure ||
+		procedure == supervisorv1connect.AuthServiceFinishPasskeyLoginProcedure
+}
+
+// reportSuppressed logs the counts of refused warnings whose window has
+// ended, or all of them when all is set.
+func (l *rpcLog) reportSuppressed(all bool) {
+	now := l.now()
+	for _, entry := range []struct {
+		listener, allowance string
+		limiter             *warnLimiter
+	}{
+		{listenerDirect, allowanceGeneral, &l.direct.general},
+		{listenerDirect, allowanceSignIn, &l.direct.signIn},
+		{listenerTSNet, allowanceGeneral, &l.tsnet.general},
+		{listenerTSNet, allowanceSignIn, &l.tsnet.signIn},
+	} {
+		l.logSuppressed(entry.listener, entry.allowance, entry.limiter.take(now, all))
+	}
+}
+
+func (l *rpcLog) logSuppressed(listener, allowance string, count uint64) {
+	if count == 0 {
+		return
+	}
+	l.logger.LogAttrs(context.Background(), slog.LevelWarn, "suppressed unauthenticated rpc warnings",
+		slog.String("listener", listener), slog.String("allowance", allowance), slog.Uint64("count", count))
 }
 
 // warnLimiter admits rpcWarnBurst warnings per window and counts the rest.
@@ -249,24 +310,39 @@ type warnLimiter struct {
 	start      time.Time
 	admitted   int
 	suppressed uint64
+	noticed    bool
 }
 
 // admit reports whether the warning may be logged, whether it is the first
 // one refused in its window, and how many were refused in the window that
-// just ended.
+// just ended and have not been taken.
 func (w *warnLimiter) admit(now time.Time) (allowed, firstRefused bool, ended uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.start.IsZero() || now.Sub(w.start) >= rpcWarnWindow {
 		ended = w.suppressed
-		w.start, w.admitted, w.suppressed = now, 0, 0
+		w.start, w.admitted, w.suppressed, w.noticed = now, 0, 0, false
 	}
 	if w.admitted < rpcWarnBurst {
 		w.admitted++
 		return true, false, ended
 	}
 	w.suppressed++
-	return false, w.suppressed == 1, ended
+	firstRefused, w.noticed = !w.noticed, true
+	return false, firstRefused, ended
+}
+
+// take returns and clears the count of refused warnings, if their window has
+// ended or all is set.
+func (w *warnLimiter) take(now time.Time, all bool) uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !all && now.Sub(w.start) < rpcWarnWindow {
+		return 0
+	}
+	count := w.suppressed
+	w.suppressed = 0
+	return count
 }
 
 // Write failure classes. The error text is never logged: net errors carry
@@ -278,11 +354,14 @@ const (
 )
 
 func classifyWriteError(err error) string {
+	// A connection that vanished (a sleeping device) ends in one of the
+	// network errnos; a deadline is one this server set.
 	switch {
 	case errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
 		return writeErrorDeadline
 	case errors.Is(err, context.Canceled), errors.Is(err, net.ErrClosed),
-		errors.Is(err, syscall.EPIPE), errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.ECONNABORTED):
+		errors.Is(err, syscall.EPIPE), errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.ECONNABORTED),
+		errors.Is(err, syscall.ETIMEDOUT), errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH):
 		return writeErrorDisconnected
 	}
 	// net/http's HTTP/2 errors and the netstack behind tsnet have no
@@ -290,7 +369,8 @@ func classifyWriteError(err error) string {
 	text := err.Error()
 	for _, s := range []string{
 		"stream closed", "client disconnected", "broken pipe", "connection reset",
-		"connection was reset", "closed network connection", "endpoint is closed",
+		"closed network connection", "endpoint is closed", "connection aborted",
+		"operation aborted", "operation timed out", "no route to host", "network is unreachable",
 	} {
 		if strings.Contains(text, s) {
 			return writeErrorDisconnected
@@ -299,12 +379,23 @@ func classifyWriteError(err error) string {
 	return writeErrorOther
 }
 
-// rpcWriter observes a response. Unwrap keeps http.ResponseController
-// working; Flush and FlushError keep streaming working.
+// rpcWriter observes a response without changing how it is framed. Unwrap
+// keeps http.ResponseController working; Flush and FlushError keep streaming
+// working.
+//
+// Flushing after the handler is how a failed write is seen, but net/http
+// sends a Content-Length only for a response that was never flushed. So the
+// writer holds back up to limit bytes of a response that is not a stream,
+// and sets the length itself if the response ends within them. Streams, and
+// anything larger, pass straight through.
 type rpcWriter struct {
 	http.ResponseWriter
 	call      *rpcCall
+	head      bool
+	limit     int
 	status    int
+	committed bool // the header has been handed to the wrapped writer
+	held      []byte
 	err       error // first failed write or flush
 	errorBody []byte
 }
@@ -312,10 +403,39 @@ type rpcWriter struct {
 func (w *rpcWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *rpcWriter) WriteHeader(status int) {
-	if w.status == 0 && status >= http.StatusOK {
-		w.status = status
+	if status < http.StatusOK || w.committed {
+		w.ResponseWriter.WriteHeader(status)
+		return
 	}
-	w.ResponseWriter.WriteHeader(status)
+	if w.status == 0 {
+		w.status = status
+		if w.streaming() {
+			w.commit()
+		}
+	}
+}
+
+// streaming reports whether the response is a Connect or gRPC stream, which
+// connect-go flushes as it goes.
+func (w *rpcWriter) streaming() bool {
+	contentType := w.Header().Get("Content-Type")
+	return strings.HasPrefix(contentType, "application/connect+") || strings.HasPrefix(contentType, "application/grpc")
+}
+
+func (w *rpcWriter) commit() {
+	if w.committed {
+		return
+	}
+	w.committed = true
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	w.ResponseWriter.WriteHeader(w.status)
+	if len(w.held) > 0 {
+		_, err := w.ResponseWriter.Write(w.held)
+		w.fail(err)
+		w.held = nil
+	}
 }
 
 func (w *rpcWriter) Write(b []byte) (int, error) {
@@ -327,6 +447,13 @@ func (w *rpcWriter) Write(b []byte) (int, error) {
 	if (!w.call.handled || w.status >= http.StatusBadRequest) && len(w.errorBody) < errorBodyCap {
 		w.errorBody = append(w.errorBody, b[:min(len(b), errorBodyCap-len(w.errorBody))]...)
 	}
+	if !w.committed {
+		if !w.streaming() && len(w.held)+len(b) <= w.limit {
+			w.held = append(w.held, b...)
+			return len(b), nil
+		}
+		w.commit()
+	}
 	n, err := w.ResponseWriter.Write(b)
 	w.fail(err)
 	return n, err
@@ -334,6 +461,7 @@ func (w *rpcWriter) Write(b []byte) (int, error) {
 
 // FlushError is what http.ResponseController calls.
 func (w *rpcWriter) FlushError() error {
+	w.commit()
 	err := http.NewResponseController(w.ResponseWriter).Flush()
 	if !errors.Is(err, http.ErrNotSupported) {
 		w.fail(err)
@@ -343,11 +471,24 @@ func (w *rpcWriter) FlushError() error {
 
 func (w *rpcWriter) Flush() { _ = w.FlushError() }
 
+// finalFlush sends what is left once the handler has returned.
 func (w *rpcWriter) finalFlush() {
-	if w.status == 0 {
-		w.status = http.StatusOK
+	if !w.committed {
+		w.setContentLength()
 	}
 	_ = w.FlushError()
+}
+
+// setContentLength does what net/http does for a response that is complete
+// before its header goes out.
+func (w *rpcWriter) setContentLength() {
+	header := w.Header()
+	noBody := w.status == http.StatusNoContent || w.status == http.StatusNotModified
+	if noBody || (w.head && len(w.held) == 0) ||
+		header.Get("Content-Length") != "" || header.Get("Transfer-Encoding") != "" {
+		return
+	}
+	header.Set("Content-Length", strconv.Itoa(len(w.held)))
 }
 
 func (w *rpcWriter) fail(err error) {

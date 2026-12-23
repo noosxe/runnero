@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -216,6 +218,36 @@ func TestDaemonTailscaleEnabledServesBothListeners(t *testing.T) {
 	defer func() { _ = healthResp.Body.Close() }()
 	if healthResp.StatusCode != http.StatusOK {
 		t.Fatalf("tailnet GET /healthz = %d, want 200", healthResp.StatusCode)
+	}
+}
+
+// TestDaemonTailscaleCallsAreLoggedAsTSNet pins that the management listener
+// gets the handler which names it in the call log (RUN-316).
+func TestDaemonTailscaleCallsAreLoggedAsTSNet(t *testing.T) {
+	handlers := make(chan http.Handler, 1)
+	overrideStartTailscale(t, func(ctx context.Context, cfg tailscale.Config, h tailscale.Handlers, opts tailscale.Options) (*tailscale.Stack, error) {
+		handlers <- h.Tailnet
+		return fakeStartTailscale(ctx, cfg, h, opts)
+	})
+	t.Setenv("SUPERVISOR_TAILSCALE_AUTHKEY", "tskey-authority-0123456789abcdef")
+	_ = bootDaemonForTest(t)
+
+	// A call without a session is a warning, written to the boot log file
+	// before ServeHTTP returns.
+	req := httptest.NewRequest(http.MethodPost, "/supervisor.v1.PoolService/ListPools", nil)
+	req.Header.Set("Content-Type", "application/proto")
+	(<-handlers).ServeHTTP(httptest.NewRecorder(), req)
+
+	files, err := filepath.Glob(filepath.Join(os.Getenv("SUPERVISOR_DATA_DIR"), "logs", "supervisor", "*.ndjson"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("boot log files = %v (%v)", files, err)
+	}
+	log, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), `"listener":"tsnet"`) {
+		t.Errorf("no record with listener=tsnet:\n%s", log)
 	}
 }
 

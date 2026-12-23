@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/noosxe/runnero/internal/db"
 	supervisorv1 "github.com/noosxe/runnero/internal/pb/supervisor/v1"
@@ -34,6 +37,7 @@ type fakeRPCPools struct {
 	supervisorv1connect.UnimplementedPoolServiceHandler
 	list  func(context.Context) error
 	watch func(context.Context, *connect.ServerStream[supervisorv1.WatchPoolsResponse]) error
+	name  func() string
 }
 
 func (f *fakeRPCPools) ListPools(ctx context.Context, _ *connect.Request[supervisorv1.ListPoolsRequest]) (*connect.Response[supervisorv1.ListPoolsResponse], error) {
@@ -43,7 +47,11 @@ func (f *fakeRPCPools) ListPools(ctx context.Context, _ *connect.Request[supervi
 		}
 	}
 	// Not empty, so that the response takes a Write.
-	return connect.NewResponse(&supervisorv1.ListPoolsResponse{Pools: []*supervisorv1.Pool{{Name: "p"}}}), nil
+	name := "p"
+	if f.name != nil {
+		name = f.name()
+	}
+	return connect.NewResponse(&supervisorv1.ListPoolsResponse{Pools: []*supervisorv1.Pool{{Name: name}}}), nil
 }
 
 func (f *fakeRPCPools) WatchPools(ctx context.Context, _ *connect.Request[supervisorv1.WatchPoolsRequest], stream *connect.ServerStream[supervisorv1.WatchPoolsResponse]) error {
@@ -225,15 +233,56 @@ func TestRPCLogClientGoneBeforeResponse(t *testing.T) {
 	wantRecord(t, env.logs.next(t), map[string]any{"level": "WARN", "outcome": "client_gone", "code": "ok"})
 }
 
+// As on HTTP/1.x, where a failed connection write also cancels the request.
+func TestRPCLogStreamUnexplainedWriteFailure(t *testing.T) {
+	env := newRPCEnv(t)
+	env.pools.watch = func(_ context.Context, s *connect.ServerStream[supervisorv1.WatchPoolsResponse]) error {
+		return s.Send(&supervisorv1.WatchPoolsResponse{})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := rpcRequest(supervisorv1connect.PoolServiceWatchPoolsProcedure, "application/connect+proto", make([]byte, 5)).WithContext(ctx)
+	env.server.Handler().ServeHTTP(&brokenWriter{header: http.Header{}, writeErr: errors.New("boom"), onWrite: cancel}, req)
+
+	wantRecord(t, env.logs.next(t), map[string]any{"level": "WARN", "outcome": "write_failed", "write_error": "other"})
+}
+
+// The netstack behind tsnet reports failures as text alone.
+func TestClassifyWriteError(t *testing.T) {
+	for text, want := range map[string]string{
+		"connection reset by peer":     writeErrorDisconnected,
+		"endpoint is closed for send":  writeErrorDisconnected,
+		"connection aborted":           writeErrorDisconnected,
+		"operation aborted":            writeErrorDisconnected,
+		"operation timed out":          writeErrorDisconnected,
+		"no route to host":             writeErrorDisconnected,
+		"network is unreachable":       writeErrorDisconnected,
+		"no buffer space is available": writeErrorOther,
+		"endpoint is in invalid state": writeErrorOther,
+	} {
+		err := &net.OpError{Op: "write", Net: "tcp", Err: errors.New(text)}
+		if got := classifyWriteError(err); got != want {
+			t.Errorf("%q = %s, want %s", text, got, want)
+		}
+	}
+	if got := classifyWriteError(&net.OpError{Op: "write", Err: os.NewSyscallError("write", syscall.ETIMEDOUT)}); got != writeErrorDisconnected {
+		t.Errorf("ETIMEDOUT = %s", got)
+	}
+}
+
 // brokenWriter fails writes or flushes the way a lost connection does.
 type brokenWriter struct {
 	header             http.Header
 	writeErr, flushErr error
+	onWrite            func()
 }
 
 func (w *brokenWriter) Header() http.Header { return w.header }
 func (w *brokenWriter) WriteHeader(int)     {}
 func (w *brokenWriter) Write(b []byte) (int, error) {
+	if w.onWrite != nil {
+		w.onWrite()
+	}
 	if w.writeErr != nil {
 		return 0, w.writeErr
 	}
@@ -360,6 +409,35 @@ func TestRPCLogStreams(t *testing.T) {
 		_ = stream.Close()
 
 		wantRecord(t, env.logs.next(t), map[string]any{"level": "DEBUG", "outcome": "client_closed"})
+	})
+
+	t.Run("own error after the client left", func(t *testing.T) {
+		env := newRPCEnv(t)
+		env.pools.watch = func(ctx context.Context, s *connect.ServerStream[supervisorv1.WatchPoolsResponse]) error {
+			_ = sendThenWait(ctx, s)
+			return connect.NewError(connect.CodeInternal, errors.New("disk full"))
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		stream, err := env.client(t).WatchPools(ctx, authed(&supervisorv1.WatchPoolsRequest{}))
+		if err != nil || !stream.Receive() {
+			t.Fatal("no message", err)
+		}
+		cancel()
+		_ = stream.Close()
+
+		wantRecord(t, env.logs.next(t), map[string]any{"level": "WARN", "outcome": "error", "code": "internal"})
+	})
+
+	// The refusal is the news, not that nobody was there to read it: only the
+	// outermost interceptor knows this was a stream that was refused.
+	t.Run("refused, and the refusal cannot be written", func(t *testing.T) {
+		env := newRPCEnv(t)
+		req := rpcRequest(supervisorv1connect.PoolServiceWatchPoolsProcedure, "application/connect+proto", make([]byte, 5))
+		req.Header.Del("Cookie")
+		env.server.Handler().ServeHTTP(&brokenWriter{header: http.Header{}, writeErr: syscall.EPIPE}, req)
+
+		wantRecord(t, env.logs.next(t), map[string]any{"level": "WARN", "outcome": "error", "code": "unauthenticated"})
 	})
 
 	t.Run("error", func(t *testing.T) {
@@ -528,6 +606,75 @@ func TestRPCLogLimitsUnauthenticatedWarnings(t *testing.T) {
 	wantRecord(t, env.logs.next(t), map[string]any{"level": "WARN", "msg": "rpc call"})
 }
 
+func TestRPCLogSignInAllowance(t *testing.T) {
+	env := newRPCEnv(t)
+	handler := env.server.Handler()
+	body, err := proto.Marshal(&supervisorv1.LoginRequest{Username: "admin", Password: "wrong-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// login makes one attempt and returns the level of its record, along with
+	// any notices logged before it.
+	login := func(origin string) (string, []map[string]any) {
+		t.Helper()
+		req := rpcRequest(supervisorv1connect.AuthServiceLoginProcedure, "application/proto", body)
+		req.Header.Del("Cookie")
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+		var notices []map[string]any
+		for {
+			r := env.logs.next(t)
+			if r["msg"] == "rpc call" {
+				return fmt.Sprint(r["level"]), notices
+			}
+			notices = append(notices, r)
+		}
+	}
+
+	// Cross-origin requests to Login never reach the sign-in logic, so they
+	// use up the general allowance alone.
+	for range rpcWarnBurst + 5 {
+		login("https://elsewhere.example.com")
+	}
+	for i := range rpcWarnBurst {
+		if level, _ := login(""); level != "WARN" {
+			t.Fatalf("failed sign-in %d = %s, want WARN", i, level)
+		}
+	}
+	level, notices := login("")
+	if level != "DEBUG" || len(notices) != 1 {
+		t.Fatalf("sign-in over the limit = %s %v", level, notices)
+	}
+	wantRecord(t, notices[0], map[string]any{"allowance": "sign_in"})
+
+	// Both counts go out with the next call of any kind once their window
+	// has ended, even a successful one.
+	env.clock.Advance(rpcWarnWindow)
+	handler.ServeHTTP(httptest.NewRecorder(), rpcRequest(supervisorv1connect.PoolServiceListPoolsProcedure, "application/proto", nil))
+	wantRecord(t, env.logs.next(t), map[string]any{"msg": "suppressed unauthenticated rpc warnings", "allowance": "general", "count": 5})
+	wantRecord(t, env.logs.next(t), map[string]any{"msg": "suppressed unauthenticated rpc warnings", "allowance": "sign_in", "count": 1})
+	wantRecord(t, env.logs.next(t), map[string]any{"msg": "rpc call", "level": "DEBUG"})
+	env.logs.none(t)
+}
+
+func TestRPCLogShutdownReportsSuppressed(t *testing.T) {
+	env := newRPCEnv(t)
+	handler := env.server.TailnetHandler()
+	for range rpcWarnBurst + 3 {
+		handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, supervisorv1connect.PoolServiceListPoolsProcedure, nil))
+	}
+	for range rpcWarnBurst + 4 { // the calls and one notice
+		env.logs.next(t)
+	}
+	if err := env.server.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	wantRecord(t, env.logs.next(t), map[string]any{"listener": "tsnet", "allowance": "general", "count": 3})
+	env.logs.none(t)
+}
+
 func TestRPCLogSessionProbe(t *testing.T) {
 	env := newRPCEnv(t)
 	for _, tc := range []struct{ cookie, level string }{
@@ -556,4 +703,151 @@ func TestRPCLogPanicAndUntouchedRoutes(t *testing.T) {
 
 	env.server.Handler().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	env.logs.none(t)
+}
+
+// The wrapper flushes to see write failures, which must not change what the
+// client receives: compare each response with the unwrapped handler's.
+func TestRPCLogKeepsResponseFraming(t *testing.T) {
+	env := newRPCEnv(t)
+	env.server.rpcLog.logger = slog.New(slog.DiscardHandler)
+	var mu sync.Mutex
+	name, fail := "p", false
+	env.pools.list = func(context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if fail {
+			return connect.NewError(connect.CodeInternal, errors.New("x"))
+		}
+		return nil
+	}
+	env.pools.name = func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return name
+	}
+	env.pools.watch = func(_ context.Context, s *connect.ServerStream[supervisorv1.WatchPoolsResponse]) error {
+		return s.Send(&supervisorv1.WatchPoolsResponse{})
+	}
+
+	list, watch := supervisorv1connect.PoolServiceListPoolsProcedure, supervisorv1connect.PoolServiceWatchPoolsProcedure
+	type request struct {
+		name, method, path, contentType string
+		body                            []byte
+		header                          map[string]string
+		poolName                        string
+		fail                            bool
+	}
+	requests := []request{
+		{name: "success"},
+		{name: "error", fail: true},
+		{name: "no session", header: map[string]string{"Cookie": ""}},
+		{name: "cross origin", header: map[string]string{"Origin": "https://elsewhere.example.com"}},
+		{name: "json", contentType: "application/json"},
+		{name: "wrong method", method: http.MethodPut},
+		{name: "head", method: http.MethodHead},
+		{name: "unknown method", path: "/supervisor.v1.PoolService/Nope"},
+		{name: "unknown service", path: "/supervisor.v1.Nope/Nope"},
+		{name: "compressed", poolName: strings.Repeat("a", 10000), header: map[string]string{"Accept-Encoding": "gzip"}},
+		{name: "large", poolName: strings.Repeat("a", 100000)},
+		{name: "stream", path: watch, contentType: "application/connect+proto", body: make([]byte, 5)},
+		{name: "refused stream", path: watch, contentType: "application/connect+proto", body: make([]byte, 5), header: map[string]string{"Cookie": ""}},
+	}
+	// Sizes on both sides of what net/http buffers for HTTP/1 and HTTP/2.
+	for _, buffer := range []int{http1ResponseBuffer, http2ResponseBuffer} {
+		for n := buffer - 10; n <= buffer+2; n++ {
+			requests = append(requests, request{name: fmt.Sprintf("name of %d bytes", n), poolName: strings.Repeat("a", n)})
+		}
+	}
+
+	servers := map[string][2]*httptest.Server{}
+	for _, http2 := range []bool{false, true} {
+		var pair [2]*httptest.Server
+		for i, handler := range []http.Handler{env.server.echo, env.server.Handler()} {
+			ts := httptest.NewUnstartedServer(handler)
+			ts.EnableHTTP2 = http2
+			if http2 {
+				ts.StartTLS()
+				ts.Client().Transport.(*http.Transport).DisableCompression = true
+			} else {
+				ts.Start()
+			}
+			t.Cleanup(ts.Close)
+			pair[i] = ts
+		}
+		if http2 {
+			servers["HTTP/2.0"] = pair
+		} else {
+			servers["HTTP/1.0"], servers["HTTP/1.1"] = pair, pair
+		}
+	}
+
+	send := func(t *testing.T, proto string, ts *httptest.Server, r request) string {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), r.method, ts.URL+r.path, bytes.NewReader(r.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", r.contentType)
+		req.Header.Set("Cookie", "session_token="+rpcTestToken)
+		for k, v := range r.header {
+			req.Header.Set(k, v)
+		}
+		var res *http.Response
+		if proto == "HTTP/2.0" {
+			res, err = ts.Client().Do(req)
+		} else {
+			conn, dialErr := net.Dial("tcp", ts.Listener.Addr().String())
+			if dialErr != nil {
+				t.Fatal(dialErr)
+			}
+			defer func() { _ = conn.Close() }()
+			head := fmt.Sprintf("%s %s %s\r\nHost: example.com\r\nContent-Length: %d\r\n", r.method, r.path, proto, len(r.body))
+			var headers bytes.Buffer
+			_ = req.Header.Write(&headers)
+			if _, err := fmt.Fprintf(conn, "%s%s\r\n%s", head, headers.String(), r.body); err != nil {
+				t.Fatal(err)
+			}
+			res, err = http.ReadResponse(bufio.NewReader(conn), req)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = res.Body.Close() }()
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Proto != proto && proto == "HTTP/2.0" {
+			t.Fatalf("spoke %s", res.Proto)
+		}
+		res.Header.Del("Date")
+		return fmt.Sprintf("status=%d length=%d encoding=%v close=%v header=%v body=%q",
+			res.StatusCode, res.ContentLength, res.TransferEncoding, res.Close, res.Header, body)
+	}
+
+	for proto, pair := range servers {
+		for _, r := range requests {
+			t.Run(proto+" "+r.name, func(t *testing.T) {
+				if r.method == "" {
+					r.method = http.MethodPost
+				}
+				if r.path == "" {
+					r.path = list
+				}
+				if r.contentType == "" {
+					r.contentType = "application/proto"
+				}
+				mu.Lock()
+				name, fail = "p", r.fail
+				if r.poolName != "" {
+					name = r.poolName
+				}
+				mu.Unlock()
+
+				if bare, wrapped := send(t, proto, pair[0], r), send(t, proto, pair[1], r); bare != wrapped {
+					t.Errorf("response changed\nbare:    %.600s\nwrapped: %.600s", bare, wrapped)
+				}
+			})
+		}
+	}
 }
