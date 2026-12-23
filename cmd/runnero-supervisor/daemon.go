@@ -382,6 +382,8 @@ func runDaemonContext(ctx context.Context) error {
 			logger.Warn("tailscale shutdown error", "err", err)
 		}
 	}
+	// Both listeners are down: report what the call log still holds back.
+	srv.FlushRPCLog()
 	if drain {
 		if err := poolCtrl.GracefulShutdown(shutdownCtx); err != nil {
 			logger.Warn("pool controller drain shutdown error", "err", err)

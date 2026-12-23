@@ -687,6 +687,8 @@ func (s *AuthService) Login(ctx context.Context, req *connect.Request[supervisor
 		return nil, invalidArgument(newViolation(RuleAuthUsernameRequired, "username", "username must not be empty"))
 	}
 
+	markRPCSignInAttempt(ctx)
+
 	clientIP := authClientIP(ctx)
 	key := rateLimitKey(username, clientIP)
 

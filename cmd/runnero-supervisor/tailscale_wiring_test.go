@@ -26,6 +26,7 @@ type fakeTailscaleNode struct {
 	closed    bool
 	funnelLn  net.Listener
 	tailnetLn net.Listener
+	onClose   func() // runs as the node closes, after its servers stopped
 }
 
 func (f *fakeTailscaleNode) Start() error {
@@ -58,6 +59,9 @@ func (f *fakeTailscaleNode) ListenTLS(_, _ string) (net.Listener, error) {
 func (f *fakeTailscaleNode) DNSName() string { return "runnero.example.ts.net" }
 
 func (f *fakeTailscaleNode) Close() error {
+	if f.onClose != nil {
+		f.onClose()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.closed = true
@@ -248,6 +252,68 @@ func TestDaemonTailscaleCallsAreLoggedAsTSNet(t *testing.T) {
 	}
 	if !strings.Contains(string(log), `"listener":"tsnet"`) {
 		t.Errorf("no record with listener=tsnet:\n%s", log)
+	}
+}
+
+// TestDaemonShutdownReportsTailnetSuppressedWarnings pins that the call log's
+// pending counts are written after the Tailscale listener has stopped too,
+// which is after the direct one (RUN-316).
+func TestDaemonShutdownReportsTailnetSuppressedWarnings(t *testing.T) {
+	overrideStartTailscale(t, func(ctx context.Context, cfg tailscale.Config, h tailscale.Handlers, opts tailscale.Options) (*tailscale.Stack, error) {
+		stack, err := fakeStartTailscale(ctx, cfg, h, opts)
+		lastTailscaleBoot.mu.Lock()
+		defer lastTailscaleBoot.mu.Unlock()
+		if node := lastTailscaleBoot.node; node != nil {
+			// Three more refused calls than the allowance, all made once the
+			// direct listener is already down.
+			node.onClose = func() {
+				for range 13 {
+					req := httptest.NewRequest(http.MethodPost, "/supervisor.v1.PoolService/ListPools", nil)
+					req.Header.Set("Content-Type", "application/proto")
+					h.Tailnet.ServeHTTP(httptest.NewRecorder(), req)
+				}
+			}
+		}
+		return stack, err
+	})
+	t.Setenv("SUPERVISOR_TAILSCALE_AUTHKEY", "tskey-authority-0123456789abcdef")
+	validKeyEnv(t)
+	setFakeDocker(t)
+	dataDir, port := t.TempDir(), freePort(t)
+	t.Setenv("SUPERVISOR_DATA_DIR", dataDir)
+	t.Setenv("SUPERVISOR_PORT", strconv.Itoa(port))
+	root := NewRootCommand()
+	if err := bindFlagsToConfig(root, nil); err != nil {
+		t.Fatalf("loading configuration: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- runDaemonContext(ctx) }()
+	getHealth(t, fmt.Sprintf("http://127.0.0.1:%d/healthz", port))
+	http.DefaultClient.CloseIdleConnections() // see bootDaemonForTest
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("daemon returned %v after shutdown", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("daemon did not shut down after context cancellation")
+	}
+
+	files, err := filepath.Glob(filepath.Join(dataDir, "logs", "supervisor", "*.ndjson"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("boot log files = %v (%v)", files, err)
+	}
+	log, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	const summary = `"msg":"suppressed unauthenticated rpc warnings","module":"server","listener":"tsnet","allowance":"general","count":3}`
+	if got := strings.Count(string(log), summary); got != 1 {
+		t.Errorf("summaries = %d, want 1:\n%s", got, log)
 	}
 }
 

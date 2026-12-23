@@ -383,13 +383,17 @@ func (s *Server) Start() error {
 func (s *Server) Shutdown(ctx context.Context) error {
 	// From here on, streams that end are ending with the server.
 	s.rpcLog.stopping.Store(true)
-	defer s.rpcLog.reportSuppressed(true)
 	if err := s.http.Shutdown(ctx); err != nil {
 		return err
 	}
 	logger.Info("http server stopped")
 	return nil
 }
+
+// FlushRPCLog logs the counts of rate-limited warnings not yet reported
+// (RUN-316). Call it once every listener has stopped, this server's and the
+// Tailscale one that serves TailnetHandler.
+func (s *Server) FlushRPCLog() { s.rpcLog.reportSuppressed(true) }
 
 // handleHealthz serves GET /healthz: liveness. The response itself proves
 // the process is alive; the registered liveness probes (DB once M2 lands)

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/descope/virtualwebauthn"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/noosxe/runnero/internal/db"
@@ -128,14 +129,18 @@ type rpcEnv struct {
 	clock  *rpcTestClock
 }
 
-func newRPCEnv(t *testing.T) *rpcEnv {
+func newRPCEnv(t *testing.T, configure ...func(*Options)) *rpcEnv {
 	t.Helper()
 	auth := &mockAuthDB{
 		session: db.Session{ID: 7, UserID: 1, TokenHash: HashToken(rpcTestToken), ExpiresAt: time.Now().Add(24 * time.Hour), AbsoluteExpiresAt: time.Now().Add(48 * time.Hour)},
 		user:    db.AdminUser{ID: 1, Username: "admin", Role: "admin"},
 	}
+	opts := Options{AuthDB: auth, Session: SessionConfig{IdleTimeout: time.Hour, AbsoluteTimeout: 48 * time.Hour}}
+	for _, apply := range configure {
+		apply(&opts)
+	}
 	env := &rpcEnv{
-		server: New(Options{AuthDB: auth, Session: SessionConfig{IdleTimeout: time.Hour, AbsoluteTimeout: 48 * time.Hour}}),
+		server: New(opts),
 		pools:  &fakeRPCPools{},
 		logs:   &logLines{lines: make(chan map[string]any, 256)},
 		clock:  &rpcTestClock{now: time.Unix(1000, 0)},
@@ -659,6 +664,80 @@ func TestRPCLogSignInAllowance(t *testing.T) {
 	env.logs.none(t)
 }
 
+// Requests that never become a sign-in attempt must not use up the sign-in
+// allowance, whatever refuses them.
+func TestRPCLogNonAttemptsLeaveSignInAllowance(t *testing.T) {
+	passkeys := func(o *Options) {
+		auth := o.AuthDB.(*mockAuthDB)
+		o.AuthDB = struct {
+			*mockAuthDB
+			*mockPasskeyStore
+		}{auth, newMockPasskeyStore()}
+		o.WebAuthn = &WebAuthnConfig{RPID: "localhost", Origins: []string{"http://localhost:8090"}}
+	}
+	request := func(t *testing.T, procedure string, msg proto.Message) *http.Request {
+		t.Helper()
+		body, err := proto.Marshal(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := rpcRequest(procedure, "application/proto", body)
+		req.Header.Del("Cookie")
+		return req
+	}
+	login := supervisorv1connect.AuthServiceLoginProcedure
+	finish := supervisorv1connect.AuthServiceFinishPasskeyLoginProcedure
+	assertion := virtualwebauthn.CreateAssertionResponse(
+		virtualwebauthn.RelyingParty{ID: "localhost", Origin: "http://localhost:8090"},
+		virtualwebauthn.NewAuthenticator(),
+		virtualwebauthn.NewCredential(virtualwebauthn.KeyTypeEC2),
+		virtualwebauthn.AssertionOptions{Challenge: []byte("never issued"), RelyingPartyID: "localhost"},
+	)
+
+	for _, tc := range []struct {
+		name      string
+		configure []func(*Options)
+		junk      proto.Message
+		procedure string
+		code      string
+		attempt   proto.Message
+	}{
+		{"empty login", nil, &supervisorv1.LoginRequest{}, login, "invalid_argument",
+			&supervisorv1.LoginRequest{Username: "admin", Password: "wrong-password"}},
+		{"blank username", nil, &supervisorv1.LoginRequest{Username: "  ", Password: "x"}, login, "invalid_argument",
+			&supervisorv1.LoginRequest{Username: "admin", Password: "wrong-password"}},
+		{"empty passkey login", []func(*Options){passkeys}, &supervisorv1.FinishPasskeyLoginRequest{}, finish, "invalid_argument",
+			&supervisorv1.FinishPasskeyLoginRequest{AssertionResponseJson: []byte(assertion)}},
+		{"passkeys off", nil, &supervisorv1.FinishPasskeyLoginRequest{}, finish, "failed_precondition",
+			&supervisorv1.LoginRequest{Username: "admin", Password: "wrong-password"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newRPCEnv(t, tc.configure...)
+			handler := env.server.Handler()
+			// call returns the call's record, skipping limiter notices.
+			call := func(procedure string, msg proto.Message) map[string]any {
+				t.Helper()
+				handler.ServeHTTP(httptest.NewRecorder(), request(t, procedure, msg))
+				for {
+					if r := env.logs.next(t); r["msg"] == "rpc call" {
+						return r
+					}
+				}
+			}
+			for range rpcWarnBurst {
+				wantRecord(t, call(tc.procedure, tc.junk), map[string]any{"level": "WARN", "code": tc.code})
+			}
+			wantRecord(t, call(tc.procedure, tc.junk), map[string]any{"level": "DEBUG"})
+
+			attempt := tc.procedure
+			if _, password := tc.attempt.(*supervisorv1.LoginRequest); password {
+				attempt = login
+			}
+			wantRecord(t, call(attempt, tc.attempt), map[string]any{"level": "WARN", "code": "unauthenticated"})
+		})
+	}
+}
+
 func TestRPCLogShutdownReportsSuppressed(t *testing.T) {
 	env := newRPCEnv(t)
 	handler := env.server.TailnetHandler()
@@ -668,10 +747,9 @@ func TestRPCLogShutdownReportsSuppressed(t *testing.T) {
 	for range rpcWarnBurst + 4 { // the calls and one notice
 		env.logs.next(t)
 	}
-	if err := env.server.Shutdown(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	env.server.FlushRPCLog()
 	wantRecord(t, env.logs.next(t), map[string]any{"listener": "tsnet", "allowance": "general", "count": 3})
+	env.server.FlushRPCLog() // each count goes out once
 	env.logs.none(t)
 }
 

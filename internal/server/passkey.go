@@ -592,6 +592,8 @@ func (s *AuthService) FinishPasskeyLogin(ctx context.Context, req *connect.Reque
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid assertion response"))
 	}
 
+	markRPCSignInAttempt(ctx)
+
 	// UV stands where the password used to (docs/34 §5.4): reject
 	// UV-less assertions up front with the coarse reason, before any
 	// signature work.
