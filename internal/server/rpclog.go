@@ -1,0 +1,442 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"connectrpc.com/connect"
+
+	"github.com/noosxe/runnero/internal/pb/supervisor/v1/supervisorv1connect"
+)
+
+// The RPC call log (RUN-316, docs/08 "RPC call log") writes one record per ConnectRPC
+// call. It has two halves because neither sees everything:
+//
+//   - rpcHandler wraps each listener's handler. It sees requests rejected
+//     before any interceptor runs, and failed response writes, which
+//     connect-go discards.
+//   - rpcRecorder, the outermost interceptor, reports how the handler ended,
+//     which the HTTP response alone does not show (a stream's error travels
+//     in a 200 response).
+//
+// Records carry only values the server chooses: never bodies, headers,
+// query strings, addresses, error texts, or an unrecognized path.
+
+// Listener names logged in the "listener" field.
+const (
+	listenerDirect = "direct"
+	listenerTSNet  = "tsnet"
+)
+
+const (
+	rpcPathPrefix = "/supervisor.v1."
+
+	// slowRPCThreshold is how long a successful unary call may take before
+	// it is logged as a warning.
+	slowRPCThreshold = 5 * time.Second
+
+	// Warnings about calls without a validated session are limited per
+	// listener to rpcWarnBurst records in each rpcWarnWindow.
+	rpcWarnBurst  = 10
+	rpcWarnWindow = time.Minute
+
+	unknownProcedure = "unknown"
+
+	// errorBodyCap bounds how much of an error response is kept to read
+	// its Connect code, which comes first in the body.
+	errorBodyCap = 128
+)
+
+// Outcomes logged in the "outcome" field.
+const (
+	outcomeOK           = "ok"
+	outcomeError        = "error"
+	outcomeSlow         = "slow"
+	outcomeWriteFailed  = "write_failed"
+	outcomeClientGone   = "client_gone"
+	outcomeClientClosed = "client_closed"
+	outcomeShutdown     = "server_shutdown"
+	outcomeAborted      = "aborted"
+)
+
+// rpcLog holds the state shared by the listeners' handlers.
+type rpcLog struct {
+	logger   *slog.Logger
+	now      func() time.Time
+	stopping atomic.Bool
+
+	direct, tsnet warnLimiter
+}
+
+func newRPCLog() *rpcLog {
+	return &rpcLog{logger: logger, now: time.Now}
+}
+
+// rpcCall is what the interceptors learn about one request. It is only
+// touched by the request's own goroutine.
+type rpcCall struct {
+	writer *rpcWriter
+
+	handled   bool // the interceptor chain ran and returned
+	procedure string
+	stream    bool
+	code      connect.Code // zero means OK
+	// cancelled reports that the handler ended because of a cancellation or
+	// a failed send, as opposed to a failure of its own.
+	cancelled     bool
+	authenticated bool
+	// sessionProbe marks GetSession without a session cookie: the web UI
+	// asking whether it is signed in, where "no" is an ordinary answer.
+	sessionProbe bool
+}
+
+type rpcCallKey struct{}
+
+func rpcCallFrom(ctx context.Context) *rpcCall {
+	call, _ := ctx.Value(rpcCallKey{}).(*rpcCall)
+	return call
+}
+
+// markRPCAuthenticated records that the call carries a validated session,
+// which exempts its warnings from rate limiting.
+func markRPCAuthenticated(ctx context.Context) {
+	if call := rpcCallFrom(ctx); call != nil {
+		call.authenticated = true
+	}
+}
+
+// handler wraps next, logging every ConnectRPC request that arrives on the
+// named listener. Other requests pass through untouched.
+func (l *rpcLog) handler(listener string, next http.Handler) http.Handler {
+	limiter := &l.direct
+	if listener == listenerTSNet {
+		limiter = &l.tsnet
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, rpcPathPrefix) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		start := l.now()
+		writer := &rpcWriter{ResponseWriter: w}
+		call := &rpcCall{writer: writer, procedure: unknownProcedure}
+		writer.call = call
+		// The path is client input: log it only when it names a procedure
+		// this server knows.
+		if _, known := procedureRoles[r.URL.Path]; known {
+			call.procedure = r.URL.Path
+		}
+		call.sessionProbe = r.URL.Path == supervisorv1connect.AuthServiceGetSessionProcedure &&
+			ExtractSessionToken(r.Header) == ""
+		r = r.WithContext(context.WithValue(r.Context(), rpcCallKey{}, call))
+
+		completed := false
+		defer func() {
+			if !completed {
+				// The handler panicked; net/http reports the panic itself.
+				l.emit(limiter, listener, call, slog.LevelWarn, outcomeAborted, l.now().Sub(start), "")
+			}
+		}()
+		next.ServeHTTP(writer, r)
+		completed = true
+
+		// Read before flushing: until the handler returns, the client cannot
+		// have the whole response, so a cancellation seen here means it left
+		// too early.
+		gone := r.Context().Err() != nil
+		// net/http buffers small responses and drops the error of the final
+		// flush, so flush here to see it.
+		writer.finalFlush()
+
+		l.finish(limiter, listener, call, l.now().Sub(start), gone)
+	})
+}
+
+func (l *rpcLog) finish(limiter *warnLimiter, listener string, call *rpcCall, duration time.Duration, gone bool) {
+	writer := call.writer
+	code := call.code
+	if !call.handled || (code == 0 && writer.status >= http.StatusBadRequest) {
+		code = writer.responseCode()
+	}
+
+	writeError := ""
+	if writer.err != nil {
+		writeError = classifyWriteError(writer.err)
+	}
+
+	level, outcome := slog.LevelDebug, outcomeOK
+	switch {
+	case call.stream:
+		// Closing a tab ends its streams; that is not a failure.
+		left := gone || writeError == writeErrorDisconnected
+		switch {
+		case l.stopping.Load():
+			outcome = outcomeShutdown
+		case writeError != "" && writeError != writeErrorDisconnected && (!gone || writeError == writeErrorDeadline):
+			level, outcome = slog.LevelWarn, outcomeWriteFailed
+		case code != 0 && (!left || !call.cancelled):
+			level, outcome = slog.LevelWarn, outcomeError
+		case left:
+			outcome = outcomeClientClosed
+		}
+	case writeError != "":
+		level, outcome = slog.LevelWarn, outcomeWriteFailed
+	case gone:
+		level, outcome = slog.LevelWarn, outcomeClientGone
+	case code != 0:
+		level, outcome = slog.LevelWarn, outcomeError
+	case duration >= slowRPCThreshold:
+		level, outcome = slog.LevelWarn, outcomeSlow
+	}
+
+	if call.sessionProbe && outcome == outcomeError && code == connect.CodeUnauthenticated {
+		level = slog.LevelDebug
+	}
+
+	l.emit(limiter, listener, call, level, outcome, duration, writeError, slog.String("code", codeName(code)))
+}
+
+func (l *rpcLog) emit(limiter *warnLimiter, listener string, call *rpcCall, level slog.Level, outcome string,
+	duration time.Duration, writeError string, extra ...slog.Attr,
+) {
+	attrs := []slog.Attr{
+		slog.String("procedure", call.procedure),
+		slog.String("listener", listener),
+		slog.String("duration", duration.String()),
+		slog.String("outcome", outcome),
+	}
+	attrs = append(attrs, extra...)
+	if call.writer.status != 0 {
+		attrs = append(attrs, slog.Int("status", call.writer.status))
+	}
+	if writeError != "" {
+		attrs = append(attrs, slog.String("write_error", writeError))
+	}
+
+	// Anyone who reaches the listener can cause these, so they are rationed.
+	if level >= slog.LevelWarn && !call.authenticated {
+		allowed, first, suppressed := limiter.admit(l.now())
+		if suppressed > 0 {
+			l.logger.LogAttrs(context.Background(), slog.LevelWarn, "suppressed unauthenticated rpc warnings",
+				slog.String("listener", listener), slog.Uint64("count", suppressed))
+		}
+		if !allowed {
+			if first {
+				l.logger.LogAttrs(context.Background(), slog.LevelWarn,
+					"too many unauthenticated rpc warnings; further ones are logged at debug and counted",
+					slog.String("listener", listener), slog.String("interval", rpcWarnWindow.String()))
+			}
+			level = slog.LevelDebug
+		}
+	}
+	l.logger.LogAttrs(context.Background(), level, "rpc call", attrs...)
+}
+
+// warnLimiter admits rpcWarnBurst warnings per window and counts the rest.
+type warnLimiter struct {
+	mu         sync.Mutex
+	start      time.Time
+	admitted   int
+	suppressed uint64
+}
+
+// admit reports whether the warning may be logged, whether it is the first
+// one refused in its window, and how many were refused in the window that
+// just ended.
+func (w *warnLimiter) admit(now time.Time) (allowed, firstRefused bool, ended uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.start.IsZero() || now.Sub(w.start) >= rpcWarnWindow {
+		ended = w.suppressed
+		w.start, w.admitted, w.suppressed = now, 0, 0
+	}
+	if w.admitted < rpcWarnBurst {
+		w.admitted++
+		return true, false, ended
+	}
+	w.suppressed++
+	return false, w.suppressed == 1, ended
+}
+
+// Write failure classes. The error text is never logged: net errors carry
+// the client's address.
+const (
+	writeErrorDisconnected = "client_disconnected"
+	writeErrorDeadline     = "deadline"
+	writeErrorOther        = "other"
+)
+
+func classifyWriteError(err error) string {
+	switch {
+	case errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
+		return writeErrorDeadline
+	case errors.Is(err, context.Canceled), errors.Is(err, net.ErrClosed),
+		errors.Is(err, syscall.EPIPE), errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.ECONNABORTED):
+		return writeErrorDisconnected
+	}
+	// net/http's HTTP/2 errors and the netstack behind tsnet have no
+	// exported sentinels.
+	text := err.Error()
+	for _, s := range []string{
+		"stream closed", "client disconnected", "broken pipe", "connection reset",
+		"connection was reset", "closed network connection", "endpoint is closed",
+	} {
+		if strings.Contains(text, s) {
+			return writeErrorDisconnected
+		}
+	}
+	return writeErrorOther
+}
+
+// rpcWriter observes a response. Unwrap keeps http.ResponseController
+// working; Flush and FlushError keep streaming working.
+type rpcWriter struct {
+	http.ResponseWriter
+	call      *rpcCall
+	status    int
+	err       error // first failed write or flush
+	errorBody []byte
+}
+
+func (w *rpcWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *rpcWriter) WriteHeader(status int) {
+	if w.status == 0 && status >= http.StatusOK {
+		w.status = status
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *rpcWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	// Keep the start of a response that may be an error the interceptor
+	// never saw.
+	if (!w.call.handled || w.status >= http.StatusBadRequest) && len(w.errorBody) < errorBodyCap {
+		w.errorBody = append(w.errorBody, b[:min(len(b), errorBodyCap-len(w.errorBody))]...)
+	}
+	n, err := w.ResponseWriter.Write(b)
+	w.fail(err)
+	return n, err
+}
+
+// FlushError is what http.ResponseController calls.
+func (w *rpcWriter) FlushError() error {
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	if !errors.Is(err, http.ErrNotSupported) {
+		w.fail(err)
+	}
+	return err
+}
+
+func (w *rpcWriter) Flush() { _ = w.FlushError() }
+
+func (w *rpcWriter) finalFlush() {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	_ = w.FlushError()
+}
+
+func (w *rpcWriter) fail(err error) {
+	if w.err == nil {
+		w.err = err
+	}
+}
+
+var errorCodePattern = regexp.MustCompile(`"code":"([a-z_]+)"`)
+
+// responseCode derives the Connect code of a response the interceptor did
+// not account for: from the error body or gRPC status if there is one,
+// otherwise from the HTTP status.
+func (w *rpcWriter) responseCode() connect.Code {
+	if m := errorCodePattern.FindSubmatch(w.errorBody); m != nil {
+		var code connect.Code
+		if err := code.UnmarshalText(m[1]); err == nil {
+			return code
+		}
+	}
+	for _, key := range []string{"Grpc-Status", http.TrailerPrefix + "Grpc-Status"} {
+		if n, err := strconv.ParseUint(w.Header().Get(key), 10, 32); err == nil {
+			return connect.Code(n)
+		}
+	}
+	switch {
+	case w.status < http.StatusBadRequest:
+		return 0
+	case w.status == http.StatusUnauthorized:
+		return connect.CodeUnauthenticated
+	case w.status == http.StatusForbidden:
+		return connect.CodePermissionDenied
+	case w.status == http.StatusNotFound:
+		return connect.CodeUnimplemented
+	default:
+		return connect.CodeUnknown
+	}
+}
+
+func codeName(code connect.Code) string {
+	if code == 0 {
+		return "ok"
+	}
+	return code.String()
+}
+
+// rpcRecorder is the outermost interceptor: it reports each call's result to
+// the listener's handler.
+type rpcRecorder struct{}
+
+func (rpcRecorder) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
+	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+		resp, err := next(ctx, req)
+		recordRPCResult(ctx, req.Spec().Procedure, false, err)
+		return resp, err
+	}
+}
+
+func (rpcRecorder) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
+	return next
+}
+
+func (rpcRecorder) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
+	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
+		err := next(ctx, conn)
+		recordRPCResult(ctx, conn.Spec().Procedure, true, err)
+		return err
+	}
+}
+
+func recordRPCResult(ctx context.Context, procedure string, stream bool, err error) {
+	call := rpcCallFrom(ctx)
+	if call == nil {
+		return
+	}
+	call.handled, call.procedure, call.stream = true, procedure, stream
+	if err == nil {
+		return
+	}
+	var connectErr *connect.Error
+	switch {
+	case errors.As(err, &connectErr):
+		call.code = connectErr.Code()
+	case errors.Is(err, context.Canceled):
+		call.code = connect.CodeCanceled
+	case errors.Is(err, context.DeadlineExceeded):
+		call.code = connect.CodeDeadlineExceeded
+	default:
+		call.code = connect.CodeUnknown
+	}
+	call.cancelled = call.code == connect.CodeCanceled || errors.Is(err, context.Canceled) || call.writer.err != nil
+}

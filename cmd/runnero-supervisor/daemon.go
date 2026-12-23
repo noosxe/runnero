@@ -340,7 +340,7 @@ func runDaemonContext(ctx context.Context) error {
 			TailnetAddr: cfg.TailscaleUIAddr(),
 		}, tailscale.Handlers{
 			Funnel:  tailscale.FunnelHandler(funnelReceiver),
-			Tailnet: srv.Handler(),
+			Tailnet: srv.TailnetHandler(),
 		}, tailscale.Options{})
 		if err != nil {
 			return fmt.Errorf("daemon: tailscale: %w", err)
