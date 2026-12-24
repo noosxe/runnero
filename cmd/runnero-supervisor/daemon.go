@@ -465,20 +465,19 @@ func checkAndImportSeed(ctx context.Context, database *db.DB) error {
 		return nil
 	}
 
-	var candidatePaths []string
-	if cfg.ConfigFile != "" {
-		candidatePaths = append(candidatePaths, cfg.ConfigFile)
-	}
-	candidatePaths = append(candidatePaths,
+	// The settings file (--config / SUPERVISOR_CONFIG) has a different schema
+	// and is never a seed, even when it sits at one of the seed paths.
+	// A failed Stat leaves settings nil, which os.SameFile matches to nothing.
+	settings, _ := os.Stat(strings.TrimSpace(cfg.ConfigFile))
+
+	var seedPath string
+	for _, p := range []string{
 		filepath.Join(cfg.DataDir, "config.yml"),
 		filepath.Join(cfg.DataDir, "config.yaml"),
 		"/config.yml",
 		"/config.yaml",
-	)
-
-	var seedPath string
-	for _, p := range candidatePaths {
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+	} {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() && !os.SameFile(fi, settings) {
 			seedPath = p
 			break
 		}

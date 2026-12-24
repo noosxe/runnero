@@ -227,10 +227,23 @@ A runner pool can target **multiple repositories** OR **multiple organizations**
 
 > **Database is authoritative at runtime.** The embedded SQLite database is the single source of truth for all configuration during normal operation. YAML serves as an import/export format for seeding and backup:
 >
-> - **First boot** (empty DB): If a `config.yml` is mounted at the expected path, it is imported into the database as seed data. The YAML file is not re-read on subsequent boots.
+> - **First boot** (empty DB): If a seed file is mounted at one of the seed paths, it is imported into the database as seed data. The YAML file is not re-read on subsequent boots.
 > - **Running system**: All configuration changes flow through the Web UI → Database. The YAML file is ignored at runtime.
 > - **Export**: Administrators can export the current database state as sanitized YAML for backup or GitOps versioning via the Web UI or CLI.
 > - **Re-import**: An explicit CLI command (`supervisor import --config config.yml`) can merge or overwrite database state from YAML. This is a destructive operation requiring confirmation.
+
+### Settings file and seed file
+
+The two are separate files with different schemas:
+
+- The **settings file** (`--config` / `SUPERVISOR_CONFIG`, YAML or TOML) configures the daemon itself: port, log level, data directory and so on. An unknown key, pool data included, stops the boot.
+- The **seed file** (schema below) declares auth profiles and pools. The first boot reads the first of these that exists:
+  1. `<data-dir>/config.yml`
+  2. `<data-dir>/config.yaml`
+  3. `/config.yml`
+  4. `/config.yaml`
+
+The settings file is never imported as a seed. If `--config` points at one of the seed paths, the file is read as settings only and the seed lookup skips it.
 
 ### Schema Definition
 ```yaml

@@ -6,7 +6,7 @@ This document details the dynamic control loops, state management, and orchestra
 
 The supervisor operates a continuous control loop to maintain its ephemeral runner pools:
 
-1. **Boot**: Initializes database connections. If the database is empty and a `config.yml` file is mounted, imports it as seed data. Loads active runner pool configurations from the database, verifies connection to the host container engine, and validates credentials.
+1. **Boot**: Initializes database connections. If the database is empty and a seed file is mounted at a seed path (docs/02 §4; never the `--config` settings file), imports it as seed data. Loads active runner pool configurations from the database, verifies connection to the host container engine, and validates credentials.
 2. **Provisioning**: For each defined pool:
    - Spawns the required number of `min_idle_runners` using the configured runner image.
    - Injects the registration token, repository URL, name, and labels as environment variables.
