@@ -99,13 +99,27 @@ func Execute() error {
 // bindFlagsToConfig loads the full configuration stack (defaults, config
 // file, SUPERVISOR_* environment, CLI flags) via internal/config, which
 // also validates the result, and installs the process-wide logger.
+//
+// The daemon logs to stdout, as a containerized service should. Every other
+// command logs to stderr, so that its stdout holds only what it prints for
+// the caller to read or pipe (docs/06 §1).
 func bindFlagsToConfig(cmd *cobra.Command, _ []string) error {
 	loaded, err := config.Load(config.Options{Flags: cmd.Root().PersistentFlags()})
 	if err != nil {
 		return err
 	}
 	cfg = loaded
-	return logging.Setup(logging.Options{Level: cfg.LogLevel})
+	opts := logging.Options{Level: cfg.LogLevel}
+	if !startsDaemon(cmd) {
+		opts.Writer = cmd.ErrOrStderr()
+	}
+	return logging.Setup(opts)
+}
+
+// startsDaemon reports whether cmd runs the daemon: the bare root command or
+// its daemon subcommand. A new subcommand is one-shot unless listed here.
+func startsDaemon(cmd *cobra.Command) bool {
+	return !cmd.HasParent() || cmd.Name() == "daemon"
 }
 
 // mustDuration parses a compile-time default duration string; it panics on
