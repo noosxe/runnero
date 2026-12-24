@@ -25,14 +25,16 @@ func newImportCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "import",
 		Short: "Import pool configuration from a YAML file into the database",
-		Long: `Import merges or overwrites database state from the YAML file given via
---config. This is a destructive operation requiring confirmation unless --yes is supplied.`,
+		Long: `Import merges or overwrites database state from the YAML file given by this
+--config. There is no default: SUPERVISOR_CONFIG names the settings file and is
+never imported in its place.
+
+Overwrite mode (the default) deletes all existing pools and auth profiles first.
+It refuses the settings file, and a file that declares neither pools nor auth
+profiles. Both modes require confirmation unless --yes is supplied.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if configPath == "" {
-				configPath = cfg.ConfigFile
-			}
-			if configPath == "" {
-				return errors.New("import: the --config flag is required (path to a YAML configuration file)")
+				return errors.New("import: the --config flag is required (path to the YAML file to import); the settings file is not used in its place")
 			}
 
 			parsedMode := db.ImportMode(strings.ToLower(mode))
@@ -40,18 +42,10 @@ func newImportCommand() *cobra.Command {
 				return fmt.Errorf("import: invalid --mode %q (must be 'overwrite' or 'merge')", mode)
 			}
 
-			// Interactive confirmation unless --yes is provided
-			if !yes {
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "WARNING: This will %s existing database configuration from %s. Are you sure? [y/N]: ", parsedMode, configPath)
-				reader := bufio.NewReader(cmd.InOrStdin())
-				answer, err := reader.ReadString('\n')
-				if err != nil {
-					return fmt.Errorf("reading confirmation: %w", err)
-				}
-				answer = strings.TrimSpace(strings.ToLower(answer))
-				if answer != "y" && answer != "yes" {
-					return errors.New("import cancelled by user")
-				}
+			// Everything that can refuse the file runs before the prompt and
+			// before the database is opened.
+			if parsedMode == db.ImportModeOverwrite && isSettingsFile(configPath) {
+				return fmt.Errorf("import: %q is the settings file, not a seed file; overwriting from it would delete all pools and auth profiles (nothing was changed)", configPath)
 			}
 
 			content, err := os.ReadFile(configPath)
@@ -62,6 +56,28 @@ func newImportCommand() *cobra.Command {
 			seedCfg, err := db.ParseSeedConfig(content)
 			if err != nil {
 				return fmt.Errorf("parsing configuration: %w", err)
+			}
+
+			if parsedMode == db.ImportModeOverwrite && len(seedCfg.Pools) == 0 && len(seedCfg.AuthProfiles) == 0 {
+				return fmt.Errorf("import: %q declares no pools and no auth profiles; overwriting from it would delete all existing ones (nothing was changed)", configPath)
+			}
+
+			// Interactive confirmation unless --yes is provided
+			if !yes {
+				action := fmt.Sprintf("merge %s into the existing database configuration", configPath)
+				if parsedMode == db.ImportModeOverwrite {
+					action = fmt.Sprintf("DELETE all existing pools and auth profiles and replace them with those in %s", configPath)
+				}
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "WARNING: This will %s. Are you sure? [y/N]: ", action)
+				reader := bufio.NewReader(cmd.InOrStdin())
+				answer, err := reader.ReadString('\n')
+				if err != nil {
+					return fmt.Errorf("reading confirmation: %w", err)
+				}
+				answer = strings.TrimSpace(strings.ToLower(answer))
+				if answer != "y" && answer != "yes" {
+					return errors.New("import cancelled by user")
+				}
 			}
 
 			derivedKeys, err := keys.Derive(cfg.DBEncryptionKey)
@@ -98,4 +114,18 @@ func newImportCommand() *cobra.Command {
 	cmd.Flags().StringVarP(&mode, "mode", "m", string(db.ImportModeOverwrite), "import mode: 'overwrite' or 'merge'")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "skip interactive confirmation prompt")
 	return cmd
+}
+
+// isSettingsFile reports whether path names the settings file the daemon is
+// configured from, by whatever route (symlink, relative path).
+func isSettingsFile(path string) bool {
+	if cfg.ConfigFile == "" {
+		return false
+	}
+	settings, err := os.Stat(cfg.ConfigFile)
+	if err != nil {
+		return false
+	}
+	file, err := os.Stat(path)
+	return err == nil && os.SameFile(settings, file)
 }
