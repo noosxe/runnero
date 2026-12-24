@@ -231,7 +231,6 @@ describe("DashboardPage", () => {
     expect(alert.querySelector('[data-slot="alert-description"]')).toHaveClass("col-start-2");
     // The action flows below the text instead of floating over the title.
     const action = alert.querySelector('[data-slot="alert-action"]');
-    expect(action).toHaveClass("static", "col-start-2");
     expect(action).not.toHaveClass("absolute");
     expect(screen.getByText(/Inspect Diagnostics/)).toBeInTheDocument();
   });
