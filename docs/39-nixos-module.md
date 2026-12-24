@@ -241,11 +241,12 @@ container they run via `docker exec`. The module adds a small wrapper to
 
 ```
 runnero-admin <subcommand> [args…]
-  → systemd-run --pty --pipe --wait --collect --quiet \
+  → systemd-run --wait --collect --quiet --unit=runnero-admin-<pid>-<random> \
       --uid=runnero --gid=runnero \
       -p EnvironmentFile=<environmentFile> \
       -p WorkingDirectory=/var/lib/runnero \
       --setenv=SUPERVISOR_CONFIG=<configFile> \
+      --pty | --pipe \
       <package>/bin/runnero-supervisor <subcommand> [args…]
 ```
 
@@ -259,11 +260,28 @@ import), which shadows the root flag, so `--config <configFile> import
 It must be run as root (or via sudo), which is the right bar for resetting an
 admin password or decrypting an export. `systemd-run` means the wrapper never
 reads the secret file itself — PID 1 loads it exactly as for the service —
-and `--pty` keeps `reset-password`'s interactive prompt working. `--pipe`
-makes `systemd-run` use the pseudo-terminal only when stdin, stdout and stderr
-are all terminals. Otherwise the command inherits the caller's streams, so
+and `--pty` keeps `reset-password`'s interactive prompt working.
+
+The pseudo-terminal is used only when stdin, stdout and stderr are all
+terminals, because it merges stderr into stdout. With any of them redirected
+the command gets the caller's streams (`--pipe`), so
 `sudo runnero-admin export > file.yml` writes only the YAML and the log lines
-stay on stderr (docs/06 §1). Concurrent
+stay on stderr (docs/06 §1). Such a unit is not tied to `systemd-run` or the
+terminal, so:
+
+- A terminal on stdin is replaced with `/dev/null`: an orphaned command could
+  otherwise read what is typed at the shell next. `import` without `--yes`
+  then fails without changing anything, and the wrapper says how to proceed:
+  run it without redirection, pipe the answer in
+  (`echo y | runnero-admin import …`), or pass `--yes`.
+- On Ctrl-C, SIGTERM or a closed terminal the wrapper stops the unit and
+  waits for it. An import is one transaction, so a stopped one changes nothing
+  unless it had already committed; its audit record is written after the
+  commit. A stopped `backup` can leave a partial snapshot file.
+
+SIGKILL of the wrapper cannot be caught and leaves the unit to finish.
+
+Concurrent
 use with the running daemon follows the existing semantics of each subcommand
 (unchanged; docs/backup-and-recovery).
 
