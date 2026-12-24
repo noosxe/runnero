@@ -19,7 +19,8 @@ The backend daemon is engineered to be modular, extensible, and free of heavy CG
   - Each backend module must instantiate a proper logger instance configured with relevant attributes (e.g., `slog.String("module", "orchestrator")`).
   - Standard log levels are `info`, `warn`, and `error`.
   - `debug` and `trace` logs should only be emitted if the application is explicitly started in debug mode.
-  - The primary sink is `stdout` (standard for containerized applications), but the architecture must allow plugging in other sinks.
+  - The daemon's primary sink is `stdout` (standard for containerized applications), but the architecture must allow plugging in other sinks.
+  - Every other subcommand logs to `stderr`, at every level, so that `stdout` holds only what the command prints: the YAML of `export`, or a result line. `supervisor export > file.yml` is therefore a clean document. A terminal that joins both streams, such as `docker exec -t`, still mixes them, so redirect without `-t`.
 
 ## 2. Frontend Stack (Web UI)
 
