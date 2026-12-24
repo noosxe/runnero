@@ -14,6 +14,13 @@ import (
 	"github.com/noosxe/runnero/internal/server"
 )
 
+// overwriteLoss names what an overwrite import loses beyond the pools and auth
+// profiles it replaces (docs/02 §4).
+const overwriteLoss = "Overwrite also loses stored credentials the file does not supply, job and Renovate run history, " +
+	"and pool targets the file does not hold. --mode merge keeps these, but is not lossless: both modes " +
+	"reset pool settings the file omits or cannot carry (such as poll_fallback), and some set to 0. " +
+	"A YAML export is not a backup: take a database snapshot first with the backup command."
+
 // newImportCommand creates the `supervisor import` subcommand: an explicit
 // and destructive re-import of pool configuration from a YAML file into
 // the database (docs/02-architecture-design.md §4).
@@ -31,7 +38,13 @@ never imported in its place.
 
 Overwrite mode (the default) deletes all existing pools and auth profiles first.
 It refuses the settings file, and a file that declares neither pools nor auth
-profiles. Both modes require confirmation unless --yes is supplied.`,
+profiles. Both modes require confirmation unless --yes is supplied.
+
+Overwrite also loses stored credentials the file does not supply, job and
+Renovate run history, and pool targets the file does not hold. Both modes reset
+pool settings the file omits or cannot carry (such as poll_fallback), and some
+set to 0. A YAML export holds no secrets and is not a full backup: use the backup
+command for that.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if configPath == "" {
 				return errors.New("import: the --config flag is required (path to the YAML file to import); the settings file is not used in its place")
@@ -66,9 +79,11 @@ profiles. Both modes require confirmation unless --yes is supplied.`,
 			if !yes {
 				action := fmt.Sprintf("merge %s into the existing database configuration", configPath)
 				if parsedMode == db.ImportModeOverwrite {
-					action = fmt.Sprintf("DELETE all existing pools and auth profiles and replace them with those in %s", configPath)
+					action = fmt.Sprintf("DELETE all existing pools and auth profiles and replace them with those in %s.\n%s\n", configPath, overwriteLoss)
+				} else {
+					action += ". "
 				}
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "WARNING: This will %s. Are you sure? [y/N]: ", action)
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "WARNING: This will %sAre you sure? [y/N]: ", action)
 				reader := bufio.NewReader(cmd.InOrStdin())
 				answer, err := reader.ReadString('\n')
 				if err != nil {
@@ -78,6 +93,9 @@ profiles. Both modes require confirmation unless --yes is supplied.`,
 				if answer != "y" && answer != "yes" {
 					return errors.New("import cancelled by user")
 				}
+			} else if parsedMode == db.ImportModeOverwrite {
+				// No prompt to carry the warning; stderr keeps stdout as scripts expect it.
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: Deleting all existing pools and auth profiles.\n%s\n", overwriteLoss)
 			}
 
 			derivedKeys, err := keys.Derive(cfg.DBEncryptionKey)

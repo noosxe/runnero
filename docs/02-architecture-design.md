@@ -225,11 +225,11 @@ A runner pool can target **multiple repositories** OR **multiple organizations**
 
 ## 4. Configuration & Database Sync
 
-> **Database is authoritative at runtime.** The embedded SQLite database is the single source of truth for all configuration during normal operation. YAML serves as an import/export format for seeding and backup:
+> **Database is authoritative at runtime.** The embedded SQLite database is the single source of truth for all configuration during normal operation. YAML serves as an import/export format for seeding and versioning configuration; it is not a backup:
 >
 > - **First boot** (empty DB): If a `config.yml` is mounted at the expected path, it is imported into the database as seed data. The YAML file is not re-read on subsequent boots.
 > - **Running system**: All configuration changes flow through the Web UI → Database. The YAML file is ignored at runtime.
-> - **Export**: Administrators can export the current database state as sanitized YAML for backup or GitOps versioning via the Web UI or CLI.
+> - **Export**: Administrators can export the current database state as sanitized YAML for GitOps versioning via the CLI. It holds no secrets; restoring uses the SQLite snapshots ([backup and recovery](backup-and-recovery.md)).
 > - **Re-import**: An explicit CLI command (`supervisor import --config config.yml`) can merge or overwrite database state from YAML. This is a destructive operation requiring confirmation.
 
 ### Schema Definition
@@ -310,7 +310,36 @@ pools:
 
 A file with only one of the two sections is accepted. Because overwrite removes the existing auth profiles first, its pools must refer to profiles declared in the same file.
 
-`--mode merge` deletes nothing: it creates what is missing and updates what matches by name.
+`--mode merge` deletes nothing: it creates what is missing and updates what matches by name. An update writes every pool setting, so it is not lossless (below).
+
+#### What an import loses
+
+Overwrite replaces pools and auth profiles with new rows, so it also loses:
+
+- stored credentials the file does not supply. An export holds none. To supply them, add an inline `token:` or `private_key:` to the file, point `private_key_path` at a real key file, or set the `SUPERVISOR_<NAME>_TOKEN` variable the export names for the command;
+- job history and Renovate run history;
+- pool targets the file does not hold (an export holds each pool's first one).
+
+Merge keeps all three.
+
+In **both** modes, each pool in the file gets these values:
+
+| Pool setting | In the file | Result |
+| :--- | :--- | :--- |
+| `min_idle_runners` | 0 or omitted | 1, so a scale-to-zero pool starts keeping a runner |
+| `max_concurrency` | 0 (unlimited) or omitted | 5 |
+| `max_runner_lifetime_seconds` | 0 or omitted | 7200 |
+| `poll_fallback` (docs/24) | not in the schema | off; Forgejo pools poll regardless |
+| `poll_interval_seconds` (docs/24) | not in the schema | 0: poll on every audit cycle |
+| `scope` | omitted | `repo` |
+| `allow_docker` | omitted | `false` |
+| `cpu_limit`, `memory_limit` | omitted | no limit |
+| `memory_swap_limit` | omitted | equal to `memory_limit`; none without one |
+| `pids_limit` | omitted | 4096 (an explicit 0 stays unlimited) |
+
+A `renovate` block without `image` gets `renovate/renovate:latest`, and without `cron_schedule` has none. A pool with no `renovate` block keeps its existing Renovate settings in merge mode and has none after an overwrite.
+
+The command prints this warning before an overwrite: in the confirmation prompt, or on stderr with `--yes`. To restore a database, use a snapshot, not an export.
 
 ---
 

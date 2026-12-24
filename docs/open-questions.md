@@ -8,7 +8,7 @@ Before proceeding with the implementation of the AIO Supervisor, the following a
 
 ## 2. YAML vs. Database Reconciliation
 - We mention both YAML import/export and the SQLite DB. We need to define the exact source of truth on boot. If a user mounts a static `config.yml` to the container, does it overwrite the SQLite state? Does it run in a "read-only GitOps mode" where the UI disables editing?
-> **✅ Resolved**: Database is authoritative at runtime. YAML serves as an import/export format: imported as seed data on first boot (empty DB), ignored on subsequent boots. Export via UI/CLI for backup. Re-import via explicit `supervisor import --config config.yml` CLI command. See updated `02-architecture-design.md` section 4.
+> **✅ Resolved**: Database is authoritative at runtime. YAML serves as an import/export format: imported as seed data on first boot (empty DB), ignored on subsequent boots. Export via CLI for seeding and versioning configuration; it holds no secrets and is not a backup, so restoring uses the SQLite snapshots. Re-import via explicit `supervisor import --config config.yml` CLI command. See updated `02-architecture-design.md` section 4.
 
 ## 3. Environment Variable Specification
 - We need to define the formal list of environment variables the Supervisor container itself requires or supports to boot (e.g., `PORT`, `DB_PATH`, `DB_ENCRYPTION_KEY`, `LOG_LEVEL`).
