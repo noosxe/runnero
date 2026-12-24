@@ -137,6 +137,14 @@ func markRPCAuthenticated(ctx context.Context) {
 	}
 }
 
+// clearRPCAuthenticated takes that back when the second session check finds
+// no valid session.
+func clearRPCAuthenticated(ctx context.Context) {
+	if call := rpcCallFrom(ctx); call != nil {
+		call.authenticated = false
+	}
+}
+
 // markRPCSignInAttempt records that the call carries credentials the server
 // is about to check. Requests refused before that point, by middleware,
 // validation or the handler itself, must not use up the sign-in allowance.

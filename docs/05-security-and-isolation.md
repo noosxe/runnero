@@ -55,7 +55,7 @@ By default, the host Docker socket (`/var/run/docker.sock`) is **not** mounted i
 - **Hardened Login (docs/32 section 4)**: every login failure — unknown username and wrong password alike — feeds an in-memory rate limiter keyed by username + client IP (sliding 15-minute window; the 5th failure locks the key with exponential backoff 1, 2, 4... minutes capped at 15, answered `ResourceExhausted` with a retry hint; a successful login resets only that key). The client IP comes from the socket address; the first `X-Forwarded-For` entry is trusted only when `SUPERVISOR_TRUSTED_PROXY=true`. A bcrypt hash generated once at startup makes the unknown-username path burn the same comparison as the wrong-password path, so timing and error shape cannot reveal whether an account exists; the audit reason stays coarse (`invalid_credentials`).
 - **Password Policy (docs/32 section 4.4)**: passwords are bcrypt-hashed at the configurable cost (4-31, default 12; stored hashes always compare at their own cost). The class-C floor at every set path is 12 characters — no composition rules, no forced rotation.
 - **Audit & Maintenance (docs/32 section 5)**: auth decisions land in `audit_logs` (`auth.setup_admin`, `auth.login_success`, `auth.login_failed`, `auth.logout`, `auth.session_revoked`, `auth.rate_limited`, `auth.access_denied`) with the resolved client IP in a dedicated column; details never carry credentials, tokens, or challenge bytes (leakage-tested). An hourly supervisor job purges sessions past either clock and audit rows older than `SUPERVISOR_AUDIT_RETENTION` (default 90 days); a failed sweep logs a warning and never crashes the daemon.
-- **Fail-Closed Authorization (docs/32 section 2.3)**: a static procedure-to-role matrix classifies every Connect RPC (public: setup, login, onboarding status; admin: everything else). An unclassified procedure is rejected with an internal error at request time, and a coverage test enumerates the generated protobuf descriptor so a new RPC cannot ship unclassified. Enforcement lives in one interceptor wrapping unary and streaming calls alike; handlers never re-check.
+- **Fail-Closed Authorization (docs/32 section 2.3)**: a static procedure-to-role matrix classifies every Connect RPC (public: setup, login, onboarding status; admin: everything else). An unclassified procedure is rejected with an internal error at request time, and a coverage test enumerates the generated protobuf descriptor so a new RPC cannot ship unclassified. Enforcement covers unary and streaming calls alike: the session and role are checked before the request is read, and again before the handler runs (section 8). Handlers never re-check.
 
 ## 6. Transport Security & Reverse-Proxy TLS Termination
 
@@ -93,3 +93,30 @@ runner container:
 
 Package-parity scope and the full tiering rationale are documented in
 [docs/18-runner-image-package-parity.md](18-runner-image-package-parity.md).
+
+---
+
+## 8. Request Size Limits
+
+On the management listeners (the direct HTTP port and the Tailscale listener) the session and role are checked before the request is read, and again before the handler runs. A call to a procedure that needs a session is refused before its message is read. Calls that need no session have a smaller limit. There is no setting for either limit.
+
+The first check is a Connect request gate (docs/32 §2.1). The second is an interceptor, which runs once the request is in: it reads the session and user from the database again, and the handler runs as the user it finds. For a protected procedure it fails closed. It does not renew, delete or otherwise change a session.
+
+
+| Procedures | Message limit | Largest legitimate request |
+| --- | --- | --- |
+| Callable without a session (the public bucket of the role matrix) | **16 KiB** (`server.MaxPublicRPCMessageBytes`) | A passkey assertion, a few KiB |
+| All others, and any other route | **1 MiB** (`server.MaxRPCMessageBytes`) | A GitHub App private key or a pool's target list, a few tens of KiB at the very most |
+
+Each limit applies in two places, because neither is enough alone:
+
+| Where | What it bounds |
+| --- | --- |
+| Echo middleware, every route: the HTTP body, at the message limit plus 5 bytes (one message and its envelope prefix) | What is read from a client at all. A declared `Content-Length` over the limit is refused without reading the body, and the connection is closed (on HTTP/2 it is retired with `GOAWAY` once its open streams finish). A chunked body is cut off at the limit; the connection is then closed, or on HTTP/2 only the stream is reset. |
+| `BinaryConnectHandlerOptions`, every Connect handler: each message, as sent and after decompression | What a compressed message may expand to. The gzip decompressor stops one byte past the limit, so the rest is never expanded. |
+
+- **Clients** (Connect, gRPC and gRPC-Web alike) get the Connect code `resource_exhausted`, which the web UI shows as the error message of the failed action. A request on a non-RPC route with an oversized `Content-Length` gets `413`.
+- **Without a session**, a call to a procedure that needs one gets `unauthenticated`, or `resource_exhausted` if its declared length is over the limit.
+- **Streams:** every RPC takes a single request message (there are no client-streaming RPCs), so the body limit is also the limit for a whole call. A client-streaming RPC would need its own body limit.
+- **Webhooks:** `POST /hooks/{provider}` has its own 1 MiB cap and `413` in the receiver, on the direct listener and the public Funnel listener alike, and is exempt from the middleware.
+- A new HTTP route is covered by the middleware without further work. A new RPC service must be mounted with `ConnectHandlerOptions`, which carries the session check. A new procedure is refused until it is classified in the role matrix, and takes the 16 KiB limit only if classified public. Tests call every procedure in the schema.

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -341,20 +342,12 @@ func (c SessionConfig) sessionCookie(token string, maxAge int, secure bool) *htt
 	}
 }
 
-// AuthInterceptor enforces valid cookie session authentication on protected procedures (unary and streaming).
+// AuthInterceptor enforces valid cookie session authentication and the role
+// matrix on every procedure, unary and streaming. See handlerOptions for how
+// it plugs into a handler.
 type AuthInterceptor struct {
 	authDB AuthDatabase
 	cfg    SessionConfig
-}
-
-// NewAuthInterceptor returns a Connect Interceptor enforcing valid cookie session authentication
-// on all protected procedures (both unary and streaming), with the fail-closed
-// procedure-to-role matrix (docs/32 §2.3).
-func NewAuthInterceptor(authDB AuthDatabase, cfg SessionConfig) connect.Interceptor {
-	return &AuthInterceptor{
-		authDB: authDB,
-		cfg:    cfg,
-	}
 }
 
 // authenticate validates the request's session cookie, enforces the role
@@ -397,24 +390,52 @@ func (a *AuthInterceptor) authenticate(ctx context.Context, header http.Header, 
 		return nil, "", err
 	}
 
+	userCtx, err := a.authorize(ctx, procedure, sess, user)
+	if err != nil {
+		return nil, "", err
+	}
+	return WithUserContext(ctx, userCtx), renewalCookie, nil
+}
+
+// authorize applies the role matrix to a live session and returns the user
+// the call runs as. A refusal for the role is audited.
+func (a *AuthInterceptor) authorize(ctx context.Context, procedure string, sess db.Session, user db.AdminUser) (*UserContext, error) {
 	markRPCAuthenticated(ctx)
 
-	userCtx := &UserContext{
-		UserID:    user.ID,
-		Username:  user.Username,
-		Role:      user.Role,
-		SessionID: sess.ID,
-	}
-
-	if bucket == bucketAdmin && user.Role != RoleAdmin {
+	if procedureRoles[procedure] == bucketAdmin && user.Role != RoleAdmin {
 		recordAuthAudit(ctx, a.authDB, &user.ID, ActionAuthAccessDenied, authClientIP(ctx), map[string]any{
 			"username":  user.Username,
 			"procedure": procedure,
 		})
-		return nil, "", connect.NewError(connect.CodePermissionDenied, errors.New("admin role required"))
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("admin role required"))
 	}
 
-	return WithUserContext(ctx, userCtx), renewalCookie, nil
+	return &UserContext{
+		UserID:    user.ID,
+		Username:  user.Username,
+		Role:      user.Role,
+		SessionID: sess.ID,
+	}, nil
+}
+
+var errSessionExpired = errors.New("unauthorized: session expired")
+
+// readSession looks up a session and its user, checking both expiry clocks.
+// It writes nothing.
+func (a *AuthInterceptor) readSession(ctx context.Context, tokenHash string, now time.Time) (db.Session, db.AdminUser, error) {
+	sess, err := a.authDB.GetSessionByTokenHash(ctx, tokenHash)
+	if err != nil {
+		return db.Session{}, db.AdminUser{}, connect.NewError(connect.CodeUnauthenticated, errors.New("unauthorized: unknown session"))
+	}
+	if now.After(sess.AbsoluteExpiresAt) || now.After(sess.ExpiresAt) {
+		return db.Session{}, db.AdminUser{}, connect.NewError(connect.CodeUnauthenticated, errSessionExpired)
+	}
+
+	user, err := a.authDB.GetAdminUserById(ctx, sess.UserID)
+	if err != nil {
+		return db.Session{}, db.AdminUser{}, connect.NewError(connect.CodeUnauthenticated, errors.New("unauthorized: unknown user"))
+	}
+	return sess, user, nil
 }
 
 // validateSession resolves a session token hash to a live session and user,
@@ -426,22 +447,12 @@ func (a *AuthInterceptor) validateSession(ctx context.Context, tokenString strin
 	now := time.Now()
 	tokenHash := HashToken(tokenString)
 
-	sess, err := a.authDB.GetSessionByTokenHash(ctx, tokenHash)
+	sess, user, err := a.readSession(ctx, tokenHash, now)
 	if err != nil {
-		return db.Session{}, db.AdminUser{}, "", connect.NewError(connect.CodeUnauthenticated, errors.New("unauthorized: unknown session"))
-	}
-	if now.After(sess.AbsoluteExpiresAt) {
-		_ = a.authDB.DeleteSessionByTokenHash(ctx, tokenHash)
-		return db.Session{}, db.AdminUser{}, "", connect.NewError(connect.CodeUnauthenticated, errors.New("unauthorized: session expired"))
-	}
-	if now.After(sess.ExpiresAt) {
-		_ = a.authDB.DeleteSessionByTokenHash(ctx, tokenHash)
-		return db.Session{}, db.AdminUser{}, "", connect.NewError(connect.CodeUnauthenticated, errors.New("unauthorized: session expired"))
-	}
-
-	user, err := a.authDB.GetAdminUserById(ctx, sess.UserID)
-	if err != nil {
-		return db.Session{}, db.AdminUser{}, "", connect.NewError(connect.CodeUnauthenticated, errors.New("unauthorized: unknown user"))
+		if errors.Is(err, errSessionExpired) {
+			_ = a.authDB.DeleteSessionByTokenHash(ctx, tokenHash)
+		}
+		return db.Session{}, db.AdminUser{}, "", err
 	}
 
 	// Sliding renewal: only slide once past half of the idle window so
@@ -463,37 +474,168 @@ func (a *AuthInterceptor) validateSession(ctx context.Context, tokenString strin
 	return sess, user, setCookie, nil
 }
 
-func (a *AuthInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
+// handlerOptions checks the session and role twice (docs/05 §8): in a
+// request gate, which runs once the headers are in and before the request
+// message is read, and in an interceptor, which runs again before the handler.
+// The gate keeps callers without access from having a message read. The
+// interceptor decides what the handler runs as. The two only work together.
+func (a *AuthInterceptor) handlerOptions() []connect.HandlerOption {
+	return []connect.HandlerOption{
+		connect.WithRequestGate(a.gate),
+		connect.WithInterceptors(sessionInterceptor{auth: a}),
+	}
+}
+
+type gatePassKey struct{}
+
+// gatePass is what the gate leaves for the interceptor. It deliberately does
+// not carry the user: the handler's user comes from the second check.
+type gatePass struct {
+	// setCookie renews the session cookie (docs/32 §3.3). A gate cannot set
+	// response headers, so the interceptor does.
+	setCookie string
+}
+
+// gate refuses a call that has no access before its message is read.
+func (a *AuthInterceptor) gate(ctx context.Context, spec connect.Spec, _ connect.Peer, header http.Header) (context.Context, error) {
+	_, setCookie, err := a.authenticate(ctx, header, spec.Procedure)
+	if err != nil {
+		// A refused call never reaches the interceptors, so tell the call
+		// log here.
+		recordRPCResult(ctx, spec.Procedure, spec.StreamType != connect.StreamTypeUnary, err)
+		return nil, err
+	}
+	return context.WithValue(ctx, gatePassKey{}, gatePass{setCookie: setCookie}), nil
+}
+
+// recheck reads the session and role again for a call that passed the gate,
+// and returns the user the handler runs as, or nil for anonymous access to a
+// public procedure. It does not renew, delete or otherwise change a session.
+// Anything but a public procedure fails closed.
+func (a *AuthInterceptor) recheck(ctx context.Context, procedure string, header http.Header) (*UserContext, error) {
+	public := isPublicProcedure(procedure)
+	if _, passed := ctx.Value(gatePassKey{}).(gatePass); !passed && !public {
+		return nil, connect.NewError(connect.CodeInternal, errors.New("session was not checked"))
+	}
+
+	tokenString := ExtractSessionToken(header)
+	if tokenString == "" {
+		if public {
+			return nil, nil
+		}
+		return nil, connect.NewError(connect.CodeUnauthenticated, errors.New("unauthorized: missing session token"))
+	}
+
+	sess, user, err := a.readSession(ctx, HashToken(tokenString), time.Now())
+	if err != nil {
+		// The call no longer carries a valid session, so the call log
+		// treats it like any other that has none.
+		clearRPCAuthenticated(ctx)
+		if public {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return a.authorize(ctx, procedure, sess, user)
+}
+
+// sessionInterceptor runs the second session check right before the handler
+// and attaches the renewal cookie the gate left.
+type sessionInterceptor struct{ auth *AuthInterceptor }
+
+func (s sessionInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-		authCtx, setCookie, err := a.authenticate(ctx, req.Header(), req.Spec().Procedure)
+		user, err := s.auth.recheck(ctx, req.Spec().Procedure, req.Header())
 		if err != nil {
 			return nil, err
 		}
-		resp, err := next(authCtx, req)
-		if err == nil && setCookie != "" {
-			resp.Header().Add("Set-Cookie", setCookie)
+		if user != nil {
+			ctx = WithUserContext(ctx, user)
+		}
+		resp, err := next(ctx, req)
+		if pass, ok := ctx.Value(gatePassKey{}).(gatePass); ok && pass.setCookie != "" && err == nil {
+			resp.Header().Add("Set-Cookie", pass.setCookie)
 		}
 		return resp, err
 	}
 }
 
-func (a *AuthInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
+func (sessionInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
 	return next
 }
 
-func (a *AuthInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
+func (s sessionInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
 	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
-		authCtx, setCookie, err := a.authenticate(ctx, conn.RequestHeader(), conn.Spec().Procedure)
-		if err != nil {
-			return err
-		}
-		if setCookie != "" {
+		if pass, ok := ctx.Value(gatePassKey{}).(gatePass); ok && pass.setCookie != "" {
 			// Response headers must be set before the handler sends;
 			// streaming responses write them with the first Send.
-			conn.ResponseHeader().Add("Set-Cookie", setCookie)
+			conn.ResponseHeader().Add("Set-Cookie", pass.setCookie)
 		}
-		return next(authCtx, conn)
+		// The handler's context is fixed before the request message is
+		// read, so the user is filled in once the check has passed.
+		checked := &checkedContext{Context: ctx}
+		check := func() error {
+			user, err := s.auth.recheck(ctx, conn.Spec().Procedure, conn.RequestHeader())
+			if err != nil {
+				conn.ResponseHeader().Del("Set-Cookie")
+				return err
+			}
+			checked.user = user
+			return nil
+		}
+		if conn.Spec().StreamType != connect.StreamTypeServer {
+			// The handler reads the messages itself, so check before it.
+			if err := check(); err != nil {
+				return err
+			}
+			return next(checked, conn)
+		}
+		return next(checked, &checkedConn{StreamingHandlerConn: conn, check: check})
 	}
+}
+
+// checkedContext answers for the user of a stream once the second check has
+// named one.
+type checkedContext struct {
+	context.Context
+	user *UserContext
+}
+
+func (c *checkedContext) Value(key any) any {
+	if key == userContextKey && c.user != nil {
+		return c.user
+	}
+	return c.Context.Value(key)
+}
+
+// checkedConn runs the check when a server stream's request has been read to
+// its end, which connect-go does right before it calls the handler.
+type checkedConn struct {
+	connect.StreamingHandlerConn
+	check   func() error
+	checked bool
+	err     error
+}
+
+func (c *checkedConn) Receive(msg any) error {
+	err := c.StreamingHandlerConn.Receive(msg)
+	if !errors.Is(err, io.EOF) {
+		return err
+	}
+	if !c.checked {
+		c.checked, c.err = true, c.check()
+	}
+	if c.err != nil {
+		return c.err
+	}
+	return err
+}
+
+// isPublicProcedure reports whether the role matrix lets a procedure be
+// called without a session. An unclassified procedure is not public.
+func isPublicProcedure(procedure string) bool {
+	bucket, classified := procedureRoles[procedure]
+	return classified && bucket == bucketPublic
 }
 
 // AuthService implements supervisorv1connect.AuthServiceHandler.

@@ -42,7 +42,7 @@ the runner-side auth model (runner registration tokens are unaffected).
 | Transport | HttpOnly cookie only. The `Authorization: Bearer` fallback is **removed** (§2.5) |
 | CSRF | Cookie `SameSite` + POST-only mutations (Connect unary/streaming over POST); no CSRF-token ceremony |
 | Password 2FA | None in this design; passkeys deferred (§2.4) |
-| Enforcement | One Connect interceptor owns authentication + authorization for every procedure, unary and streaming; handlers never re-check |
+| Enforcement | Authentication + authorization sit in front of the handlers for every procedure, unary and streaming: a Connect request gate checks the session and role before the request is read, and an interceptor checks them again before the handler runs (docs/05 §8); handlers never re-check |
 | Failure semantics | Unknown user vs wrong password are indistinguishable (same error, same timing); hash comparison always runs |
 
 ### 2.2 Deliberate deviation: keep `SameSite=Strict`
@@ -70,7 +70,7 @@ assignment, per-user session/passkey scoping) is a separate design. What this
 design ships:
 
 - `admin_users.role TEXT NOT NULL DEFAULT 'admin'` column;
-- a static `procedureRole` map in the interceptor covering **every** RPC in
+- a static `procedureRole` map in the request gate covering **every** RPC in
   `proto/api.proto` (public: SetupAdmin, Login, GetOnboardingStatus, GetAuthStatus;
   admin: everything else);
 - fail-closed behavior: a procedure missing from the map → `CodeInternal`
@@ -125,7 +125,7 @@ additive — a boolean column + longer pair).
    `expires_at = now + idle`, `last_seen_at = now`, `absolute_expires_at = now + absolute`;
 3. `Set-Cookie` per §3.4.
 
-### 3.3 Validation & sliding renewal (interceptor)
+### 3.3 Validation & sliding renewal (request gate)
 
 1. No cookie → `Unauthenticated`.
 2. Unknown `token_hash` → `Unauthenticated`.
@@ -146,6 +146,11 @@ a public procedure degrades to anonymous access instead of `Unauthenticated`
 browser carrying a dead session — the cookie is the operator's only in-app
 recovery path, and the anonymous surface is identical with or without it.
 Protected buckets keep the strict `Unauthenticated` from the list above.
+
+These steps run in the request gate. Before the handler runs, the session, user
+and role are looked up again (docs/05 §8), and the context of step 6 carries
+what that second look finds. It applies the same rules but writes nothing to
+the session: no renewal, no delete.
 
 ### 3.4 Cookie
 

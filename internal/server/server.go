@@ -44,12 +44,13 @@ func BinaryProtocolInterceptor() connect.UnaryInterceptorFunc {
 }
 
 // BinaryConnectHandlerOptions returns the standard Connect HandlerOptions enforcing
-// mandatory binary protocol transport (docs/06 §1).
+// mandatory binary protocol transport (docs/06 §1) and the request message
+// limit (docs/05 §8).
 func BinaryConnectHandlerOptions() []connect.HandlerOption {
-	return []connect.HandlerOption{
+	return append(requestLimitOptions(),
 		connect.WithCodec(DisabledJSONCodec{}),
 		connect.WithInterceptors(connect.UnaryInterceptorFunc(BinaryProtocolInterceptor())),
-	}
+	)
 }
 
 // Options configures New.
@@ -240,6 +241,9 @@ func New(opts Options) *Server {
 	// §3.4, §4.1) so auth, cookies, and audit share one source of truth.
 	e.Use(s.requestInfoMiddleware)
 
+	// Middleware: cap request bodies before anything reads them (docs/05 §8).
+	e.Use(s.limitRequestBodyMiddleware)
+
 	e.GET("/healthz", s.handleHealthz)
 	e.GET("/readyz", s.handleReadyz)
 
@@ -346,7 +350,8 @@ func (s *Server) ConnectHandlerOptions() []connect.HandlerOption {
 	// every other interceptor returns (RUN-316).
 	opts := append([]connect.HandlerOption{connect.WithInterceptors(rpcRecorder{})}, BinaryConnectHandlerOptions()...)
 	if s.authDB != nil {
-		opts = append(opts, connect.WithInterceptors(NewAuthInterceptor(s.authDB, s.sessionCfg)))
+		auth := &AuthInterceptor{authDB: s.authDB, cfg: s.sessionCfg}
+		opts = append(opts, auth.handlerOptions()...)
 	}
 	// Validation runs innermost (after auth): unauthenticated callers get the
 	// auth code on protected RPCs rather than rule feedback (docs/30 §5.3).
