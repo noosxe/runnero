@@ -104,10 +104,7 @@ export function DashboardPage() {
 
       {/* Degraded Pool Warning Banner */}
       {degradedPools.length > 0 && (
-        // The action stays in flow below the text (not the absolute top-right
-        // slot): the alert's reserved right padding is too narrow for the
-        // button, and the long error detail must never run under it.
-        <Alert variant="destructive" className="has-data-[slot=alert-action]:pr-4">
+        <Alert variant="destructive">
           <AlertTriangle />
           <AlertTitle className="font-semibold">
             {degradedPools.length === 1
@@ -126,7 +123,7 @@ export function DashboardPage() {
               {degradedPools[0].lastError}
             </p>
           )}
-          <AlertAction className="static col-start-2 mt-3">
+          <AlertAction>
             <LinkButton
               to={degradedPools.length === 1 ? "/pools/$poolId" : "/pools"}
               params={

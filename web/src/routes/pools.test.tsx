@@ -147,6 +147,14 @@ describe("PoolsPage", () => {
     expect(screen.getByText("Git Authentication Profile Required")).toBeInTheDocument();
     expect(screen.getByText(/Runner pools require upstream credentials/i)).toBeInTheDocument();
     expect(screen.getByText(/Configure Profile →/i)).toBeInTheDocument();
+
+    // The action follows the text in flow; floating over the top-right
+    // corner, a button this wide covers the title and description.
+    const alert = screen.getByRole("alert");
+    const description = alert.querySelector('[data-slot="alert-description"]')!;
+    const action = alert.querySelector('[data-slot="alert-action"]')!;
+    expect(description.compareDocumentPosition(action)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(action).not.toHaveClass("absolute");
   });
 
   it("displays guided empty state when zero pools and no auth profiles exist", () => {
