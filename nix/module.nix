@@ -34,7 +34,10 @@ let
   # data dir and secrets (docs/39 §3.5). PID 1 reads the environment file, so
   # the wrapper never touches the secret itself. The config file goes through
   # SUPERVISOR_CONFIG rather than --config: `import` defines its own local
-  # --config flag (the file to import), which shadows the root one.
+  # --config flag (the file to import), which shadows the root one. With
+  # both --pty and --pipe, systemd-run uses a pty only on a terminal; a
+  # redirected command gets the caller's streams, so that logs (stderr) stay
+  # out of `export > file`.
   adminWrapper = pkgs.writeShellApplication {
     name = "runnero-admin";
     runtimeInputs = [ config.systemd.package ];
@@ -43,7 +46,7 @@ let
         echo "runnero-admin: must be run as root (try: sudo runnero-admin $*)" >&2
         exit 1
       fi
-      exec systemd-run --pty --wait --collect --quiet \
+      exec systemd-run --pty --pipe --wait --collect --quiet \
         --uid=runnero --gid=runnero \
         -p EnvironmentFile=${cfg.environmentFile} \
         -p WorkingDirectory=${stateDir} \

@@ -241,6 +241,9 @@ pkgs.testers.runNixOSTest {
         out = machine.succeed("runnero-admin backup")
         assert "Successfully created backup snapshot" in out, f"unexpected backup output: {out!r}"
         machine.succeed("ls /var/lib/runnero/backups/supervisor-*.db")
+        out = machine.succeed("runnero-admin export 2>/tmp/export.log")
+        assert out.startswith("version:") and '"msg"' not in out, f"export stdout is not only YAML: {out!r}"
+        machine.succeed("grep -F 'database opened successfully' /tmp/export.log")
         machine.fail("su -s /bin/sh runnero -c 'runnero-admin version'")
 
     with subtest("no store leak of the secrets"):
