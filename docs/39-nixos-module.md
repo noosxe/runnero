@@ -241,7 +241,7 @@ container they run via `docker exec`. The module adds a small wrapper to
 
 ```
 runnero-admin <subcommand> [args…]
-  → systemd-run --pty --wait --collect --quiet \
+  → systemd-run --pty --pipe --wait --collect --quiet \
       --uid=runnero --gid=runnero \
       -p EnvironmentFile=<environmentFile> \
       -p WorkingDirectory=/var/lib/runnero \
@@ -259,7 +259,11 @@ import), which shadows the root flag, so `--config <configFile> import
 It must be run as root (or via sudo), which is the right bar for resetting an
 admin password or decrypting an export. `systemd-run` means the wrapper never
 reads the secret file itself — PID 1 loads it exactly as for the service —
-and `--pty` keeps `reset-password`'s interactive prompt working. Concurrent
+and `--pty` keeps `reset-password`'s interactive prompt working. `--pipe`
+makes `systemd-run` use the pseudo-terminal only when stdin, stdout and stderr
+are all terminals. Otherwise the command inherits the caller's streams, so
+`sudo runnero-admin export > file.yml` writes only the YAML and the log lines
+stay on stderr (docs/06 §1). Concurrent
 use with the running daemon follows the existing semantics of each subcommand
 (unchanged; docs/backup-and-recovery).
 
