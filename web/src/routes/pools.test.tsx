@@ -155,6 +155,9 @@ describe("PoolsPage", () => {
     const action = alert.querySelector('[data-slot="alert-action"]')!;
     expect(description.compareDocumentPosition(action)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(action).not.toHaveClass("absolute");
+    // Beside an icon, auto-placement would put the action in the icon's
+    // column and widen it, squeezing the text.
+    expect(action).toHaveClass("group-has-[>svg]/alert:col-start-2");
   });
 
   it("displays guided empty state when zero pools and no auth profiles exist", () => {
