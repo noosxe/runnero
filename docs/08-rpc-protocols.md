@@ -668,7 +668,7 @@ The supervisor writes one log record for every ConnectRPC request (any path unde
 | `outcome` | Level | Meaning |
 | --- | --- | --- |
 | `ok` | Debug | Success. |
-| `error` | Warn | The call ended with a non-OK code, including requests refused before the handler (authentication, origin, content type, malformed message, unknown procedure). |
+| `error` | Warn | The call ended with a non-OK code, including requests refused before the handler (authentication, origin, content type, request size limit, malformed message, unknown procedure). |
 | `write_failed` | Warn | Writing or flushing the response failed. `code` says what the handler returned. |
 | `client_gone` | Warn | A unary call whose client left before the response was complete. With `code=ok` the action **was performed**, but the browser never saw the answer. |
 | `slow` | Warn | A successful unary call that took 5 seconds or more. Streams are never slow. |

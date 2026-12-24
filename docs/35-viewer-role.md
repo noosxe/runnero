@@ -238,7 +238,8 @@ foundation exactly as docs/32 §2.3 staged it — the doc's OQ-5 split
   the recovery of last resort.
 - **Live role resolution** means stolen-session blast radius shrinks the
   moment the role changes — no revocation gap, no "wait for the token to
-  expire".
+  expire". The session and role are checked before the request is read, and
+  again before the handler runs (docs/05 §8).
 - **Viewer trust boundary is explicit:** viewers read job logs (workflow
   output) and fleet topology (pool/runner names, statuses). An operator
   grants viewer only to identities trusted at that level; everything

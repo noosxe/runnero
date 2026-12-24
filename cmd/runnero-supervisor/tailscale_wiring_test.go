@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/noosxe/runnero/internal/pb/supervisor/v1/supervisorv1connect"
+	"github.com/noosxe/runnero/internal/server"
 	"github.com/noosxe/runnero/internal/tailscale"
 )
 
@@ -222,6 +226,25 @@ func TestDaemonTailscaleEnabledServesBothListeners(t *testing.T) {
 	defer func() { _ = healthResp.Body.Close() }()
 	if healthResp.StatusCode != http.StatusOK {
 		t.Fatalf("tailnet GET /healthz = %d, want 200", healthResp.StatusCode)
+	}
+
+	// The tailnet listener applies the request size limit too (docs/05 §8),
+	// to a declared length and to a chunked body alike.
+	loginURL := fmt.Sprintf("http://%s%s", node.tailnetLn.Addr(), supervisorv1connect.AuthServiceLoginProcedure)
+	oversized := make([]byte, server.MaxPublicRPCMessageBytes+6)
+	for name, body := range map[string]io.Reader{
+		"declared": bytes.NewReader(oversized),
+		"chunked":  io.MultiReader(bytes.NewReader(oversized)),
+	} {
+		resp, err := http.Post(loginURL, "application/proto", body)
+		if err != nil {
+			t.Fatalf("%s oversized POST to tailnet: %v", name, err)
+		}
+		reply, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusTooManyRequests || !bytes.Contains(reply, []byte(`"resource_exhausted"`)) {
+			t.Fatalf("%s oversized POST to tailnet = %d %q (%v), want resource_exhausted", name, resp.StatusCode, reply, err)
+		}
 	}
 }
 
