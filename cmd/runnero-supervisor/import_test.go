@@ -326,10 +326,38 @@ func TestImportConfirmationPrompt(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "cancelled") {
 				t.Errorf("error = %v, want a cancellation", err)
 			}
-			if got := strings.Contains(out, warning); got != (mode == "overwrite") {
-				t.Errorf("prompt mentions deletion = %v in %s mode: %q", got, mode, out)
+			for _, text := range []string{warning, overwriteLoss} {
+				if got := strings.Contains(out, text); got != (mode == "overwrite") {
+					t.Errorf("prompt contains %q = %v in %s mode: %q", text, got, mode, out)
+				}
 			}
 			f.assertContents(t, []string{"keep-pool"}, []string{"keep-prof"})
+		})
+	}
+}
+
+// TestImportWarnsOnStderrWithYes checks that an unprompted overwrite still says
+// what it loses, without touching stdout.
+func TestImportWarnsOnStderrWithYes(t *testing.T) {
+	for _, mode := range []string{"overwrite", "merge"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newImportFixture(t)
+			path := f.file(t, "seed.yml", importProfiles("new-prof"))
+			root := NewRootCommand()
+			stdout, stderr := &strings.Builder{}, &strings.Builder{}
+			root.SetOut(stdout)
+			root.SetErr(stderr)
+			root.SetArgs([]string{"import", "--config", path, "--mode", mode, "--yes"})
+			if err := root.Execute(); err != nil {
+				t.Fatalf("import: %v", err)
+			}
+			if got := strings.Contains(stderr.String(), overwriteLoss); got != (mode == "overwrite") {
+				t.Errorf("stderr warns = %v in %s mode: %q", got, mode, stderr)
+			}
+			want := "Successfully imported configuration from " + path + " (mode: " + mode + ")\n"
+			if stdout.String() != want {
+				t.Errorf("stdout = %q, want %q", stdout, want)
+			}
 		})
 	}
 }

@@ -11,16 +11,20 @@ import (
 )
 
 // newExportCommand creates the `supervisor export` subcommand: exports current
-// database state as sanitized YAML for backup or GitOps versioning (docs/02-architecture-design.md §4).
+// database state as sanitized YAML for seeding and versioning configuration
+// (docs/02-architecture-design.md §4).
 func newExportCommand() *cobra.Command {
 	var outputPath string
 
 	cmd := &cobra.Command{
 		Use:   "export",
 		Short: "Export current database state as sanitized YAML",
-		Long: `Export outputs the database state as sanitized YAML for GitOps versioning
-or backup. All credentials and private keys are replaced with placeholders or reference keys;
-zero plaintext secrets are ever exported.`,
+		Long: `Export outputs the database state as sanitized YAML for seeding and versioning
+configuration. All credentials and private keys are replaced with placeholders or reference keys;
+zero plaintext secrets are ever exported.
+
+An export holds no secrets and is not a full backup: it also leaves out history and
+all but the first target of each pool. Use the backup command to back up the database.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			derivedKeys, err := keys.Derive(cfg.DBEncryptionKey)
 			if err != nil {
