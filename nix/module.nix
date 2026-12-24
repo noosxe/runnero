@@ -50,8 +50,13 @@ let
     text = ''
       # For a closed stream, systemd-run would hand the unit one of its own
       # descriptors. Bash may leave this script open on the lowest closed one,
-      # which then counts as closed too.
-      closed() { [ ! -e "/proc/$$/fd/$1" ] || [ "/proc/$$/fd/$1" -ef "$0" ]; }
+      # which then counts as closed too. Only the link in /proc is tested: its
+      # target may refuse root a stat (a FUSE mount without allow_root) while
+      # the stream is open. Without a readable /proc, streams count as open.
+      closed() {
+        [ -x "/proc/$$/fd" ] || return 1
+        [ ! -L "/proc/$$/fd/$1" ] || [ "/proc/$$/fd/$1" -ef "$0" ]
+      }
       if closed 0; then exec </dev/null; fi
       if closed 1; then exec >/dev/null; fi
       if closed 2; then exec 2>/dev/null; fi

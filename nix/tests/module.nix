@@ -206,7 +206,16 @@ pkgs.testers.runNixOSTest {
       ];
       virtualisation.docker.enable = true;
       security.pki.certificateFiles = [ "${tlsCert}/cert.pem" ];
-      environment.systemPackages = [ pkgs.curl ];
+      environment.systemPackages = [
+        pkgs.bindfs
+        pkgs.curl
+      ];
+      programs.fuse.enable = true;
+      users.users.alice = {
+        isNormalUser = true;
+        extraGroups = [ "wheel" ];
+      };
+      security.sudo.wheelNeedsPassword = false;
 
       services.runnero = {
         enable = true;
@@ -321,6 +330,19 @@ pkgs.testers.runNixOSTest {
         out = machine.succeed("runnero-admin export <&- 2>/dev/null")
         assert out.startswith("version:"), f"export with stdin closed: {out!r}"
         machine.succeed("runnero-admin export >&- 2>/dev/null")
+
+    with subtest("runnero-admin writing to a FUSE mount root cannot stat"):
+        alice = "su -l alice -c "
+        machine.succeed(alice + "'mkdir /tmp/fuse-src /tmp/fuse && bindfs --no-allow-other /tmp/fuse-src /tmp/fuse'")
+        machine.fail("stat /tmp/fuse")
+        # The user's shell opens the files; sudo hands them to the wrapper.
+        machine.succeed(
+            alice + "'sudo runnero-admin export > /tmp/fuse/export.yml 2> /tmp/fuse/export.log'"
+        )
+        out = machine.succeed(alice + "'cat /tmp/fuse/export.yml'")
+        assert out.startswith("version:"), f"export to the FUSE mount wrote {out!r}"
+        machine.succeed(alice + "'grep -F \"database opened successfully\" /tmp/fuse/export.log'")
+        machine.succeed(alice + "'fusermount3 -u /tmp/fuse'")
 
     with subtest("runnero-admin with redirected streams"):
         pty_run = "${pkgs.python3.interpreter} ${ptyRun}"
