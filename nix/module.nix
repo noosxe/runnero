@@ -48,6 +48,14 @@ let
       pkgs.coreutils
     ];
     text = ''
+      # For a closed stream, systemd-run would hand the unit one of its own
+      # descriptors. Bash may leave this script open on the lowest closed one,
+      # which then counts as closed too.
+      closed() { [ ! -e "/proc/$$/fd/$1" ] || [ "/proc/$$/fd/$1" -ef "$0" ]; }
+      if closed 0; then exec </dev/null; fi
+      if closed 1; then exec >/dev/null; fi
+      if closed 2; then exec 2>/dev/null; fi
+
       if [ "$(id -u)" -ne 0 ]; then
         echo "runnero-admin: must be run as root (try: sudo runnero-admin $*)" >&2
         exit 1

@@ -68,19 +68,25 @@ let
   };
 
   # Runs a shell command with a terminal for its standard streams, apart from
-  # those the command redirects itself. With --interrupt, types Ctrl-C once
-  # the runnero-admin unit is up.
+  # those the command redirects itself. With a signal name, the command is a
+  # runnero-admin import that waits for an answer on /tmp/answer: once it has
+  # prompted, it is interrupted, and then given "y". The writing end of the
+  # FIFO stays open throughout, so a unit left behind stays up to read it.
   ptyRun = pkgs.writeText "pty-run.py" ''
-    import os, pty, select, subprocess, sys, time
+    import os, pty, select, signal, subprocess, sys, time
 
-    interrupt = sys.argv[1] == "--interrupt"
+    how, command = sys.argv[1], sys.argv[2]
+    if how != "run":
+        answer = os.open("/tmp/answer", os.O_RDWR)
+        if os.path.exists("/tmp/import.log"):
+            os.remove("/tmp/import.log")
     pid, fd = pty.fork()
     if pid == 0:
-        os.execvp("bash", ["bash", "-c", sys.argv[-1]])
+        os.execvp("bash", ["bash", "-c", command])
 
 
     def drain():
-        while select.select([fd], [], [], 0.1)[0]:
+        while fd is not None and select.select([fd], [], [], 0.1)[0]:
             try:
                 data = os.read(fd, 4096)
             except OSError:
@@ -90,18 +96,28 @@ let
             sys.stdout.write(data.decode(errors="replace"))
 
 
-    def unit_up():
-        units = ["systemctl", "list-units", "--plain", "--no-legend", "runnero-admin-*"]
-        return b"runnero-admin-" in subprocess.check_output(units)
+    def prompted():
+        try:
+            with open("/tmp/import.log") as log:
+                return "[y/N]" in log.read()
+        except FileNotFoundError:
+            return False
 
 
     deadline = time.time() + 60
-    if interrupt:
-        while not unit_up():
-            assert time.time() < deadline, "no unit appeared"
+    if how != "run":
+        while not prompted():
+            assert time.time() < deadline, "no prompt appeared"
             drain()
-        time.sleep(1)
-        os.write(fd, b"\x03")
+            time.sleep(0.1)
+        if how == "int":
+            os.write(fd, b"\x03")
+        elif how == "term":
+            os.kill(pid, signal.SIGTERM)
+        else:
+            assert how == "hup", how
+            os.close(fd)
+            fd = None
     while True:
         done, status = os.waitpid(pid, os.WNOHANG)
         drain()
@@ -110,6 +126,11 @@ let
         assert time.time() < deadline, "command did not return"
         time.sleep(0.1)
     print("EXIT", os.waitstatus_to_exitcode(status))
+    if how != "run":
+        units = ["systemctl", "list-units", "--plain", "--no-legend", "runnero-admin-*"]
+        print("UNITS", subprocess.check_output(units, text=True).split()[:1])
+        os.write(answer, b"y\n")
+        time.sleep(3)
   '';
 
   # --- VM test --------------------------------------------------------------
@@ -294,35 +315,53 @@ pkgs.testers.runNixOSTest {
         machine.succeed("grep -F 'database opened successfully' /tmp/export.log")
         machine.fail("su -s /bin/sh runnero -c 'runnero-admin version'")
 
+    with subtest("runnero-admin with closed streams"):
+        out = machine.succeed("runnero-admin export 2>&-")
+        assert out.startswith("version:"), f"export with stderr closed: {out!r}"
+        out = machine.succeed("runnero-admin export <&- 2>/dev/null")
+        assert out.startswith("version:"), f"export with stdin closed: {out!r}"
+        machine.succeed("runnero-admin export >&- 2>/dev/null")
+
     with subtest("runnero-admin with redirected streams"):
         pty_run = "${pkgs.python3.interpreter} ${ptyRun}"
-        machine.succeed(
-            "printf '%s\\n' 'version: \"1.0\"' 'auth_profiles:' '  vm_cli:'"
-            " '    auth_method: pat' '    token: \"x\"' > /tmp/seed.yml"
-            " && chmod 644 /tmp/seed.yml"
-        )
-        imp = "runnero-admin import --mode merge --config /tmp/seed.yml"
 
-        def imported():
-            return "vm_cli" in machine.succeed("runnero-admin export 2>/dev/null")
+        # Writes a seed file holding one profile of the given name, and
+        # returns the command that imports it.
+        def seed(name):
+            machine.succeed(
+                "printf '%s\\n' 'version: \"1.0\"' 'auth_profiles:' '  " + name + ":'"
+                " '    auth_method: pat' '    token: \"x\"' > /tmp/" + name + ".yml"
+                " && chmod 644 /tmp/" + name + ".yml"
+            )
+            return f"runnero-admin import --mode merge --config /tmp/{name}.yml"
+
+        def imported(name):
+            return name in machine.succeed("runnero-admin export 2>/dev/null")
 
         # Output redirected, stdin a terminal: the prompt gets no input.
+        imp = seed("vm_cli")
         out = machine.succeed(f"{pty_run} run '{imp} > /tmp/import.log'")
         assert "EXIT 1" in out and "pipe the answer in" in out, f"unexpected output: {out!r}"
-        assert not imported(), "import without confirmation changed the database"
+        assert not imported("vm_cli"), "import without confirmation changed the database"
 
-        # Ctrl-C while the command waits for input stops its unit.
+        # A signal while the command waits for input stops its unit.
         machine.succeed("mkfifo /tmp/answer")
-        out = machine.succeed(
-            f"exec 3<>/tmp/answer; {pty_run} --interrupt 'exec {imp} < /tmp/answer > /tmp/import.log'"
-        )
-        assert "EXIT 130" in out, f"unexpected output: {out!r}"
-        left = machine.succeed("systemctl list-units --plain --no-legend 'runnero-admin-*'")
-        assert left.strip() == "", f"unit survived Ctrl-C: {left!r}"
-        assert not imported(), "interrupted import changed the database"
+        failures = []
+        for how, status in (("int", 130), ("term", 143), ("hup", 129)):
+            name = f"vm_cli_{how}"
+            imp = seed(name)
+            out = machine.succeed(f"{pty_run} {how} 'exec {imp} < /tmp/answer > /tmp/import.log'")
+            if f"EXIT {status}" not in out:
+                failures.append(f"{how}: unexpected output {out!r}")
+            if "UNITS []" not in out:
+                failures.append(f"{how}: the unit survived: {out!r}")
+            if imported(name):
+                failures.append(f"{how}: the interrupted import changed the database")
+        assert not failures, "\n".join(failures)
 
+        imp = seed("vm_cli")
         machine.succeed(f"echo y | {imp}")
-        assert imported(), "piped confirmation did not import"
+        assert imported("vm_cli"), "piped confirmation did not import"
 
     with subtest("no store leak of the secrets"):
         for secret in (key, authkey):
