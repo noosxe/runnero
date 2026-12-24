@@ -299,6 +299,19 @@ pools:
     memory_limit: "4g"
 ```
 
+### Re-import
+
+`import` reads the file named by `--config` (`supervisor import --config seed.yml`). Without that flag it fails and changes nothing: `SUPERVISOR_CONFIG` names the settings file and is never imported in its place. On this subcommand the flag names the file to import wherever it stands, so `supervisor --config <file> import` means the same.
+
+`--mode overwrite` (the default) deletes all existing auth profiles and pools, then imports the file. Before opening the database, and even with `--yes`, it refuses:
+
+- the settings file itself, including through a symlink or a relative path;
+- a file that declares neither pools nor auth profiles. Unknown keys are ignored when parsing, so an unrelated YAML file would otherwise read as an empty configuration.
+
+A file with only one of the two sections is accepted. Because overwrite removes the existing auth profiles first, its pools must refer to profiles declared in the same file.
+
+`--mode merge` deletes nothing: it creates what is missing and updates what matches by name.
+
 ---
 
 ## 5. Health & Readiness Endpoints
