@@ -67,6 +67,51 @@ let
     ];
   };
 
+  # Runs a shell command with a terminal for its standard streams, apart from
+  # those the command redirects itself. With --interrupt, types Ctrl-C once
+  # the runnero-admin unit is up.
+  ptyRun = pkgs.writeText "pty-run.py" ''
+    import os, pty, select, subprocess, sys, time
+
+    interrupt = sys.argv[1] == "--interrupt"
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvp("bash", ["bash", "-c", sys.argv[-1]])
+
+
+    def drain():
+        while select.select([fd], [], [], 0.1)[0]:
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                return
+            if not data:
+                return
+            sys.stdout.write(data.decode(errors="replace"))
+
+
+    def unit_up():
+        units = ["systemctl", "list-units", "--plain", "--no-legend", "runnero-admin-*"]
+        return b"runnero-admin-" in subprocess.check_output(units)
+
+
+    deadline = time.time() + 60
+    if interrupt:
+        while not unit_up():
+            assert time.time() < deadline, "no unit appeared"
+            drain()
+        time.sleep(1)
+        os.write(fd, b"\x03")
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        drain()
+        if done:
+            break
+        assert time.time() < deadline, "command did not return"
+        time.sleep(0.1)
+    print("EXIT", os.waitstatus_to_exitcode(status))
+  '';
+
   # --- VM test --------------------------------------------------------------
   # tsnet resolves the control URL through DNS, not /etc/hosts, so the
   # control server is addressed by its VM IP (first node on vlan 1).
@@ -134,7 +179,10 @@ pkgs.testers.runNixOSTest {
       imports = [ self.nixosModules.default ];
 
       virtualisation.memorySize = 2048;
-      virtualisation.additionalPaths = [ sleeperImage ];
+      virtualisation.additionalPaths = [
+        sleeperImage
+        ptyRun
+      ];
       virtualisation.docker.enable = true;
       security.pki.certificateFiles = [ "${tlsCert}/cert.pem" ];
       environment.systemPackages = [ pkgs.curl ];
@@ -245,6 +293,36 @@ pkgs.testers.runNixOSTest {
         assert out.startswith("version:") and '"msg"' not in out, f"export stdout is not only YAML: {out!r}"
         machine.succeed("grep -F 'database opened successfully' /tmp/export.log")
         machine.fail("su -s /bin/sh runnero -c 'runnero-admin version'")
+
+    with subtest("runnero-admin with redirected streams"):
+        pty_run = "${pkgs.python3.interpreter} ${ptyRun}"
+        machine.succeed(
+            "printf '%s\\n' 'version: \"1.0\"' 'auth_profiles:' '  vm_cli:'"
+            " '    auth_method: pat' '    token: \"x\"' > /tmp/seed.yml"
+            " && chmod 644 /tmp/seed.yml"
+        )
+        imp = "runnero-admin import --mode merge --config /tmp/seed.yml"
+
+        def imported():
+            return "vm_cli" in machine.succeed("runnero-admin export 2>/dev/null")
+
+        # Output redirected, stdin a terminal: the prompt gets no input.
+        out = machine.succeed(f"{pty_run} run '{imp} > /tmp/import.log'")
+        assert "EXIT 1" in out and "pipe the answer in" in out, f"unexpected output: {out!r}"
+        assert not imported(), "import without confirmation changed the database"
+
+        # Ctrl-C while the command waits for input stops its unit.
+        machine.succeed("mkfifo /tmp/answer")
+        out = machine.succeed(
+            f"exec 3<>/tmp/answer; {pty_run} --interrupt 'exec {imp} < /tmp/answer > /tmp/import.log'"
+        )
+        assert "EXIT 130" in out, f"unexpected output: {out!r}"
+        left = machine.succeed("systemctl list-units --plain --no-legend 'runnero-admin-*'")
+        assert left.strip() == "", f"unit survived Ctrl-C: {left!r}"
+        assert not imported(), "interrupted import changed the database"
+
+        machine.succeed(f"echo y | {imp}")
+        assert imported(), "piped confirmation did not import"
 
     with subtest("no store leak of the secrets"):
         for secret in (key, authkey):

@@ -34,24 +34,68 @@ let
   # data dir and secrets (docs/39 §3.5). PID 1 reads the environment file, so
   # the wrapper never touches the secret itself. The config file goes through
   # SUPERVISOR_CONFIG rather than --config: `import` defines its own local
-  # --config flag (the file to import), which shadows the root one. With
-  # both --pty and --pipe, systemd-run uses a pty only on a terminal; a
-  # redirected command gets the caller's streams, so that logs (stderr) stay
-  # out of `export > file`.
+  # --config flag (the file to import), which shadows the root one.
+  #
+  # On a terminal the command gets a pty, which takes the unit down with it.
+  # With any stream redirected a pty would merge stderr into stdout, so the
+  # unit gets the caller's streams instead. It then survives systemd-run, so
+  # the wrapper stops it on a signal, and it never gets the terminal as stdin:
+  # an orphan reading it would take what is typed at the shell next.
   adminWrapper = pkgs.writeShellApplication {
     name = "runnero-admin";
-    runtimeInputs = [ config.systemd.package ];
+    runtimeInputs = [
+      config.systemd.package
+      pkgs.coreutils
+    ];
     text = ''
       if [ "$(id -u)" -ne 0 ]; then
         echo "runnero-admin: must be run as root (try: sudo runnero-admin $*)" >&2
         exit 1
       fi
-      exec systemd-run --pty --pipe --wait --collect --quiet \
-        --uid=runnero --gid=runnero \
-        -p EnvironmentFile=${cfg.environmentFile} \
-        -p WorkingDirectory=${stateDir} \
-        --setenv=SUPERVISOR_CONFIG=${configFile} \
-        ${lib.getExe cfg.package} "$@"
+      unit="runnero-admin-$$-$RANDOM.service"
+      run=(
+        systemd-run --wait --collect --quiet --unit="$unit"
+        --uid=runnero --gid=runnero
+        -p EnvironmentFile=${cfg.environmentFile}
+        -p WorkingDirectory=${stateDir}
+        --setenv=SUPERVISOR_CONFIG=${configFile}
+      )
+
+      if [ -t 0 ] && [ -t 1 ] && [ -t 2 ]; then
+        exec "''${run[@]}" --pty ${lib.getExe cfg.package} "$@"
+      fi
+
+      no_input=
+      if [ -t 0 ]; then
+        exec </dev/null
+        no_input=1
+      fi
+
+      # Stops until systemd-run has returned: the signal may arrive before
+      # the unit exists.
+      # shellcheck disable=SC2329 # called by the traps below
+      stop() {
+        trap "" INT TERM HUP
+        while :; do
+          systemctl stop "$unit" >/dev/null 2>&1 || true
+          kill -0 "''${!:-}" 2>/dev/null || break
+          sleep 0.1
+        done
+        exit "$1"
+      }
+      trap 'stop 130' INT
+      trap 'stop 143' TERM
+      trap 'stop 129' HUP
+
+      # In the background, so that bash runs the traps while waiting.
+      "''${run[@]}" --pipe ${lib.getExe cfg.package} "$@" <&0 &
+      status=0
+      wait "$!" || status=$?
+      if [ "$status" -ne 0 ] && [ -n "$no_input" ]; then
+        echo "runnero-admin: output is redirected, so the command could not read from the terminal." >&2
+        echo "If it asked for confirmation, run it without redirection, pipe the answer in (echo y | runnero-admin ...), or pass --yes to import." >&2
+      fi
+      exit "$status"
     '';
   };
 in
