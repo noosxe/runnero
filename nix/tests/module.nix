@@ -217,6 +217,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("readiness: database, pool loop, Docker socket"):
         machine.wait_until_succeeds("curl -fsS http://127.0.0.1:8090/readyz", timeout=120)
+        # The rendered settings file is not a seed (docs/02 §4).
+        machine.fail("journalctl -u runnero.service --no-pager | grep -F 'importing seed data'")
 
     with subtest("process identity and Docker access scope"):
         pid = machine.succeed("systemctl show -P MainPID runnero.service").strip()

@@ -137,7 +137,7 @@ Everything under `services.runnero`:
 | :--- | :--- | :--- | :--- |
 | `enable` | bool | `false` | |
 | `package` | package | the flake's `packages.<system>.default` | Override to use a different build. |
-| `settings` | freeform YAML (`pkgs.formats.yaml`) | see below | Rendered to a config file passed as `--config`. Keys are the existing config-file keys (`internal/config/config.go` `envKeys`), so the doc for every knob is the existing docs. |
+| `settings` | freeform YAML (`pkgs.formats.yaml`) | see below | Rendered to a config file passed as `--config`. Keys are the existing config-file keys (`internal/config/config.go` `envKeys`), so the doc for every knob is the existing docs. Settings only: it is never a first-boot seed. The seed paths are in docs/02 §4; with the module's data dir the first one is `/var/lib/runnero/config.yml`. |
 | `environmentFile` | `pathWith { inStore = false; absolute = true; }` | — (required) | Read by systemd as root, loaded into the daemon's environment. Carries `SUPERVISOR_DB_ENCRYPTION_KEY` and any other secret (§5.1). |
 | `openFirewall` | bool | `false` | Opens `settings.port` on TCP. |
 
