@@ -1,6 +1,6 @@
 import React from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   useOnboardingStatus,
@@ -12,6 +12,7 @@ import {
   useRevokeOtherSessions,
   useImageUpdates,
   IMAGE_PULL_POLL_MS,
+  IMAGE_IDLE_POLL_MS,
 } from "./query-hooks";
 import { onboardingClient, poolClient, authClient, imageClient } from "./transport";
 
@@ -207,7 +208,7 @@ describe("TanStack Query hooks with ConnectRPC", () => {
   });
 
   it(
-    "useImageUpdates polls while a pull runs and stops when it ends",
+    "useImageUpdates polls while a pull runs and slows down when it ends",
     async () => {
       const list = vi
         .spyOn(imageClient, "listImageUpdates")
@@ -224,4 +225,22 @@ describe("TanStack Query hooks with ConnectRPC", () => {
     },
     3 * IMAGE_PULL_POLL_MS + 4000,
   );
+
+  it("useImageUpdates notices a pull started elsewhere", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(imageClient, "listImageUpdates")
+        .mockResolvedValueOnce({ updates: [{ status: "available" }] } as any)
+        .mockResolvedValue({ updates: [{ status: "pulling" }] } as any);
+
+      const { result } = renderHook(() => useImageUpdates(), { wrapper });
+      await act(() => vi.advanceTimersByTimeAsync(100));
+      expect(result.current.data?.[0].status).toBe("available");
+
+      await act(() => vi.advanceTimersByTimeAsync(IMAGE_IDLE_POLL_MS));
+      expect(result.current.data?.[0].status).toBe("pulling");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

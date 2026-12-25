@@ -25,7 +25,7 @@ const mockPools = [
   },
 ];
 
-const mockUpdates = [
+let mockUpdates = [
   {
     id: 101n,
     poolId: 1n,
@@ -142,6 +142,18 @@ describe("SettingsPage", () => {
     expect(screen.getByText("Runner Image Update Management")).toBeInTheDocument();
     expect(screen.getByText("Pending Image Notifications")).toBeInTheDocument();
     expect(screen.getAllByText("pool-arm64-prod").length).toBeGreaterThan(0);
+  });
+
+  it("counts only pending notifications on the image updates tab", () => {
+    const pending = mockUpdates;
+    mockUpdates = [{ ...pending[0], status: "pulled" }];
+    render(<SettingsPage tab="images" />);
+    mockUpdates = pending;
+
+    expect(screen.getByRole("tab", { name: /runner image updates/i })).toHaveTextContent(
+      /^Runner Image Updates$/,
+    );
+    expect(screen.getByText("No pending image updates.")).toBeInTheDocument();
   });
 
   it("deep-links straight to the users tab for an admin (RUN-283)", () => {

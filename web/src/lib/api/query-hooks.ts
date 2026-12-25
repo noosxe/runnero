@@ -664,8 +664,10 @@ export function useRemovalRecords(filters: RemovalRecordFilters) {
 
 // Image Update Service Hooks (RUN-62)
 // A pull runs in the background after PullImage returns, so the list is polled
-// for as long as it reports one (docs/03 §6).
+// for as long as it reports one (docs/03 §6). A slower poll otherwise notices a
+// pull started elsewhere. Neither runs while the page is hidden.
 export const IMAGE_PULL_POLL_MS = 2000;
+export const IMAGE_IDLE_POLL_MS = 15_000;
 
 export function useImageUpdates(poolId?: bigint) {
   return useQuery({
@@ -675,7 +677,10 @@ export function useImageUpdates(poolId?: bigint) {
       return res.updates;
     },
     refetchInterval: (query) =>
-      query.state.data?.some((u) => u.status === "pulling") ? IMAGE_PULL_POLL_MS : false,
+      query.state.data?.some((u) => u.status === "pulling")
+        ? IMAGE_PULL_POLL_MS
+        : IMAGE_IDLE_POLL_MS,
+    refetchOnWindowFocus: "always",
   });
 }
 
