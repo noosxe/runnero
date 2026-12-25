@@ -40,5 +40,8 @@ node_modules/
 /result-*
 /.scratch/
 
+# Local coding tool task logs
+/.pi/tasks/
+
 # Stray `go build ./tests/e2e/mock/docker` output (default binary name)
 /docker
