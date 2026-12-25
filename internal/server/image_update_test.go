@@ -811,7 +811,7 @@ func TestImagePull_FailureIsSanitizedAndRetryable(t *testing.T) {
 	startTestPull(t, svc, puller)
 	puller.result <- errors.New("denied: password=hunter2 rejected")
 	<-done
-	wantState(t, svc, "failed", "the image was not found, or the registry gives no access to it")
+	wantState(t, svc, "failed", "the pull failed; see the supervisor log for the reason")
 
 	startTestPull(t, svc, puller)
 	wantState(t, svc, "pulling", "")
@@ -908,12 +908,13 @@ func (s *stallingInspector) GetLocalImageDigest(context.Context, string) (string
 	if s.stalled.CompareAndSwap(false, true) {
 		close(s.started)
 		<-s.release
+		return "sha256:old", nil
 	}
-	return "sha256:old", nil
+	return "sha256:new", nil
 }
 
-// A check that read the digests before a pull ended must not bring the update
-// notification back.
+// A check that read the digests before a pull ended reads them again, so it
+// neither brings the notification back nor answers without having looked.
 func TestImagePull_StaleCheckLoses(t *testing.T) {
 	puller, done := newGatedPuller(), make(chan struct{}, 4)
 	image := "example.com/runner:v1"
@@ -935,7 +936,10 @@ func TestImagePull_StaleCheckLoses(t *testing.T) {
 	if err := <-checked; err != nil {
 		t.Fatalf("CheckImageUpdate: %v", err)
 	}
-	wantState(t, svc, "pulled", "")
+	// The second read matched the registry, which drops the pull result.
+	if got := listUpdates(t, svc); len(got) != 0 {
+		t.Fatalf("want no entry after the re-read, got %v", got)
+	}
 }
 
 func sharedImageService(puller ImagePuller, done chan struct{}) *ImageUpdateService {
@@ -995,6 +999,60 @@ func TestImagePull_SameImageFromTwoPools(t *testing.T) {
 	<-done
 
 	want := map[int64]string{1: "pulled", 2: "pulled"}
+	if got := statuses(t, svc); !maps.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// Pool 1 has a notification, pool 2 none. Pool 2's pull fails before pool 1's
+// succeeds: the host has the image, so pool 2 has nothing to report.
+func TestImagePull_SuccessSettlesAnEarlierFailure(t *testing.T) {
+	ctx := context.Background()
+	image := "example.com/runner:v1"
+	results := map[string]chan error{"first": make(chan error), "second": make(chan error)}
+	calls := make(chan string, 2)
+	calls <- "first"
+	calls <- "second"
+	started, done := make(chan struct{}, 2), make(chan struct{}, 2)
+	puller := &mockImagePuller{pullFn: func(context.Context, string) error {
+		call := <-calls
+		started <- struct{}{}
+		return <-results[call]
+	}}
+	svc := sharedImageService(puller, done)
+	svc.FlagUpdate(1, image, "sha256:new")
+
+	for _, pool := range []int64{1, 2} {
+		if _, err := svc.PullImage(ctx, connect.NewRequest(&supervisorv1.PullImageRequest{PoolId: pool})); err != nil {
+			t.Fatalf("PullImage: %v", err)
+		}
+		<-started
+	}
+	results["second"] <- errors.New("connection reset")
+	<-done
+	results["first"] <- nil
+	<-done
+
+	want := map[int64]string{1: "pulled", 2: "pulled"}
+	if got := statuses(t, svc); !maps.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestImagePull_SettlesOtherSpellingsOfTheImage(t *testing.T) {
+	puller, done := newGatedPuller(), make(chan struct{}, 4)
+	database := &mockImageUpdateDB{pools: map[int64]db.RunnerPool{
+		1: {ID: 1, Name: "a", RunnerImage: "ghcr.io/example/runner"},
+	}}
+	svc := NewImageUpdateService(database, puller, WithOnPullComplete(func(int64, error) { done <- struct{}{} }))
+	svc.FlagUpdate(2, "ghcr.io/example/runner:latest", "sha256:new")
+	svc.FlagUpdate(3, "ghcr.io/example/runner:v2", "sha256:other")
+
+	startTestPull(t, svc, puller)
+	puller.result <- nil
+	<-done
+
+	want := map[int64]string{1: "pulled", 2: "pulled", 3: "available"}
 	if got := statuses(t, svc); !maps.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}

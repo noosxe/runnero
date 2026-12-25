@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/distribution/reference"
 	"github.com/noosxe/runnero/internal/config"
 	"github.com/noosxe/runnero/internal/db"
 	supervisorv1 "github.com/noosxe/runnero/internal/pb/supervisor/v1"
@@ -31,6 +32,16 @@ const (
 const (
 	imagePullTimeout = 15 * time.Minute
 )
+
+// imageKey is the image a reference names, however it is spelled: without a tag
+// it means "latest", and without a registry Docker Hub.
+func imageKey(ref string) string {
+	named, err := reference.ParseNormalizedNamed(ref)
+	if err != nil {
+		return ref
+	}
+	return reference.TagNameOnly(named).String()
+}
 
 // runningPull is an image pull that has not ended yet.
 type runningPull struct {
@@ -213,43 +224,31 @@ func (s *ImageUpdateService) CheckImageUpdate(ctx context.Context, req *connect.
 	}
 
 	imageRef := effectiveImage(p)
+	key := imageKey(imageRef)
 
-	s.mu.RLock()
-	pulledBefore := s.pulled[imageRef]
-	s.mu.RUnlock()
+	// Digests read while a pull of this image succeeded may describe the image
+	// it replaced: they are read again, once.
+	var localDigest, remoteDigest string
+	for attempt := 1; ; attempt++ {
+		s.mu.RLock()
+		pulledBefore := s.pulled[key]
+		s.mu.RUnlock()
 
-	var localDigest string
-	if s.inspector != nil {
-		localDigest, _ = s.inspector.GetLocalImageDigest(ctx, imageRef)
-	}
-
-	var remoteDigest string
-	if s.registry != nil {
-		var regErr error
-		remoteDigest, regErr = s.registry.GetRemoteImageDigest(ctx, imageRef)
-		if regErr != nil {
-			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("registry check failed for %q: %w", imageRef, regErr))
+		localDigest, remoteDigest, err = s.readDigests(ctx, imageRef)
+		if err != nil {
+			return nil, err
 		}
-	} else {
-		// Fallback when no registry checker configured
-		remoteDigest = imageRef
-		if strings.Contains(imageRef, ":") {
-			parts := strings.Split(imageRef, ":")
-			remoteDigest = parts[0] + ":latest"
+
+		s.mu.Lock()
+		if s.pulled[key] == pulledBefore {
+			break
+		}
+		s.mu.Unlock()
+		if attempt == 2 {
+			return nil, connect.NewError(connect.CodeAborted, fmt.Errorf("image %q changed while it was checked; check again", imageRef))
 		}
 	}
-
-	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	// A pull of this image succeeded while the digests were being read, so
-	// they may describe the image it replaced.
-	if s.pulled[imageRef] != pulledBefore {
-		return connect.NewResponse(&supervisorv1.CheckImageUpdateResponse{
-			UpdateAvailable: false,
-			Update:          s.view(poolID),
-		}), nil
-	}
 
 	// If local digest is known and matches remote registry digest, image is fully up to date!
 	if localDigest != "" && remoteDigest != "" && localDigest == remoteDigest {
@@ -278,6 +277,30 @@ func (s *ImageUpdateService) CheckImageUpdate(ctx context.Context, req *connect.
 		UpdateAvailable: true,
 		Update:          s.view(poolID),
 	}), nil
+}
+
+// readDigests reads the image's digest on the Docker host, empty if unknown,
+// and in the registry.
+func (s *ImageUpdateService) readDigests(ctx context.Context, imageRef string) (local, remote string, err error) {
+	if s.inspector != nil {
+		local, _ = s.inspector.GetLocalImageDigest(ctx, imageRef)
+	}
+
+	if s.registry != nil {
+		remote, err = s.registry.GetRemoteImageDigest(ctx, imageRef)
+		if err != nil {
+			return "", "", connect.NewError(connect.CodeUnavailable, fmt.Errorf("registry check failed for %q: %w", imageRef, err))
+		}
+		return local, remote, nil
+	}
+
+	// Fallback when no registry checker configured
+	remote = imageRef
+	if strings.Contains(imageRef, ":") {
+		parts := strings.Split(imageRef, ":")
+		remote = parts[0] + ":latest"
+	}
+	return local, remote, nil
 }
 
 // PullImage triggers pulling the latest image for a pool. The pull outlives the
@@ -338,7 +361,7 @@ func (s *ImageUpdateService) startPull(poolID int64, image string) bool {
 	run := runningPull{
 		image:        image,
 		startedAt:    time.Now().UTC().Format(time.RFC3339),
-		pulledBefore: s.pulled[image],
+		pulledBefore: s.pulled[imageKey(image)],
 	}
 	if up, ok := s.updates[poolID]; ok && up.CurrentImage == image {
 		run.id, run.digest = up.Id, up.LatestDigest
@@ -394,25 +417,30 @@ func (s *ImageUpdateService) finishPull(poolID int64, localDigest string, pullEr
 	delete(s.pulls, poolID)
 	up, flagged := s.updates[poolID]
 
+	key := imageKey(run.image)
+
 	// A notification recorded while the pull ran (a concurrent
 	// CheckImageUpdate or FlagUpdate) for a digest this pull did not fetch
 	// must survive a successful pull (RUN-158): deleting it made
 	// DismissImageUpdate return NotFound and dropped the fresh notification.
 	fetched := func(up *supervisorv1.ImageUpdate) bool {
-		return up.Id < run.mark || up.LatestDigest == run.digest ||
+		// One that announces no digest, such as the failed result of a pull
+		// started without a notification, cannot be newer than what was
+		// fetched.
+		return up.Id < run.mark || up.LatestDigest == "" || up.LatestDigest == run.digest ||
 			(localDigest != "" && up.LatestDigest == localDigest)
 	}
 
 	// Another pool may have pulled the same image while this pull failed:
 	// the host has it, so there is no failure to report.
-	if pullErr != nil && s.pulled[run.image] == run.pulledBefore {
+	if pullErr != nil && s.pulled[key] == run.pulledBefore {
 		s.store(poolID, run, imageStatusFailed, pullErrorMessage(run.image, pullErr))
 		return
 	}
 	if pullErr == nil {
-		s.pulled[run.image]++
+		s.pulled[key]++
 		for otherID, other := range s.updates {
-			if otherID != poolID && other.CurrentImage == run.image && fetched(other) {
+			if otherID != poolID && imageKey(other.CurrentImage) == key && fetched(other) {
 				other.Status, other.Error = imageStatusPulled, ""
 			}
 		}

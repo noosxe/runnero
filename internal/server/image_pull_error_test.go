@@ -13,6 +13,7 @@ func TestPullErrorMessage(t *testing.T) {
 		refused = "the registry refused the request: authentication failed or rate limit reached"
 		missing = "the image was not found, or the registry gives no access to it"
 		network = "network error or timeout while reaching the registry or the Docker daemon"
+		local   = "the Docker host refused the operation: permission denied"
 		unknown = "the pull failed; see the supervisor log for the reason"
 	)
 	image := "example.com/denied/runner:v1"
@@ -27,6 +28,12 @@ func TestPullErrorMessage(t *testing.T) {
 		{"Cannot connect to the Docker daemon at unix:///run/custom/docker.sock", network},
 		{`Get "https://cdn.example.com/blob?X-Amz-Signature=abc": received unexpected HTTP status: 500`, unknown},
 		{"pulling image " + image + ": open /var/lib/docker/tmp/x: input/output error", unknown},
+		{"permission denied while trying to connect to the Docker daemon socket", local},
+		{"failed to register layer: open /var/lib/docker/tmp/x: permission denied", local},
+		{`Head "https://ghcr.io/v2/example/runner/manifests/v1": denied`, missing},
+		{"error from registry: denied\ndenied", missing},
+		{"denied: requested access to the resource is denied", missing},
+		{"the request was denied by a plugin", unknown},
 	}
 	for _, tt := range tests {
 		if got := pullErrorMessage(image, errors.New(tt.err)); got != tt.want {
