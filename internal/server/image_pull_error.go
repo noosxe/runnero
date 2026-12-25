@@ -21,9 +21,19 @@ var pullErrorClasses = []struct {
 		"the registry refused the request: authentication failed or rate limit reached",
 		[]string{"toomanyrequests", "too many requests", "rate limit", "unauthorized", "authentication required"},
 	},
+	// A local permission problem, which must not read as the registry's refusal.
+	{
+		"the Docker host refused the operation: permission denied",
+		[]string{"permission denied", "operation not permitted", "read-only file system"},
+	},
 	{
 		"the image was not found, or the registry gives no access to it",
-		[]string{"manifest unknown", "name unknown", "not found", "denied", "repository does not exist", "invalid reference format"},
+		[]string{
+			"manifest unknown", "name unknown", "not found", "repository does not exist", "invalid reference format",
+			// The registry's own wordings of "denied".
+			"pull access denied", "requested access to the resource is denied", "access forbidden",
+			"denied: denied", "error from registry: denied", `": denied`,
+		},
 	},
 	{
 		"network error or timeout while reaching the registry or the Docker daemon",
