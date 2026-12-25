@@ -67,11 +67,11 @@ Following configuration, users are redirected to their persistent Web Dashboard 
   - *Formula*: It calculates the queue latency as `started_at` - `queued_at`.
   - *Visual Output*: Graphs the average queue wait time over hours/days, indicating system capacity health and whether additional warm idle runners should be provisioned to decrease latency.
 
-### 2.3 Periodic Runner Image Updates
+### 2.3 Runner Image Updates
 To keep runner environments secure and up-to-date:
-- **Update Checks**: The system periodically checks for new versions of the configured runner images and notifies the admin inside the Web UI when updates are available.
-- **Automatic Background Updates**: The admin can configure a schedule for automatic image updates. 
-- **Graceful Handoff**: Image updates happen gracefully without disrupting running workflows. Active runners are allowed to finish their current jobs, while all newly provisioned runners automatically spawn using the newly pulled image.
+- **Update Checks**: An admin checks a pool for a newer version of its runner image from the Web UI. There are no periodic checks.
+- **Manual Pulls**: The admin starts the pull, and the Web UI reports its progress and result (docs/03 §6). Scheduled and automatic updates are deferred.
+- **Graceful Handoff**: Pulls do not disrupt running workflows. Active runners finish their current jobs, idle runners keep the old image until they are replaced, and newly provisioned runners use the pulled image.
 
 ## 3. Development Phases
 

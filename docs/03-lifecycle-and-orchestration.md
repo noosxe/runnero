@@ -260,11 +260,13 @@ For repositories configured with `renovate: enabled: true`, the supervisor exten
 ## 6. Graceful Image Updates
 
 To ensure environments are kept up-to-date securely:
-- **Periodic Update Checks**: The supervisor queries container registries to check if newer versions of the defined `runner_image` are available and alerts the admin in the Web UI.
-- **Automatic Background Updates**: Based on a configurable schedule, the supervisor triggers a background image pull.
-- **Notification lifecycle**: a pool holds at most one pending notification. `PullImage` marks it `pulling` (async execution) and its successful completion resolves exactly that notification — a flag recorded while the pull is in flight (e.g. a concurrent re-check finding an even newer digest) survives completion and stays dismissable (RUN-158); a failed pull reverts the notification to `available` so the admin can retry.
+- **Manual checks**: an admin asks for a check per pool ("Check for Updates"), which compares the local image digest with the registry's. There are no periodic checks and no automatic pulls.
+- **Manual pulls**: "Pull Update" calls `PullImage`, which starts the pull in the background and returns. The pull is capped at 15 minutes. A pool has at most one pull running; a second request while it runs starts nothing. A pool that names no image pulls the default, like the spawn path.
+- **Pull status**: `ListImageUpdates` is the source of truth. A pool is `available` (an update was found), `pulling` (until the pull has really ended), `pulled` or `failed`, the last with the daemon's error in `error`, redacted like pool diagnostics (docs/16 §5) and truncated. The state is in memory only: a supervisor restart forgets it, so no pool stays `pulling` after one, and a new check finds the update again.
+- **Web UI feedback**: while a pull runs, the Web UI polls the list every 2 seconds, so the pool page shows "Pulling..." with the button disabled, also after a reload or in another tab. On success the pool page says the image is up to date and the dashboard and Settings notifications drop it; on failure they show the reason and offer the pull again. An error from the request itself is shown too.
+- **Notification lifecycle**: a pool holds at most one notification or pull result. A successful pull resolves the notification it started from; a flag recorded while the pull is in flight for a different digest survives completion and stays dismissable (RUN-158). Dismissing during a pull removes the notification, not the pull. The next check replaces the stored result.
 - **First pull vs. updates**: an image that was never present on the host is fetched on demand by the spawn path (pull-if-missing, docs/02 §3.1). This flow only handles *updates* to an image that is already present; spawns never re-pull a present tag.
-- **Non-Disruptive Handoff**: Image updates do not disrupt running workflows. Any active runners using the old image are allowed to finish their current job. However, any *newly* provisioned runner container for that pool will instantly use the updated image.
+- **Non-Disruptive Handoff**: a pull does not touch running containers. Running jobs finish on the old image, and idle runners keep it too until they are replaced (a pull does not recycle them). Runners provisioned after the pull use the new image.
 
 ## 7. Shutdown Protocol
 
