@@ -1,11 +1,10 @@
-import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Spinner } from "@/components/ui/spinner";
 import type { ImageUpdate } from "../../gen/api_pb";
 import { usePullImage, useDismissImageUpdate } from "../../lib/api/query-hooks";
-import { ArrowUpCircle, Check, DownloadCloud, X } from "lucide-react";
+import { ArrowUpCircle, DownloadCloud, X } from "lucide-react";
 
 export interface ImageUpdateNotificationProps {
   updates: ImageUpdate[];
@@ -18,20 +17,10 @@ export function ImageUpdateNotification({
 }: ImageUpdateNotificationProps) {
   const pullMutation = usePullImage();
   const dismissMutation = useDismissImageUpdate();
-  const [activePullId, setActivePullId] = useState<bigint | null>(null);
-  const [pulledIds, setPulledIds] = useState<Set<bigint>>(new Set());
 
-  if (!updates || updates.length === 0) return null;
-
-  const handlePull = async (poolId: bigint) => {
-    setActivePullId(poolId);
-    try {
-      await pullMutation.mutateAsync(poolId);
-      setPulledIds((prev) => new Set([...prev, poolId]));
-    } finally {
-      setActivePullId(null);
-    }
-  };
+  // A finished pull is no longer a notification (docs/03 §6).
+  const pending = updates?.filter((up) => up.status !== "pulled") ?? [];
+  if (pending.length === 0) return null;
 
   const handleDismiss = async (updateId: bigint) => {
     await dismissMutation.mutateAsync(updateId);
@@ -39,10 +28,16 @@ export function ImageUpdateNotification({
 
   return (
     <div className="flex flex-col gap-3">
-      {updates.map((up) => {
+      {pending.map((up) => {
         const poolName = poolNameLookup[up.poolId.toString()] ?? `Pool #${up.poolId}`;
-        const isPulling = activePullId === up.poolId;
-        const isPulled = pulledIds.has(up.poolId);
+        const requested = pullMutation.variables === up.poolId;
+        const isPulling = up.status === "pulling" || (requested && pullMutation.isPending);
+        const failure =
+          up.status === "failed"
+            ? up.error
+            : requested && !isPulling
+              ? pullMutation.error?.message
+              : undefined;
 
         return (
           <Alert key={up.id.toString()} className="border-warning/30 bg-warning/5">
@@ -64,38 +59,45 @@ export function ImageUpdateNotification({
                 New containers in this pool will use the updated image without interrupting active
                 runners.
               </p>
+              {failure !== undefined && (
+                <p
+                  role="alert"
+                  className="mt-1 text-[11px] font-medium break-words text-destructive"
+                >
+                  Pull failed: {failure}
+                </p>
+              )}
               <div className="mt-2 flex items-center justify-end gap-2">
-                {isPulled ? (
-                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-success">
-                    <Check className="size-4" />
-                    <span>Image Pulled</span>
-                  </span>
-                ) : (
-                  <Button size="xs" onClick={() => handlePull(up.poolId)} disabled={isPulling}>
-                    {isPulling ? (
-                      <Spinner data-icon="inline-start" />
-                    ) : (
-                      <DownloadCloud data-icon="inline-start" />
-                    )}
-                    <span>{isPulling ? "Pulling..." : "Pull Update"}</span>
-                  </Button>
-                )}
+                <Button
+                  size="xs"
+                  onClick={() => pullMutation.mutate(up.poolId)}
+                  disabled={isPulling}
+                >
+                  {isPulling ? (
+                    <Spinner data-icon="inline-start" />
+                  ) : (
+                    <DownloadCloud data-icon="inline-start" />
+                  )}
+                  <span>{isPulling ? "Pulling..." : "Pull Update"}</span>
+                </Button>
 
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        aria-label="Dismiss update notification"
-                        onClick={() => handleDismiss(up.id)}
-                      />
-                    }
-                  >
-                    <X />
-                  </TooltipTrigger>
-                  <TooltipContent>Dismiss update notification</TooltipContent>
-                </Tooltip>
+                {!isPulling && (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label="Dismiss update notification"
+                          onClick={() => handleDismiss(up.id)}
+                        />
+                      }
+                    >
+                      <X />
+                    </TooltipTrigger>
+                    <TooltipContent>Dismiss update notification</TooltipContent>
+                  </Tooltip>
+                )}
               </div>
             </AlertDescription>
           </Alert>

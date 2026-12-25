@@ -5944,8 +5944,9 @@ type ImageUpdate struct {
 	PoolId        int64                  `protobuf:"varint,2,opt,name=pool_id,json=poolId,proto3" json:"pool_id,omitempty"`
 	CurrentImage  string                 `protobuf:"bytes,3,opt,name=current_image,json=currentImage,proto3" json:"current_image,omitempty"`
 	LatestDigest  string                 `protobuf:"bytes,4,opt,name=latest_digest,json=latestDigest,proto3" json:"latest_digest,omitempty"`
-	Status        string                 `protobuf:"bytes,5,opt,name=status,proto3" json:"status,omitempty"` // "available", "pulling", "pulled", "dismissed"
+	Status        string                 `protobuf:"bytes,5,opt,name=status,proto3" json:"status,omitempty"` // "available", "pulling", "pulled", "failed"
 	CheckedAt     string                 `protobuf:"bytes,6,opt,name=checked_at,json=checkedAt,proto3" json:"checked_at,omitempty"`
+	Error         string                 `protobuf:"bytes,7,opt,name=error,proto3" json:"error,omitempty"` // why the last pull failed, when status is "failed"
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6018,6 +6019,13 @@ func (x *ImageUpdate) GetStatus() string {
 func (x *ImageUpdate) GetCheckedAt() string {
 	if x != nil {
 		return x.CheckedAt
+	}
+	return ""
+}
+
+func (x *ImageUpdate) GetError() string {
+	if x != nil {
+		return x.Error
 	}
 	return ""
 }
@@ -7363,7 +7371,7 @@ const file_api_proto_rawDesc = "" +
 	"\x1bListRenovateHistoryResponse\x12.\n" +
 	"\x04runs\x18\x01 \x03(\v2\x1a.supervisor.v1.RenovateRunR\x04runs\x12\x1f\n" +
 	"\vtotal_count\x18\x02 \x01(\x05R\n" +
-	"totalCount\"\xb7\x01\n" +
+	"totalCount\"\xcd\x01\n" +
 	"\vImageUpdate\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x03R\x02id\x12\x17\n" +
 	"\apool_id\x18\x02 \x01(\x03R\x06poolId\x12#\n" +
@@ -7371,7 +7379,8 @@ const file_api_proto_rawDesc = "" +
 	"\rlatest_digest\x18\x04 \x01(\tR\flatestDigest\x12\x16\n" +
 	"\x06status\x18\x05 \x01(\tR\x06status\x12\x1d\n" +
 	"\n" +
-	"checked_at\x18\x06 \x01(\tR\tcheckedAt\"2\n" +
+	"checked_at\x18\x06 \x01(\tR\tcheckedAt\x12\x14\n" +
+	"\x05error\x18\a \x01(\tR\x05error\"2\n" +
 	"\x17CheckImageUpdateRequest\x12\x17\n" +
 	"\apool_id\x18\x01 \x01(\x03R\x06poolId\"y\n" +
 	"\x18CheckImageUpdateResponse\x12)\n" +

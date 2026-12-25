@@ -923,8 +923,9 @@ message ImageUpdate {
   int64 pool_id = 2;
   string current_image = 3;
   string latest_digest = 4;
-  string status = 5; // "available", "pulling", "pulled", "dismissed"
+  string status = 5; // "available", "pulling", "pulled", "failed"
   string checked_at = 6;
+  string error = 7; // why the last pull failed, when status is "failed"
 }
 
 message CheckImageUpdateRequest {

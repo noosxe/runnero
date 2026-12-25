@@ -57,6 +57,7 @@ import {
 } from "../lib/api/query-hooks";
 import { useWatchRunners, useStreamRunnerLogs } from "../lib/api/streaming-hooks";
 import { LogTerminal } from "../components/terminal/log-terminal";
+import { PoolImageStatus } from "../components/pools/pool-image-status";
 import { PoolHealthBadge } from "../components/pools/pool-health-badge";
 import { PoolStatusBanner } from "../components/pools/pool-status-banner";
 import { PoolDiagnosticsCard } from "../components/pools/pool-diagnostics-card";
@@ -81,11 +82,9 @@ import {
   Pencil,
   Bot,
   Play,
-  CheckCircle2,
   XCircle,
   Save,
   RefreshCw,
-  DownloadCloud,
   Copy,
   Check,
 } from "lucide-react";
@@ -537,75 +536,27 @@ export function PoolDetailPage({ tab }: { tab: PoolDetailTab }) {
                   </div>
                 </div>
 
-                {checkUpdateMutation.isSuccess && (
-                  <div className="mt-3 text-xs">
-                    {checkUpdateMutation.data.updateAvailable ? (
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 text-warning font-medium">
-                          <AlertTriangle className="size-3.5 shrink-0" />
-                          <span>
-                            Update available:{" "}
-                            <code className="font-mono text-[11px]">
-                              {checkUpdateMutation.data.update?.latestDigest
-                                ? `${checkUpdateMutation.data.update.latestDigest.slice(0, 19)}...`
-                                : "Newer version in registry"}
-                            </code>
-                          </span>
-                        </div>
-                        <Button
-                          size="xs"
-                          onClick={() => pullImageMutation.mutate(poolIdBigInt)}
-                          disabled={pullImageMutation.isPending}
-                          className="bg-warning text-warning-foreground hover:bg-warning/80"
-                        >
-                          {pullImageMutation.isPending ? (
-                            <Spinner data-icon="inline-start" />
-                          ) : (
-                            <DownloadCloud data-icon="inline-start" />
-                          )}
-                          <span>{pullImageMutation.isPending ? "Pulling..." : "Pull Update"}</span>
-                        </Button>
-                      </div>
-                    ) : (
-                      <div className="flex items-center gap-1.5 text-success font-medium">
-                        <CheckCircle2 className="size-3.5 shrink-0" />
-                        <span>Image is up-to-date with registry</span>
-                      </div>
-                    )}
-                  </div>
-                )}
+                <PoolImageStatus
+                  image={pool.runnerImage || "ghcr.io/noosxe/runnero:latest"}
+                  update={poolUpdate}
+                  check={
+                    checkUpdateMutation.isSuccess && checkUpdateMutation.variables === poolIdBigInt
+                      ? checkUpdateMutation.data
+                      : undefined
+                  }
+                  requestPending={
+                    pullImageMutation.isPending && pullImageMutation.variables === poolIdBigInt
+                  }
+                  requestError={
+                    pullImageMutation.variables === poolIdBigInt ? pullImageMutation.error : null
+                  }
+                  onPull={() => pullImageMutation.mutate(poolIdBigInt)}
+                />
 
                 {checkUpdateMutation.isError && (
                   <div className="mt-3 flex items-center gap-1.5 text-xs text-destructive font-medium">
                     <XCircle className="size-3.5 shrink-0" />
                     <span>Check failed: {checkUpdateMutation.error.message}</span>
-                  </div>
-                )}
-
-                {!checkUpdateMutation.isSuccess && !checkUpdateMutation.isError && poolUpdate && (
-                  <div className="mt-3 flex items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-1.5 text-warning font-medium">
-                      <AlertTriangle className="size-3.5 shrink-0" />
-                      <span>
-                        Update available:{" "}
-                        <code className="font-mono text-[11px]">
-                          {poolUpdate.latestDigest.slice(0, 19)}...
-                        </code>
-                      </span>
-                    </div>
-                    <Button
-                      size="xs"
-                      onClick={() => pullImageMutation.mutate(poolIdBigInt)}
-                      disabled={pullImageMutation.isPending}
-                      className="bg-warning text-warning-foreground hover:bg-warning/80"
-                    >
-                      {pullImageMutation.isPending ? (
-                        <Spinner data-icon="inline-start" />
-                      ) : (
-                        <DownloadCloud data-icon="inline-start" />
-                      )}
-                      <span>{pullImageMutation.isPending ? "Pulling..." : "Pull Update"}</span>
-                    </Button>
                   </div>
                 )}
               </div>

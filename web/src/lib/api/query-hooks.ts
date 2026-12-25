@@ -663,6 +663,10 @@ export function useRemovalRecords(filters: RemovalRecordFilters) {
 }
 
 // Image Update Service Hooks (RUN-62)
+// A pull runs in the background after PullImage returns, so the list is polled
+// for as long as it reports one (docs/03 §6).
+export const IMAGE_PULL_POLL_MS = 2000;
+
 export function useImageUpdates(poolId?: bigint) {
   return useQuery({
     queryKey: queryKeys.imageUpdates(poolId),
@@ -670,6 +674,8 @@ export function useImageUpdates(poolId?: bigint) {
       const res = await imageClient.listImageUpdates({ poolId: poolId ?? 0n });
       return res.updates;
     },
+    refetchInterval: (query) =>
+      query.state.data?.some((u) => u.status === "pulling") ? IMAGE_PULL_POLL_MS : false,
   });
 }
 
@@ -679,9 +685,10 @@ export function useCheckImageUpdate() {
     mutationFn: async (poolId: bigint) => {
       return await imageClient.checkImageUpdate({ poolId });
     },
+    // Returned so the mutation stays pending until the list is fresh.
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["imageUpdates"] });
       queryClient.invalidateQueries({ queryKey: queryKeys.pools });
+      return queryClient.invalidateQueries({ queryKey: ["imageUpdates"] });
     },
   });
 }
@@ -692,9 +699,11 @@ export function usePullImage() {
     mutationFn: async (poolId: bigint) => {
       return await imageClient.pullImage({ poolId });
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["imageUpdates"] });
+    // Returned so the mutation stays pending until the list shows the pull.
+    // Also after an error: the pull may have started before the call failed.
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.pools });
+      return queryClient.invalidateQueries({ queryKey: ["imageUpdates"] });
     },
   });
 }

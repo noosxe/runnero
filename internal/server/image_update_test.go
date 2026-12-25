@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/noosxe/runnero/internal/config"
 	"github.com/noosxe/runnero/internal/db"
 	supervisorv1 "github.com/noosxe/runnero/internal/pb/supervisor/v1"
 	"github.com/noosxe/runnero/internal/pb/supervisor/v1/supervisorv1connect"
@@ -525,13 +526,13 @@ func TestImageUpdate_BackgroundPullAndStatusTransition(t *testing.T) {
 		t.Fatalf("timed out waiting for onComplete callback")
 	}
 
-	// After completion, update is resolved / deleted
+	// After completion, the pool reports the pull as done
 	listResAfter, err := client.ListImageUpdates(ctx, connect.NewRequest(&supervisorv1.ListImageUpdatesRequest{PoolId: 42}))
 	if err != nil {
 		t.Fatalf("ListImageUpdates after pull failed: %v", err)
 	}
-	if len(listResAfter.Msg.Updates) != 0 {
-		t.Errorf("expected 0 updates after pull completion, got %d", len(listResAfter.Msg.Updates))
+	if len(listResAfter.Msg.Updates) != 1 || listResAfter.Msg.Updates[0].Status != "pulled" {
+		t.Errorf("expected one pulled entry after pull completion, got %v", listResAfter.Msg.Updates)
 	}
 }
 
@@ -668,16 +669,17 @@ func TestImageUpdate_BackgroundPullFailure(t *testing.T) {
 		t.Fatalf("timed out waiting for onComplete callback")
 	}
 
-	// Update status must be reverted to "available" so admin can retry
+	// The failure and its reason are reported so the admin can retry
 	listRes, err := client.ListImageUpdates(ctx, connect.NewRequest(&supervisorv1.ListImageUpdatesRequest{PoolId: 77}))
 	if err != nil {
 		t.Fatalf("ListImageUpdates failed: %v", err)
 	}
 	if len(listRes.Msg.Updates) != 1 {
-		t.Fatalf("expected 1 update reverted, got %d", len(listRes.Msg.Updates))
+		t.Fatalf("expected 1 failed update, got %d", len(listRes.Msg.Updates))
 	}
-	if listRes.Msg.Updates[0].Status != "available" {
-		t.Errorf("expected status reverted to available, got %s", listRes.Msg.Updates[0].Status)
+	got := listRes.Msg.Updates[0]
+	if got.Status != "failed" || got.Error != "network timeout during layer download" {
+		t.Errorf("expected failed status with the pull error, got %q %q", got.Status, got.Error)
 	}
 }
 
@@ -733,4 +735,162 @@ func TestImageUpdate_DismissImageUpdate(t *testing.T) {
 	if connect.CodeOf(err) != connect.CodeNotFound {
 		t.Errorf("expected CodeNotFound, got %v", connect.CodeOf(err))
 	}
+}
+
+// gatedPuller blocks each pull until the test sends its result.
+type gatedPuller struct {
+	started chan string
+	result  chan error
+}
+
+func newGatedPuller() *gatedPuller {
+	return &gatedPuller{started: make(chan string, 4), result: make(chan error)}
+}
+
+func (g *gatedPuller) PullImage(_ context.Context, image string) error {
+	g.started <- image
+	return <-g.result
+}
+
+func pullTestService(image string, puller ImagePuller, done chan struct{}, opts ...ImageUpdateOption) *ImageUpdateService {
+	database := &mockImageUpdateDB{pools: map[int64]db.RunnerPool{
+		1: {ID: 1, Name: "pool", RunnerImage: image},
+	}}
+	opts = append(opts, WithOnPullComplete(func(int64, error) { done <- struct{}{} }))
+	return NewImageUpdateService(database, puller, opts...)
+}
+
+func listUpdates(t *testing.T, svc *ImageUpdateService) []*supervisorv1.ImageUpdate {
+	t.Helper()
+	res, err := svc.ListImageUpdates(context.Background(), connect.NewRequest(&supervisorv1.ListImageUpdatesRequest{PoolId: 1}))
+	if err != nil {
+		t.Fatalf("ListImageUpdates: %v", err)
+	}
+	return res.Msg.Updates
+}
+
+func startTestPull(t *testing.T, svc *ImageUpdateService, puller *gatedPuller) string {
+	t.Helper()
+	if _, err := svc.PullImage(context.Background(), connect.NewRequest(&supervisorv1.PullImageRequest{PoolId: 1})); err != nil {
+		t.Fatalf("PullImage: %v", err)
+	}
+	select {
+	case image := <-puller.started:
+		return image
+	case <-time.After(2 * time.Second):
+		t.Fatal("pull did not start")
+		return ""
+	}
+}
+
+func wantState(t *testing.T, svc *ImageUpdateService, status, errText string) {
+	t.Helper()
+	got := listUpdates(t, svc)
+	if len(got) != 1 || got[0].Status != status || got[0].Error != errText {
+		t.Fatalf("want status %q error %q, got %v", status, errText, got)
+	}
+}
+
+func TestImagePull_StateWithoutPriorNotification(t *testing.T) {
+	puller, done := newGatedPuller(), make(chan struct{}, 4)
+	svc := pullTestService("example.com/runner:v1", puller, done)
+
+	startTestPull(t, svc, puller)
+	wantState(t, svc, "pulling", "")
+	puller.result <- nil
+	<-done
+	wantState(t, svc, "pulled", "")
+}
+
+func TestImagePull_FailureIsSanitizedAndRetryable(t *testing.T) {
+	puller, done := newGatedPuller(), make(chan struct{}, 4)
+	svc := pullTestService("example.com/runner:v1", puller, done)
+
+	startTestPull(t, svc, puller)
+	puller.result <- errors.New("denied: password=hunter2 rejected")
+	<-done
+	wantState(t, svc, "failed", "denied: password=[REDACTED] rejected")
+
+	startTestPull(t, svc, puller)
+	wantState(t, svc, "pulling", "")
+	puller.result <- context.DeadlineExceeded
+	<-done
+	wantState(t, svc, "failed", "the pull did not finish within 15 minutes")
+}
+
+func TestImagePull_OnlyOneAtATime(t *testing.T) {
+	ctx := context.Background()
+	puller, done := newGatedPuller(), make(chan struct{}, 4)
+	image := "example.com/runner:v1"
+	svc := pullTestService(image, puller, done,
+		WithRegistryChecker(&mockRegistryChecker{digests: map[string]string{image: "sha256:new"}}))
+
+	startTestPull(t, svc, puller)
+
+	// A second request, a re-check and a dismissal leave the pull running.
+	if _, err := svc.PullImage(ctx, connect.NewRequest(&supervisorv1.PullImageRequest{PoolId: 1})); err != nil {
+		t.Fatalf("second PullImage: %v", err)
+	}
+	check, err := svc.CheckImageUpdate(ctx, connect.NewRequest(&supervisorv1.CheckImageUpdateRequest{PoolId: 1}))
+	if err != nil {
+		t.Fatalf("CheckImageUpdate: %v", err)
+	}
+	if check.Msg.Update.Status != "pulling" {
+		t.Errorf("re-check during a pull reported %q", check.Msg.Update.Status)
+	}
+	if _, err := svc.DismissImageUpdate(ctx, connect.NewRequest(&supervisorv1.DismissImageUpdateRequest{Id: check.Msg.Update.Id})); err != nil {
+		t.Fatalf("DismissImageUpdate: %v", err)
+	}
+	wantState(t, svc, "pulling", "")
+
+	puller.result <- nil
+	<-done
+	select {
+	case <-puller.started:
+		t.Fatal("a second pull was started")
+	default:
+	}
+}
+
+// A re-check during a pull records a notification for the very digest being
+// pulled; success must resolve it.
+func TestImagePull_RecheckOfPulledDigestIsResolved(t *testing.T) {
+	puller, done := newGatedPuller(), make(chan struct{}, 4)
+	image := "example.com/runner:v1"
+	inspector := &mockLocalInspector{digests: map[string]string{image: "sha256:old"}}
+	svc := pullTestService(image, puller, done, WithLocalInspector(inspector),
+		WithRegistryChecker(&mockRegistryChecker{digests: map[string]string{image: "sha256:new"}}))
+
+	startTestPull(t, svc, puller)
+	if _, err := svc.CheckImageUpdate(context.Background(), connect.NewRequest(&supervisorv1.CheckImageUpdateRequest{PoolId: 1})); err != nil {
+		t.Fatalf("CheckImageUpdate: %v", err)
+	}
+	inspector.SetDigest(image, "sha256:new")
+	puller.result <- nil
+	<-done
+	wantState(t, svc, "pulled", "")
+}
+
+func TestImagePull_RestartForgetsRunningPull(t *testing.T) {
+	puller, done := newGatedPuller(), make(chan struct{}, 4)
+	svc := pullTestService("example.com/runner:v1", puller, done)
+	startTestPull(t, svc, puller)
+
+	restarted := pullTestService("example.com/runner:v1", puller, done)
+	if got := listUpdates(t, restarted); len(got) != 0 {
+		t.Fatalf("a restarted service still reports %v", got)
+	}
+	puller.result <- nil
+	<-done
+}
+
+func TestImagePull_EmptyPoolImagePullsDefault(t *testing.T) {
+	puller, done := newGatedPuller(), make(chan struct{}, 4)
+	svc := pullTestService("", puller, done)
+
+	if image := startTestPull(t, svc, puller); image != config.DefaultRunnerImage {
+		t.Errorf("pulled %q, want the default image", image)
+	}
+	puller.result <- nil
+	<-done
 }
