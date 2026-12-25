@@ -1,5 +1,6 @@
 import React from "react";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { Code, ConnectError } from "@connectrpc/connect";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -12,7 +13,7 @@ import {
   useRevokeOtherSessions,
   useImageUpdates,
   IMAGE_PULL_POLL_MS,
-  IMAGE_IDLE_POLL_MS,
+  IMAGE_PULL_GIVE_UP_MS,
 } from "./query-hooks";
 import { onboardingClient, poolClient, authClient, imageClient } from "./transport";
 
@@ -207,40 +208,75 @@ describe("TanStack Query hooks with ConnectRPC", () => {
     expect(result.current.data?.revoked).toBe(2n);
   });
 
-  it(
-    "useImageUpdates polls while a pull runs and slows down when it ends",
-    async () => {
+  describe("useImageUpdates", () => {
+    const pulling = { updates: [{ status: "pulling" }] } as any;
+    const pulled = { updates: [{ status: "pulled" }] } as any;
+    const available = { updates: [{ status: "available" }] } as any;
+    const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("polls while a pull runs and stops when it ends", async () => {
       const list = vi
         .spyOn(imageClient, "listImageUpdates")
-        .mockResolvedValueOnce({ updates: [{ status: "pulling" }] } as any)
-        .mockResolvedValue({ updates: [{ status: "pulled" }] } as any);
+        .mockResolvedValueOnce(pulling)
+        .mockResolvedValue(pulled);
 
       const { result } = renderHook(() => useImageUpdates(), { wrapper });
+      await advance(IMAGE_PULL_POLL_MS + 100);
+      expect(result.current.data?.[0].status).toBe("pulled");
 
-      await waitFor(() => expect(result.current.data?.[0].status).toBe("pulled"), {
-        timeout: IMAGE_PULL_POLL_MS + 2000,
-      });
-      await new Promise((resolve) => setTimeout(resolve, IMAGE_PULL_POLL_MS + 500));
+      await advance(60 * 60_000);
       expect(list).toHaveBeenCalledTimes(2);
-    },
-    3 * IMAGE_PULL_POLL_MS + 4000,
-  );
+    });
 
-  it("useImageUpdates notices a pull started elsewhere", async () => {
-    vi.useFakeTimers();
-    try {
-      vi.spyOn(imageClient, "listImageUpdates")
-        .mockResolvedValueOnce({ updates: [{ status: "available" }] } as any)
-        .mockResolvedValue({ updates: [{ status: "pulling" }] } as any);
+    it.each(["focus", "visibilitychange"])(
+      "notices a pull started elsewhere on %s, not before",
+      async (event) => {
+        const list = vi
+          .spyOn(imageClient, "listImageUpdates")
+          .mockResolvedValueOnce(available)
+          .mockResolvedValue(pulling);
 
-      const { result } = renderHook(() => useImageUpdates(), { wrapper });
-      await act(() => vi.advanceTimersByTimeAsync(100));
-      expect(result.current.data?.[0].status).toBe("available");
+        const { result } = renderHook(() => useImageUpdates(), { wrapper });
+        await advance(60 * 60_000);
+        expect(list).toHaveBeenCalledTimes(1);
 
-      await act(() => vi.advanceTimersByTimeAsync(IMAGE_IDLE_POLL_MS));
-      expect(result.current.data?.[0].status).toBe("pulling");
-    } finally {
-      vi.useRealTimers();
-    }
+        act(() => void window.dispatchEvent(new Event(event)));
+        await advance(100);
+        expect(result.current.data?.[0].status).toBe("pulling");
+      },
+    );
+
+    it("gives up polling when requests keep failing", async () => {
+      const list = vi
+        .spyOn(imageClient, "listImageUpdates")
+        .mockResolvedValueOnce(pulling)
+        .mockRejectedValue(new ConnectError("down", Code.Unavailable));
+
+      renderHook(() => useImageUpdates(), { wrapper });
+      await advance(IMAGE_PULL_GIVE_UP_MS + 10_000);
+      const calls = list.mock.calls.length;
+      expect(calls).toBeGreaterThan(10);
+
+      await advance(60 * 60_000);
+      expect(list).toHaveBeenCalledTimes(calls);
+    });
+
+    it("stops polling at once when the session has expired", async () => {
+      const list = vi
+        .spyOn(imageClient, "listImageUpdates")
+        .mockResolvedValueOnce(pulling)
+        .mockRejectedValue(new ConnectError("expired", Code.Unauthenticated));
+
+      renderHook(() => useImageUpdates(), { wrapper });
+      await advance(60 * 60_000);
+      expect(list).toHaveBeenCalledTimes(2);
+    });
   });
 });

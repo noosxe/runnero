@@ -1,3 +1,5 @@
+import { Code, ConnectError } from "@connectrpc/connect";
+import { useEffect } from "react";
 import {
   useInfiniteQuery,
   useMutation,
@@ -664,24 +666,50 @@ export function useRemovalRecords(filters: RemovalRecordFilters) {
 
 // Image Update Service Hooks (RUN-62)
 // A pull runs in the background after PullImage returns, so the list is polled
-// for as long as it reports one (docs/03 §6). A slower poll otherwise notices a
-// pull started elsewhere. Neither runs while the page is hidden.
+// while it reports one, and only then: a constant poll would keep an unattended
+// page's session alive (docs/03 §6). A pull started elsewhere is picked up when
+// the page becomes visible or the window gets focus. Polling also gives up on an
+// expired session, or once requests have failed for long enough that a restart
+// is not the explanation.
 export const IMAGE_PULL_POLL_MS = 2000;
-export const IMAGE_IDLE_POLL_MS = 15_000;
+export const IMAGE_PULL_GIVE_UP_MS = 60_000;
 
 export function useImageUpdates(poolId?: bigint) {
-  return useQuery({
+  const queryClient = useQueryClient();
+  const query = useQuery({
     queryKey: queryKeys.imageUpdates(poolId),
     queryFn: async () => {
       const res = await imageClient.listImageUpdates({ poolId: poolId ?? 0n });
       return res.updates;
     },
-    refetchInterval: (query) =>
-      query.state.data?.some((u) => u.status === "pulling")
-        ? IMAGE_PULL_POLL_MS
-        : IMAGE_IDLE_POLL_MS,
+    refetchInterval: ({ state }) => {
+      if (!state.data?.some((u) => u.status === "pulling")) return false;
+      if (state.status === "error") {
+        const expired = ConnectError.from(state.error).code === Code.Unauthenticated;
+        if (expired || state.errorUpdatedAt - state.dataUpdatedAt >= IMAGE_PULL_GIVE_UP_MS) {
+          return false;
+        }
+      }
+      return IMAGE_PULL_POLL_MS;
+    },
     refetchOnWindowFocus: "always",
   });
+
+  // React Query's own focus refetch only follows page visibility, which does not
+  // change when the user turns to a window that was visible all along.
+  // (Refetching through the client leaves the query result's tracked properties
+  // alone.)
+  useEffect(() => {
+    const onFocus = () =>
+      void queryClient.refetchQueries(
+        { queryKey: queryKeys.imageUpdates(poolId), exact: true },
+        { cancelRefetch: false },
+      );
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [queryClient, poolId]);
+
+  return query;
 }
 
 export function useCheckImageUpdate() {
