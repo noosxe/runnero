@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -678,7 +680,7 @@ func TestImageUpdate_BackgroundPullFailure(t *testing.T) {
 		t.Fatalf("expected 1 failed update, got %d", len(listRes.Msg.Updates))
 	}
 	got := listRes.Msg.Updates[0]
-	if got.Status != "failed" || got.Error != "network timeout during layer download" {
+	if got.Status != "failed" || got.Error != "network error or timeout while reaching the registry or the Docker daemon" {
 		t.Errorf("expected failed status with the pull error, got %q %q", got.Status, got.Error)
 	}
 }
@@ -809,7 +811,7 @@ func TestImagePull_FailureIsSanitizedAndRetryable(t *testing.T) {
 	startTestPull(t, svc, puller)
 	puller.result <- errors.New("denied: password=hunter2 rejected")
 	<-done
-	wantState(t, svc, "failed", "denied: password=[REDACTED] rejected")
+	wantState(t, svc, "failed", "the image was not found, or the registry gives no access to it")
 
 	startTestPull(t, svc, puller)
 	wantState(t, svc, "pulling", "")
@@ -893,4 +895,107 @@ func TestImagePull_EmptyPoolImagePullsDefault(t *testing.T) {
 	}
 	puller.result <- nil
 	<-done
+}
+
+// stallingInspector blocks its first read until released, then answers with
+// the digest the host had when the read started.
+type stallingInspector struct {
+	stalled          atomic.Bool
+	started, release chan struct{}
+}
+
+func (s *stallingInspector) GetLocalImageDigest(context.Context, string) (string, error) {
+	if s.stalled.CompareAndSwap(false, true) {
+		close(s.started)
+		<-s.release
+	}
+	return "sha256:old", nil
+}
+
+// A check that read the digests before a pull ended must not bring the update
+// notification back.
+func TestImagePull_StaleCheckLoses(t *testing.T) {
+	puller, done := newGatedPuller(), make(chan struct{}, 4)
+	image := "example.com/runner:v1"
+	inspector := &stallingInspector{started: make(chan struct{}), release: make(chan struct{})}
+	svc := pullTestService(image, puller, done, WithLocalInspector(inspector),
+		WithRegistryChecker(&mockRegistryChecker{digests: map[string]string{image: "sha256:new"}}))
+
+	checked := make(chan error, 1)
+	go func() {
+		_, err := svc.CheckImageUpdate(context.Background(), connect.NewRequest(&supervisorv1.CheckImageUpdateRequest{PoolId: 1}))
+		checked <- err
+	}()
+	<-inspector.started
+
+	startTestPull(t, svc, puller)
+	puller.result <- nil
+	<-done
+	close(inspector.release)
+	if err := <-checked; err != nil {
+		t.Fatalf("CheckImageUpdate: %v", err)
+	}
+	wantState(t, svc, "pulled", "")
+}
+
+func sharedImageService(puller ImagePuller, done chan struct{}) *ImageUpdateService {
+	image := "example.com/runner:v1"
+	database := &mockImageUpdateDB{pools: map[int64]db.RunnerPool{
+		1: {ID: 1, Name: "a", RunnerImage: image},
+		2: {ID: 2, Name: "b", RunnerImage: image},
+		3: {ID: 3, Name: "c", RunnerImage: "example.com/other:v1"},
+	}}
+	return NewImageUpdateService(database, puller, WithOnPullComplete(func(int64, error) { done <- struct{}{} }))
+}
+
+func statuses(t *testing.T, svc *ImageUpdateService) map[int64]string {
+	t.Helper()
+	res, err := svc.ListImageUpdates(context.Background(), connect.NewRequest(&supervisorv1.ListImageUpdatesRequest{}))
+	if err != nil {
+		t.Fatalf("ListImageUpdates: %v", err)
+	}
+	got := map[int64]string{}
+	for _, up := range res.Msg.Updates {
+		got[up.PoolId] = up.Status
+	}
+	return got
+}
+
+func TestImagePull_SettlesPoolsSharingTheImage(t *testing.T) {
+	puller, done := newGatedPuller(), make(chan struct{}, 4)
+	svc := sharedImageService(puller, done)
+	svc.FlagUpdate(2, "example.com/runner:v1", "sha256:new")
+	svc.FlagUpdate(3, "example.com/other:v1", "sha256:other")
+
+	startTestPull(t, svc, puller)
+	puller.result <- nil
+	<-done
+
+	want := map[int64]string{1: "pulled", 2: "pulled", 3: "available"}
+	if got := statuses(t, svc); !maps.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestImagePull_SameImageFromTwoPools(t *testing.T) {
+	ctx := context.Background()
+	puller, done := newGatedPuller(), make(chan struct{}, 4)
+	svc := sharedImageService(puller, done)
+
+	startTestPull(t, svc, puller)
+	if _, err := svc.PullImage(ctx, connect.NewRequest(&supervisorv1.PullImageRequest{PoolId: 2})); err != nil {
+		t.Fatalf("PullImage: %v", err)
+	}
+	<-puller.started
+
+	// Whichever pull gets this result succeeds; the other then fails.
+	puller.result <- nil
+	<-done
+	puller.result <- errors.New("connection reset")
+	<-done
+
+	want := map[int64]string{1: "pulled", 2: "pulled"}
+	if got := statuses(t, svc); !maps.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
 }
