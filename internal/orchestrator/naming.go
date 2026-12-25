@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"github.com/noosxe/runnero/internal/config"
 	"regexp"
 	"strings"
 	"time"
@@ -28,7 +29,7 @@ const (
 	TaskTypeJob    = "task"
 
 	// DefaultRunnerImage is the standard unified runner image.
-	DefaultRunnerImage = "ghcr.io/noosxe/runnero:latest"
+	DefaultRunnerImage = config.DefaultRunnerImage
 
 	// DockerMaxContainerNameLen is the maximum container name length enforced by Docker.
 	DockerMaxContainerNameLen = 64
