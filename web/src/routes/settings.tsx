@@ -87,6 +87,7 @@ export function SettingsPage({ tab }: { tab: SettingsTab }) {
   const { data: settings, isLoading: settingsLoading } = useAppSettings(isAdmin);
   const { data: pools } = usePools();
   const { data: updates } = useImageUpdates();
+  const pendingUpdates = updates?.filter((up) => up.status !== "pulled") ?? [];
   const setSettingMutation = useSetAppSetting();
   const checkUpdateMutation = useCheckImageUpdate();
 
@@ -459,12 +460,12 @@ export function SettingsPage({ tab }: { tab: SettingsTab }) {
             </CardHeader>
           </Card>
           {/* Pending Notifications */}
-          {updates && updates.length > 0 ? (
+          {pendingUpdates.length > 0 ? (
             <div className="flex flex-col gap-2">
               <h2 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
                 Pending Image Notifications
               </h2>
-              <ImageUpdateNotification updates={updates} poolNameLookup={poolNameLookup} />
+              <ImageUpdateNotification updates={pendingUpdates} poolNameLookup={poolNameLookup} />
             </div>
           ) : (
             <Empty>

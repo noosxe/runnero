@@ -16,15 +16,24 @@ const mockUpdates: ImageUpdate[] = [
 
 const mockPullMutate = vi.fn();
 const mockDismissMutate = vi.fn();
+let mockPullState: { variables?: bigint; isPending: boolean; error: Error | null } = {
+  isPending: false,
+  error: null,
+};
 
 vi.mock("../../lib/api/query-hooks", () => ({
   usePullImage: () => ({
-    mutateAsync: mockPullMutate,
+    mutate: mockPullMutate,
+    ...mockPullState,
   }),
   useDismissImageUpdate: () => ({
     mutateAsync: mockDismissMutate,
   }),
 }));
+
+const withStatus = (status: string, error = "") => [
+  { ...mockUpdates[0], status, error } as ImageUpdate,
+];
 
 describe("ImageUpdateNotification", () => {
   it("renders nothing when updates array is empty", () => {
@@ -53,5 +62,32 @@ describe("ImageUpdateNotification", () => {
       fireEvent.click(dismissBtn);
     });
     expect(mockDismissMutate).toHaveBeenCalledWith(10n);
+  });
+
+  it("follows the server while a pull runs, with no dismiss button", () => {
+    render(<ImageUpdateNotification updates={withStatus("pulling")} />);
+
+    expect(screen.getByRole("button", { name: /pulling/i })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Dismiss update notification" })).toBeNull();
+  });
+
+  it("drops a finished pull", () => {
+    const { container } = render(<ImageUpdateNotification updates={withStatus("pulled")} />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("shows why a pull failed and offers a retry", () => {
+    render(<ImageUpdateNotification updates={withStatus("failed", "manifest unknown")} />);
+
+    expect(screen.getByText("Pull failed: manifest unknown")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /pull update/i })).toBeEnabled();
+  });
+
+  it("shows an error of the pull request itself", () => {
+    mockPullState = { variables: 1n, isPending: false, error: new Error("unreachable") };
+    render(<ImageUpdateNotification updates={mockUpdates} />);
+    mockPullState = { isPending: false, error: null };
+
+    expect(screen.getByText("Pull failed: unreachable")).toBeInTheDocument();
   });
 });

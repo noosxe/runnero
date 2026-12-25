@@ -5,15 +5,43 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/noosxe/runnero/internal/config"
 	"github.com/noosxe/runnero/internal/db"
 	supervisorv1 "github.com/noosxe/runnero/internal/pb/supervisor/v1"
 	"github.com/noosxe/runnero/internal/pb/supervisor/v1/supervisorv1connect"
+	"github.com/noosxe/runnero/internal/redact"
+	"google.golang.org/protobuf/proto"
 )
+
+// Image update statuses reported in ImageUpdate.status (docs/03 §6).
+const (
+	imageStatusAvailable = "available"
+	imageStatusPulling   = "pulling"
+	imageStatusPulled    = "pulled"
+	imageStatusFailed    = "failed"
+)
+
+const (
+	imagePullTimeout = 15 * time.Minute
+	// maxPullErrorRunes bounds the daemon error text shown in the Web UI.
+	maxPullErrorRunes = 300
+)
+
+// runningPull is an image pull that has not ended yet.
+type runningPull struct {
+	// id is the notification the pull started from, or a fresh one.
+	id        int64
+	image     string
+	digest    string
+	startedAt string
+}
 
 // ImageUpdateDatabase defines database operations needed for image update notifications.
 type ImageUpdateDatabase interface {
@@ -86,8 +114,12 @@ type ImageUpdateService struct {
 	syncPull       bool
 	onPullComplete func(poolID int64, err error)
 	mu             sync.RWMutex
-	updates        map[int64]*supervisorv1.ImageUpdate
-	nextID         int64
+	// updates holds each pool's notification or last pull result, and pulls the
+	// pulls still running. Both are in memory only, so a supervisor restart
+	// forgets them and never leaves a pool stuck in "pulling".
+	updates map[int64]*supervisorv1.ImageUpdate
+	pulls   map[int64]runningPull
+	nextID  int64
 }
 
 // NewImageUpdateService creates an ImageUpdateService instance.
@@ -96,6 +128,7 @@ func NewImageUpdateService(database ImageUpdateDatabase, puller ImagePuller, opt
 		db:      database,
 		puller:  puller,
 		updates: make(map[int64]*supervisorv1.ImageUpdate),
+		pulls:   make(map[int64]runningPull),
 		nextID:  1,
 		logger:  slog.Default(),
 	}
@@ -118,11 +151,46 @@ func (s *ImageUpdateService) FlagUpdate(poolID int64, currentImage, latestDigest
 		PoolId:       poolID,
 		CurrentImage: currentImage,
 		LatestDigest: latestDigest,
-		Status:       "available",
+		Status:       imageStatusAvailable,
 		CheckedAt:    time.Now().UTC().Format(time.RFC3339),
 	}
 	s.updates[poolID] = up
 	return up
+}
+
+// effectiveImage is the image a pool runs: its own, or the default the
+// container provider falls back to.
+func effectiveImage(p db.RunnerPool) string {
+	if img := strings.TrimSpace(p.RunnerImage); img != "" {
+		return img
+	}
+	return config.DefaultRunnerImage
+}
+
+// view returns a copy of a pool's image state as clients see it, or nil if
+// there is none. A running pull overrides whatever notification is stored.
+// The caller holds s.mu.
+func (s *ImageUpdateService) view(poolID int64) *supervisorv1.ImageUpdate {
+	var res *supervisorv1.ImageUpdate
+	if up, ok := s.updates[poolID]; ok {
+		res = proto.CloneOf(up)
+	}
+	run, running := s.pulls[poolID]
+	if !running {
+		return res
+	}
+	if res == nil {
+		res = &supervisorv1.ImageUpdate{
+			Id:           run.id,
+			PoolId:       poolID,
+			CurrentImage: run.image,
+			LatestDigest: run.digest,
+			CheckedAt:    run.startedAt,
+		}
+	}
+	res.Status = imageStatusPulling
+	res.Error = ""
+	return res
 }
 
 // CheckImageUpdate checks whether a newer runner image is available for a pool (docs/01 §2.3, docs/03 §6, RUN-66).
@@ -137,10 +205,7 @@ func (s *ImageUpdateService) CheckImageUpdate(ctx context.Context, req *connect.
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("runner pool %d not found: %w", poolID, err))
 	}
 
-	imageRef := strings.TrimSpace(p.RunnerImage)
-	if imageRef == "" {
-		imageRef = "ghcr.io/noosxe/runnero:latest"
-	}
+	imageRef := effectiveImage(p)
 
 	var localDigest string
 	if s.inspector != nil {
@@ -168,10 +233,7 @@ func (s *ImageUpdateService) CheckImageUpdate(ctx context.Context, req *connect.
 
 	// If local digest is known and matches remote registry digest, image is fully up to date!
 	if localDigest != "" && remoteDigest != "" && localDigest == remoteDigest {
-		if existing, ok := s.updates[poolID]; ok && existing.Status == "available" {
-			existing.Status = "up_to_date"
-			delete(s.updates, poolID)
-		}
+		delete(s.updates, poolID)
 		return connect.NewResponse(&supervisorv1.CheckImageUpdateResponse{
 			UpdateAvailable: false,
 			Update:          nil,
@@ -187,18 +249,20 @@ func (s *ImageUpdateService) CheckImageUpdate(ctx context.Context, req *connect.
 		PoolId:       poolID,
 		CurrentImage: imageRef,
 		LatestDigest: remoteDigest,
-		Status:       "available",
+		Status:       imageStatusAvailable,
 		CheckedAt:    time.Now().UTC().Format(time.RFC3339),
 	}
 	s.updates[poolID] = up
 
 	return connect.NewResponse(&supervisorv1.CheckImageUpdateResponse{
 		UpdateAvailable: true,
-		Update:          up,
+		Update:          s.view(poolID),
 	}), nil
 }
 
-// PullImage triggers pulling the latest image for a pool and clears the update notification.
+// PullImage triggers pulling the latest image for a pool. The pull outlives the
+// request; ListImageUpdates reports "pulling" until it ends, then "pulled" or
+// "failed". A request for a pool that is already pulling starts nothing.
 func (s *ImageUpdateService) PullImage(ctx context.Context, req *connect.Request[supervisorv1.PullImageRequest]) (*connect.Response[supervisorv1.PullImageResponse], error) {
 	poolID := req.Msg.PoolId
 	if poolID <= 0 {
@@ -209,21 +273,23 @@ func (s *ImageUpdateService) PullImage(ctx context.Context, req *connect.Request
 	if err != nil {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("runner pool %d not found: %w", poolID, err))
 	}
+	image := effectiveImage(p)
 
-	s.mu.Lock()
-	if up, ok := s.updates[poolID]; ok {
-		up.Status = "pulling"
+	if !s.startPull(poolID, image) {
+		return connect.NewResponse(&supervisorv1.PullImageResponse{
+			Success: true,
+			Message: fmt.Sprintf("Image pull already in progress for pool %s", p.Name),
+		}), nil
 	}
-	s.mu.Unlock()
 
 	recordAuditLog(ctx, s.db, "image.pull", "runner_pool", &poolID, map[string]any{
 		"pool_name": p.Name,
-		"image":     p.RunnerImage,
+		"image":     image,
 	})
 
 	if s.syncPull {
-		if err := s.executePull(ctx, poolID, p); err != nil {
-			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("pulling image %q: %w", p.RunnerImage, err))
+		if err := s.executePull(ctx, poolID, p.Name, image); err != nil {
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("pulling image %q: %s", image, pullErrorMessage(err)))
 		}
 		return connect.NewResponse(&supervisorv1.PullImageResponse{
 			Success: true,
@@ -232,7 +298,7 @@ func (s *ImageUpdateService) PullImage(ctx context.Context, req *connect.Request
 	}
 
 	go func() {
-		_ = s.executePull(context.Background(), poolID, p)
+		_ = s.executePull(context.Background(), poolID, p.Name, image)
 	}()
 
 	return connect.NewResponse(&supervisorv1.PullImageResponse{
@@ -241,50 +307,103 @@ func (s *ImageUpdateService) PullImage(ctx context.Context, req *connect.Request
 	}), nil
 }
 
-func (s *ImageUpdateService) executePull(ctx context.Context, poolID int64, p db.RunnerPool) error {
-	pullCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+// startPull records a running pull, unless the pool already has one.
+func (s *ImageUpdateService) startPull(poolID int64, image string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, running := s.pulls[poolID]; running {
+		return false
+	}
+	run := runningPull{image: image, startedAt: time.Now().UTC().Format(time.RFC3339)}
+	if up, ok := s.updates[poolID]; ok && up.CurrentImage == image {
+		run.id, run.digest = up.Id, up.LatestDigest
+		// A retry drops the previous failure.
+		up.Status, up.Error = imageStatusAvailable, ""
+	} else {
+		delete(s.updates, poolID)
+		run.id = s.nextID
+		s.nextID++
+	}
+	s.pulls[poolID] = run
+	return true
+}
+
+func (s *ImageUpdateService) executePull(ctx context.Context, poolID int64, poolName, image string) error {
+	pullCtx, cancel := context.WithTimeout(ctx, imagePullTimeout)
 	defer cancel()
 
 	var pullErr error
 	if s.puller != nil {
-		pullErr = s.puller.PullImage(pullCtx, p.RunnerImage)
+		pullErr = s.puller.PullImage(pullCtx, image)
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Only resolve the notification this pull put into "pulling" state
-	// (RUN-158). A flag recorded while the pull was running — a concurrent
-	// CheckImageUpdate, or FlagUpdate from another code path — refers to a
-	// newer digest than the one just pulled and must survive completion;
-	// deleting it caused DismissImageUpdate to 404 (flaky audit test) and
-	// silently dropped fresh notifications.
-	if pullErr != nil {
-		if s.logger != nil {
-			s.logger.Error("background image pull failed", "pool", p.Name, "image", p.RunnerImage, "err", pullErr)
-		}
-		if up, ok := s.updates[poolID]; ok && up.Status == "pulling" {
-			up.Status = "available" // revert so admin can retry
-		}
-		if s.onPullComplete != nil {
-			s.onPullComplete(poolID, pullErr)
-		}
-		return pullErr
+	var localDigest string
+	if pullErr == nil && s.inspector != nil {
+		localDigest, _ = s.inspector.GetLocalImageDigest(pullCtx, image)
 	}
 
 	if s.logger != nil {
-		s.logger.Info("image pull completed", "pool", p.Name, "image", p.RunnerImage)
+		if pullErr != nil {
+			s.logger.Error("background image pull failed", "pool", poolName, "image", image, "err", pullErr)
+		} else {
+			s.logger.Info("image pull completed", "pool", poolName, "image", image)
+		}
 	}
 
-	if up, ok := s.updates[poolID]; ok && up.Status == "pulling" {
-		up.Status = "pulled"
-		delete(s.updates, poolID)
-	}
-
+	s.finishPull(poolID, localDigest, pullErr)
 	if s.onPullComplete != nil {
-		s.onPullComplete(poolID, nil)
+		s.onPullComplete(poolID, pullErr)
 	}
-	return nil
+	return pullErr
+}
+
+// finishPull turns a running pull into its stored result.
+func (s *ImageUpdateService) finishPull(poolID int64, localDigest string, pullErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	run := s.pulls[poolID]
+	delete(s.pulls, poolID)
+
+	up, flagged := s.updates[poolID]
+	// A notification recorded while the pull ran (a concurrent
+	// CheckImageUpdate or FlagUpdate) for a digest this pull did not fetch
+	// must survive a successful pull (RUN-158): deleting it made
+	// DismissImageUpdate return NotFound and dropped the fresh notification.
+	if pullErr == nil && flagged && up.Id != run.id &&
+		up.LatestDigest != run.digest && (localDigest == "" || up.LatestDigest != localDigest) {
+		return
+	}
+
+	if !flagged {
+		up = &supervisorv1.ImageUpdate{
+			Id:           run.id,
+			PoolId:       poolID,
+			CurrentImage: run.image,
+			LatestDigest: run.digest,
+		}
+		s.updates[poolID] = up
+	}
+	up.CheckedAt = time.Now().UTC().Format(time.RFC3339)
+	if pullErr != nil {
+		up.Status, up.Error = imageStatusFailed, pullErrorMessage(pullErr)
+		return
+	}
+	up.Status, up.Error = imageStatusPulled, ""
+}
+
+// pullErrorMessage is the pull error as shown to Web UI users: redacted like
+// pool diagnostics (docs/16 §5) and bounded in length.
+func pullErrorMessage(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Sprintf("the pull did not finish within %d minutes", int(imagePullTimeout.Minutes()))
+	}
+	msg := []rune(redact.Error(err.Error()))
+	if len(msg) > maxPullErrorRunes {
+		return string(msg[:maxPullErrorRunes]) + "..."
+	}
+	return string(msg)
 }
 
 // ListImageUpdates lists pending image updates across pools.
@@ -293,15 +412,20 @@ func (s *ImageUpdateService) ListImageUpdates(_ context.Context, req *connect.Re
 	defer s.mu.RUnlock()
 
 	poolID := req.Msg.PoolId
-	res := make([]*supervisorv1.ImageUpdate, 0, len(s.updates))
+	ids := make(map[int64]struct{}, len(s.updates)+len(s.pulls))
+	for pid := range s.updates {
+		ids[pid] = struct{}{}
+	}
+	for pid := range s.pulls {
+		ids[pid] = struct{}{}
+	}
 
-	for pid, up := range s.updates {
+	res := make([]*supervisorv1.ImageUpdate, 0, len(ids))
+	for _, pid := range slices.Sorted(maps.Keys(ids)) {
 		if poolID > 0 && pid != poolID {
 			continue
 		}
-		if up.Status == "available" || up.Status == "pulling" {
-			res = append(res, up)
-		}
+		res = append(res, s.view(pid))
 	}
 
 	return connect.NewResponse(&supervisorv1.ListImageUpdatesResponse{
@@ -322,7 +446,6 @@ func (s *ImageUpdateService) DismissImageUpdate(ctx context.Context, req *connec
 	found := false
 	for pid, up := range s.updates {
 		if up.Id == updateID {
-			up.Status = "dismissed"
 			delete(s.updates, pid)
 			found = true
 			break

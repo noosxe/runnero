@@ -57,6 +57,7 @@ let mockCheckUpdateState: {
   isSuccess: boolean;
   isError: boolean;
   data: any;
+  variables: bigint;
   error: any;
 } = {
   mutate: mockCheckImageUpdateMutate,
@@ -64,6 +65,7 @@ let mockCheckUpdateState: {
   isSuccess: false,
   isError: false,
   data: undefined,
+  variables: 10n,
   error: null,
 };
 let mockImageUpdatesData: any[] = [];
@@ -304,6 +306,33 @@ describe("PoolDetailPage", () => {
     render(<PoolDetailPage tab="config" />);
 
     expect(screen.getByText("Image is up-to-date with registry")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["pulling", "", /pulling\.\.\./i],
+    ["pulled", "", /image pulled and up-to-date/i],
+    ["failed", "manifest unknown", /pull failed: manifest unknown/i],
+  ])("follows the server's %s state over an earlier check", (status, error, shown) => {
+    mockImageUpdatesData = [
+      {
+        id: 1n,
+        poolId: 10n,
+        currentImage: "ghcr.io/noosxe/runnero:latest",
+        latestDigest: "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        status,
+        error,
+      },
+    ];
+    mockCheckUpdateState = {
+      ...mockCheckUpdateState,
+      isSuccess: true,
+      data: { updateAvailable: true },
+    };
+
+    render(<PoolDetailPage tab="config" />);
+
+    expect(screen.getByText(shown)).toBeInTheDocument();
+    mockImageUpdatesData = [];
   });
 
   it("lists every target in the configuration tab and badges the header", () => {

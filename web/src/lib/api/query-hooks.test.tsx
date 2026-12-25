@@ -10,8 +10,10 @@ import {
   useSessions,
   useRevokeSession,
   useRevokeOtherSessions,
+  useImageUpdates,
+  IMAGE_PULL_POLL_MS,
 } from "./query-hooks";
-import { onboardingClient, poolClient, authClient } from "./transport";
+import { onboardingClient, poolClient, authClient, imageClient } from "./transport";
 
 describe("TanStack Query hooks with ConnectRPC", () => {
   let queryClient: QueryClient;
@@ -203,4 +205,23 @@ describe("TanStack Query hooks with ConnectRPC", () => {
     expect(revokeSpy).toHaveBeenCalledOnce();
     expect(result.current.data?.revoked).toBe(2n);
   });
+
+  it(
+    "useImageUpdates polls while a pull runs and stops when it ends",
+    async () => {
+      const list = vi
+        .spyOn(imageClient, "listImageUpdates")
+        .mockResolvedValueOnce({ updates: [{ status: "pulling" }] } as any)
+        .mockResolvedValue({ updates: [{ status: "pulled" }] } as any);
+
+      const { result } = renderHook(() => useImageUpdates(), { wrapper });
+
+      await waitFor(() => expect(result.current.data?.[0].status).toBe("pulled"), {
+        timeout: IMAGE_PULL_POLL_MS + 2000,
+      });
+      await new Promise((resolve) => setTimeout(resolve, IMAGE_PULL_POLL_MS + 500));
+      expect(list).toHaveBeenCalledTimes(2);
+    },
+    3 * IMAGE_PULL_POLL_MS + 4000,
+  );
 });
