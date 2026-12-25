@@ -272,7 +272,7 @@ export function SettingsPage({ tab }: { tab: SettingsTab }) {
           >
             <RefreshCw className="size-4" />
             <span>Runner Image Updates</span>
-            {updates && updates.length > 0 && <WarningBadge>{updates.length}</WarningBadge>}
+            {pendingUpdates.length > 0 && <WarningBadge>{pendingUpdates.length}</WarningBadge>}
           </Link>
         )}
 
@@ -439,8 +439,8 @@ export function SettingsPage({ tab }: { tab: SettingsTab }) {
             <CardHeader>
               <CardTitle className="text-base font-bold">Runner Image Update Management</CardTitle>
               <CardDescription className="text-xs">
-                Periodically verifies upstream container image digests (GHCR, Docker Hub) and pulls
-                updates gracefully.
+                Check a pool's registry for a newer runner image and pull it when you choose. There
+                are no scheduled checks or automatic pulls.
               </CardDescription>
               <CardAction>
                 <Button
@@ -470,9 +470,7 @@ export function SettingsPage({ tab }: { tab: SettingsTab }) {
           ) : (
             <Empty>
               <EmptyHeader>
-                <EmptyTitle>
-                  No pending image updates. All runner pools are running the latest image digest.
-                </EmptyTitle>
+                <EmptyTitle>No pending image updates.</EmptyTitle>
               </EmptyHeader>
             </Empty>
           )}

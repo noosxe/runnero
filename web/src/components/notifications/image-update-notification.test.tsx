@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent, act } from "@testing-library/react";
 import { ImageUpdateNotification } from "./image-update-notification";
@@ -16,16 +17,22 @@ const mockUpdates: ImageUpdate[] = [
 
 const mockPullMutate = vi.fn();
 const mockDismissMutate = vi.fn();
-let mockPullState: { variables?: bigint; isPending: boolean; error: Error | null } = {
-  isPending: false,
-  error: null,
-};
+// Pools whose pull request fails. The mock keeps its state per caller, as a
+// real mutation does.
+let failingPools: bigint[] = [];
 
 vi.mock("../../lib/api/query-hooks", () => ({
-  usePullImage: () => ({
-    mutate: mockPullMutate,
-    ...mockPullState,
-  }),
+  usePullImage: () => {
+    const [error, setError] = useState<Error | null>(null);
+    return {
+      mutate: (poolId: bigint) => {
+        mockPullMutate(poolId);
+        setError(failingPools.includes(poolId) ? new Error(`unreachable ${poolId}`) : null);
+      },
+      isPending: false,
+      error,
+    };
+  },
   useDismissImageUpdate: () => ({
     mutateAsync: mockDismissMutate,
   }),
@@ -83,11 +90,20 @@ describe("ImageUpdateNotification", () => {
     expect(screen.getByRole("button", { name: /pull update/i })).toBeEnabled();
   });
 
-  it("shows an error of the pull request itself", () => {
-    mockPullState = { variables: 1n, isPending: false, error: new Error("unreachable") };
-    render(<ImageUpdateNotification updates={mockUpdates} />);
-    mockPullState = { isPending: false, error: null };
+  it("keeps each row's request error when another pool is pressed", () => {
+    failingPools = [1n, 2n];
+    render(
+      <ImageUpdateNotification
+        updates={[mockUpdates[0], { ...mockUpdates[0], id: 11n, poolId: 2n } as ImageUpdate]}
+      />,
+    );
 
-    expect(screen.getByText("Pull failed: unreachable")).toBeInTheDocument();
+    const [first, second] = screen.getAllByRole("button", { name: /pull update/i });
+    fireEvent.click(first);
+    fireEvent.click(second);
+    failingPools = [];
+
+    expect(screen.getByText("Pull failed: unreachable 1")).toBeInTheDocument();
+    expect(screen.getByText("Pull failed: unreachable 2")).toBeInTheDocument();
   });
 });
