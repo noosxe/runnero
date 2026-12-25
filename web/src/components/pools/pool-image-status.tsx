@@ -1,6 +1,8 @@
 import { AlertTriangle, CheckCircle2, DownloadCloud, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { IMAGE_STATE_UNKNOWN } from "../../lib/api/query-hooks";
+import { ImageStateUnknown } from "./image-state-unknown";
 import type { CheckImageUpdateResponse, ImageUpdate } from "../../gen/api_pb";
 
 export interface PoolImageStatusProps {
@@ -15,6 +17,7 @@ export interface PoolImageStatusProps {
   /** The PullImage call itself failed. */
   requestError?: Error | null;
   onPull: () => void;
+  onRefresh: () => void;
 }
 
 /**
@@ -29,10 +32,19 @@ export function PoolImageStatus({
   requestPending,
   requestError,
   onPull,
+  onRefresh,
 }: PoolImageStatusProps) {
   const pulling = requestPending || update?.status === "pulling";
   // A result for an image the pool no longer names says nothing about it.
   const current = update?.currentImage === image ? update : undefined;
+
+  if (update?.status === IMAGE_STATE_UNKNOWN) {
+    return (
+      <div className="mt-3">
+        <ImageStateUnknown onRefresh={onRefresh} />
+      </div>
+    );
+  }
 
   if (pulling) {
     return (

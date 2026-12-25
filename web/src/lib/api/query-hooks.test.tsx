@@ -14,6 +14,7 @@ import {
   useImageUpdates,
   IMAGE_PULL_POLL_MS,
   IMAGE_PULL_GIVE_UP_MS,
+  useRefreshImageUpdates,
 } from "./query-hooks";
 import { onboardingClient, poolClient, authClient, imageClient } from "./transport";
 
@@ -247,25 +248,64 @@ describe("TanStack Query hooks with ConnectRPC", () => {
         await advance(60 * 60_000);
         expect(list).toHaveBeenCalledTimes(1);
 
-        act(() => void window.dispatchEvent(new Event(event)));
+        act(() => void (event === "focus" ? window : document).dispatchEvent(new Event(event)));
         await advance(100);
         expect(result.current.data?.[0].status).toBe("pulling");
       },
     );
 
-    it("gives up polling when requests keep failing", async () => {
+    it("gives up on failing requests, stops claiming a pull, and recovers", async () => {
       const list = vi
         .spyOn(imageClient, "listImageUpdates")
         .mockResolvedValueOnce(pulling)
         .mockRejectedValue(new ConnectError("down", Code.Unavailable));
 
-      renderHook(() => useImageUpdates(), { wrapper });
-      await advance(IMAGE_PULL_GIVE_UP_MS + 10_000);
-      const calls = list.mock.calls.length;
-      expect(calls).toBeGreaterThan(10);
+      const { result } = renderHook(
+        () => ({ ...useImageUpdates(), refresh: useRefreshImageUpdates() }),
+        { wrapper },
+      );
+      await advance(IMAGE_PULL_GIVE_UP_MS - 5_000);
+      expect(result.current.data?.[0].status).toBe("pulling");
 
+      await advance(15_000);
+      expect(result.current.data?.[0].status).toBe("unknown");
+      const calls = list.mock.calls.length;
       await advance(60 * 60_000);
       expect(list).toHaveBeenCalledTimes(calls);
+
+      // Asking again while it is still down must not bring "pulling" back.
+      act(() => result.current.refresh());
+      await advance(5_000);
+      expect(list).toHaveBeenCalledTimes(calls + 1);
+      expect(result.current.data?.[0].status).toBe("unknown");
+
+      // A success with the very same list is a recovery too.
+      list.mockResolvedValue(pulling);
+      act(() => result.current.refresh());
+      await advance(100);
+      expect(result.current.data?.[0].status).toBe("pulling");
+
+      list.mockResolvedValue(pulled);
+      await advance(IMAGE_PULL_POLL_MS + 100);
+      expect(result.current.data?.[0].status).toBe("pulled");
+    });
+
+    it("counts the minute from the first failure, not the last success", async () => {
+      const list = vi
+        .spyOn(imageClient, "listImageUpdates")
+        .mockResolvedValueOnce(pulling)
+        .mockRejectedValue(new ConnectError("down", Code.Unavailable));
+
+      const { result } = renderHook(() => useImageUpdates(), { wrapper });
+      await advance(100);
+      // Long after the last success, as after a spell in a hidden tab.
+      vi.setSystemTime(Date.now() + 5 * 60_000);
+      await advance(IMAGE_PULL_POLL_MS + 100);
+      const calls = list.mock.calls.length;
+      await advance(3 * IMAGE_PULL_POLL_MS);
+
+      expect(list.mock.calls.length).toBeGreaterThan(calls);
+      expect(result.current.data?.[0].status).toBe("pulling");
     });
 
     it("stops polling at once when the session has expired", async () => {
@@ -274,9 +314,10 @@ describe("TanStack Query hooks with ConnectRPC", () => {
         .mockResolvedValueOnce(pulling)
         .mockRejectedValue(new ConnectError("expired", Code.Unauthenticated));
 
-      renderHook(() => useImageUpdates(), { wrapper });
+      const { result } = renderHook(() => useImageUpdates(), { wrapper });
       await advance(60 * 60_000);
       expect(list).toHaveBeenCalledTimes(2);
+      expect(result.current.data?.[0].status).toBe("unknown");
     });
   });
 });

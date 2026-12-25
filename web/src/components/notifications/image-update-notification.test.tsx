@@ -21,7 +21,11 @@ const mockDismissMutate = vi.fn();
 // real mutation does.
 let failingPools: bigint[] = [];
 
+const mockRefresh = vi.fn();
+
 vi.mock("../../lib/api/query-hooks", () => ({
+  IMAGE_STATE_UNKNOWN: "unknown",
+  useRefreshImageUpdates: () => mockRefresh,
   usePullImage: () => {
     const [error, setError] = useState<Error | null>(null);
     return {
@@ -76,6 +80,15 @@ describe("ImageUpdateNotification", () => {
 
     expect(screen.getByRole("button", { name: /pulling/i })).toBeDisabled();
     expect(screen.queryByRole("button", { name: "Dismiss update notification" })).toBeNull();
+  });
+
+  it("claims no pull it cannot follow, and offers a refresh", () => {
+    render(<ImageUpdateNotification updates={withStatus("unknown")} />);
+
+    expect(screen.getByText(/pull state unknown/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /pull/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /refresh/i }));
+    expect(mockRefresh).toHaveBeenCalled();
   });
 
   it("drops a finished pull", () => {

@@ -54,6 +54,7 @@ import {
   useCheckImageUpdate,
   useImageUpdates,
   usePullImage,
+  useRefreshImageUpdates,
 } from "../lib/api/query-hooks";
 import { useWatchRunners, useStreamRunnerLogs } from "../lib/api/streaming-hooks";
 import { LogTerminal } from "../components/terminal/log-terminal";
@@ -185,6 +186,7 @@ export function PoolDetailPage({ tab }: { tab: PoolDetailTab }) {
   const { data: updates } = useImageUpdates();
   const checkUpdateMutation = useCheckImageUpdate();
   const pullImageMutation = usePullImage();
+  const refreshImageUpdates = useRefreshImageUpdates();
   const poolUpdate = updates?.find((u) => u.poolId === poolIdBigInt);
 
   const handleConfirmTerminate = async () => {
@@ -551,6 +553,7 @@ export function PoolDetailPage({ tab }: { tab: PoolDetailTab }) {
                     pullImageMutation.variables === poolIdBigInt ? pullImageMutation.error : null
                   }
                   onPull={() => pullImageMutation.mutate(poolIdBigInt)}
+                  onRefresh={refreshImageUpdates}
                 />
 
                 {checkUpdateMutation.isError && (

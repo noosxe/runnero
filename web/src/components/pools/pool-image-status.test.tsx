@@ -20,10 +20,17 @@ const checked = (updateAvailable: boolean) => ({ updateAvailable }) as CheckImag
 
 function renderStatus(props: Partial<PoolImageStatusProps> = {}) {
   const onPull = vi.fn();
+  const onRefresh = vi.fn();
   const view = render(
-    <PoolImageStatus image={image} requestPending={false} onPull={onPull} {...props} />,
+    <PoolImageStatus
+      image={image}
+      requestPending={false}
+      onPull={onPull}
+      onRefresh={onRefresh}
+      {...props}
+    />,
   );
-  return { ...view, onPull };
+  return { ...view, onPull, onRefresh };
 }
 
 const pullButton = () => screen.queryByRole("button", { name: /pull update/i });
@@ -49,6 +56,15 @@ describe("PoolImageStatus", () => {
     expect(screen.getByRole("button", { name: /pulling/i })).toBeDisabled();
     expect(pullButton()).toBeNull();
     expect(screen.queryByText(/update available/i)).toBeNull();
+  });
+
+  it("claims no pull it cannot follow, and offers a refresh", () => {
+    const { onRefresh } = renderStatus({ update: update("unknown"), check: checked(true) });
+    expect(screen.getByText(/pull state unknown/i)).toBeInTheDocument();
+    expect(screen.queryByText(/pulling/i)).toBeNull();
+    expect(pullButton()).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /refresh/i }));
+    expect(onRefresh).toHaveBeenCalled();
   });
 
   it("reports success over an earlier check that found an update", () => {

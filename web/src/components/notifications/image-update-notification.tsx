@@ -3,7 +3,13 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Spinner } from "@/components/ui/spinner";
 import type { ImageUpdate } from "../../gen/api_pb";
-import { usePullImage, useDismissImageUpdate } from "../../lib/api/query-hooks";
+import {
+  usePullImage,
+  useDismissImageUpdate,
+  useRefreshImageUpdates,
+  IMAGE_STATE_UNKNOWN,
+} from "../../lib/api/query-hooks";
+import { ImageStateUnknown } from "../pools/image-state-unknown";
 import { ArrowUpCircle, DownloadCloud, X } from "lucide-react";
 
 export interface ImageUpdateNotificationProps {
@@ -37,6 +43,8 @@ export function ImageUpdateNotification({
 function ImageUpdateRow({ up, poolName }: { up: ImageUpdate; poolName: string }) {
   const pullMutation = usePullImage();
   const dismissMutation = useDismissImageUpdate();
+  const refresh = useRefreshImageUpdates();
+  const unknown = up.status === IMAGE_STATE_UNKNOWN;
 
   const isPulling = up.status === "pulling" || pullMutation.isPending;
   const failure =
@@ -71,34 +79,40 @@ function ImageUpdateRow({ up, poolName }: { up: ImageUpdate; poolName: string })
             Pull failed: {failure}
           </p>
         )}
-        <div className="mt-2 flex items-center justify-end gap-2">
-          <Button size="xs" onClick={() => pullMutation.mutate(up.poolId)} disabled={isPulling}>
-            {isPulling ? (
-              <Spinner data-icon="inline-start" />
-            ) : (
-              <DownloadCloud data-icon="inline-start" />
-            )}
-            <span>{isPulling ? "Pulling..." : "Pull Update"}</span>
-          </Button>
+        {unknown ? (
+          <div className="mt-2">
+            <ImageStateUnknown onRefresh={refresh} />
+          </div>
+        ) : (
+          <div className="mt-2 flex items-center justify-end gap-2">
+            <Button size="xs" onClick={() => pullMutation.mutate(up.poolId)} disabled={isPulling}>
+              {isPulling ? (
+                <Spinner data-icon="inline-start" />
+              ) : (
+                <DownloadCloud data-icon="inline-start" />
+              )}
+              <span>{isPulling ? "Pulling..." : "Pull Update"}</span>
+            </Button>
 
-          {!isPulling && (
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label="Dismiss update notification"
-                    onClick={() => handleDismiss(up.id)}
-                  />
-                }
-              >
-                <X />
-              </TooltipTrigger>
-              <TooltipContent>Dismiss update notification</TooltipContent>
-            </Tooltip>
-          )}
-        </div>
+            {!isPulling && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label="Dismiss update notification"
+                      onClick={() => handleDismiss(up.id)}
+                    />
+                  }
+                >
+                  <X />
+                </TooltipTrigger>
+                <TooltipContent>Dismiss update notification</TooltipContent>
+              </Tooltip>
+            )}
+          </div>
+        )}
       </AlertDescription>
     </Alert>
   );
