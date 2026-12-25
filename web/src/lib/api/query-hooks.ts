@@ -668,48 +668,98 @@ export function useRemovalRecords(filters: RemovalRecordFilters) {
 // A pull runs in the background after PullImage returns, so the list is polled
 // while it reports one, and only then: a constant poll would keep an unattended
 // page's session alive (docs/03 §6). A pull started elsewhere is picked up when
-// the page becomes visible or the window gets focus. Polling also gives up on an
-// expired session, or once requests have failed for long enough that a restart
-// is not the explanation.
+// the page becomes visible or the window gets focus. Polling gives up on an
+// expired session, or after a minute of failures in a row. A pull the page can
+// no longer follow is then reported as "unknown", never as still "pulling".
 export const IMAGE_PULL_POLL_MS = 2000;
 export const IMAGE_PULL_GIVE_UP_MS = 60_000;
+export const IMAGE_STATE_UNKNOWN = "unknown";
+
+// The current run of failed requests, per query. Once given up, it stays so
+// until a request succeeds: asking again must not bring back a "pulling" that
+// nothing has confirmed.
+const imageListFailures = new WeakMap<object, { since: number; gaveUp: boolean }>();
+
+function findImageQuery(client: QueryClient, poolId?: bigint) {
+  return client.getQueryCache().find({ queryKey: queryKeys.imageUpdates(poolId), exact: true });
+}
+
+function recordImageListFailure(query: object, err: unknown) {
+  const since = imageListFailures.get(query)?.since ?? Date.now();
+  const gaveUp =
+    ConnectError.from(err).code === Code.Unauthenticated ||
+    Date.now() - since >= IMAGE_PULL_GIVE_UP_MS;
+  imageListFailures.set(query, { since, gaveUp });
+}
+
+function imagePollingGaveUp(client: QueryClient, poolId?: bigint) {
+  const query = findImageQuery(client, poolId);
+  return query !== undefined && (imageListFailures.get(query)?.gaveUp ?? false);
+}
+
+// Asks again, with a fresh minute of patience for a run not yet given up on.
+function refetchImageUpdates(client: QueryClient, poolId?: bigint) {
+  const query = findImageQuery(client, poolId);
+  if (query && !imagePollingGaveUp(client, poolId)) imageListFailures.delete(query);
+  return client.refetchQueries(
+    { queryKey: queryKeys.imageUpdates(poolId), exact: true },
+    { cancelRefetch: false },
+  );
+}
+
+export function useRefreshImageUpdates() {
+  const queryClient = useQueryClient();
+  return () => void refetchImageUpdates(queryClient);
+}
 
 export function useImageUpdates(poolId?: bigint) {
   const queryClient = useQueryClient();
   const query = useQuery({
     queryKey: queryKeys.imageUpdates(poolId),
     queryFn: async () => {
-      const res = await imageClient.listImageUpdates({ poolId: poolId ?? 0n });
-      return res.updates;
-    },
-    refetchInterval: ({ state }) => {
-      if (!state.data?.some((u) => u.status === "pulling")) return false;
-      if (state.status === "error") {
-        const expired = ConnectError.from(state.error).code === Code.Unauthenticated;
-        if (expired || state.errorUpdatedAt - state.dataUpdatedAt >= IMAGE_PULL_GIVE_UP_MS) {
-          return false;
-        }
+      const entry = findImageQuery(queryClient, poolId);
+      try {
+        const res = await imageClient.listImageUpdates(
+          { poolId: poolId ?? 0n },
+          // A request that never answers must count as a failure too.
+          { timeoutMs: 10_000 },
+        );
+        if (entry) imageListFailures.delete(entry);
+        return res.updates;
+      } catch (err) {
+        if (entry) recordImageListFailure(entry, err);
+        throw err;
       }
-      return IMAGE_PULL_POLL_MS;
     },
-    refetchOnWindowFocus: "always",
+    refetchInterval: ({ state }) =>
+      state.data?.some((u) => u.status === "pulling") && !imagePollingGaveUp(queryClient, poolId)
+        ? IMAGE_PULL_POLL_MS
+        : false,
   });
 
-  // React Query's own focus refetch only follows page visibility, which does not
+  // React Query's own focus refetch follows page visibility only, which does not
   // change when the user turns to a window that was visible all along.
-  // (Refetching through the client leaves the query result's tracked properties
-  // alone.)
   useEffect(() => {
-    const onFocus = () =>
-      void queryClient.refetchQueries(
-        { queryKey: queryKeys.imageUpdates(poolId), exact: true },
-        { cancelRefetch: false },
-      );
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
+    const onReturn = () => {
+      if (document.visibilityState !== "hidden") void refetchImageUpdates(queryClient, poolId);
+    };
+    window.addEventListener("focus", onReturn);
+    document.addEventListener("visibilitychange", onReturn);
+    return () => {
+      window.removeEventListener("focus", onReturn);
+      document.removeEventListener("visibilitychange", onReturn);
+    };
   }, [queryClient, poolId]);
 
-  return query;
+  // React Query re-renders only on what is read here: the timestamps make every
+  // failure and every success count, also one that brings the same list.
+  const { data, errorUpdatedAt, dataUpdatedAt: _rerenderOnSuccess } = query;
+  const gaveUp = errorUpdatedAt > 0 && imagePollingGaveUp(queryClient, poolId);
+  return {
+    data: gaveUp
+      ? data?.map((u) => (u.status === "pulling" ? { ...u, status: IMAGE_STATE_UNKNOWN } : u))
+      : data,
+  };
 }
 
 export function useCheckImageUpdate() {

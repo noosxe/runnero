@@ -42,6 +42,8 @@ vi.mock("./lib/api/query-hooks", () => ({
     data: { jobs: [], totalCount: 0 },
     isLoading: false,
   }),
+  IMAGE_STATE_UNKNOWN: "unknown",
+  useRefreshImageUpdates: () => vi.fn(),
   useImageUpdates: () => ({
     data: [],
     isLoading: false,

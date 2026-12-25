@@ -89,6 +89,8 @@ vi.mock("../lib/api/query-hooks", () => ({
     mutate: mockPullImageMutate,
     isPending: false,
   }),
+  IMAGE_STATE_UNKNOWN: "unknown",
+  useRefreshImageUpdates: () => vi.fn(),
   useImageUpdates: () => ({
     data: mockImageUpdatesData,
     isLoading: false,
