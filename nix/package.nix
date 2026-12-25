@@ -36,7 +36,7 @@ let
       sourceRoot = "${finalAttrs.src.name}/web";
       pnpm = pnpm_11;
       fetcherVersion = 5;
-      hash = "sha256-Z1niA+Fx+Hdjeo2Zp7bAjJ5vSrPWTabIcJ13ZBX7JCk=";
+      hash = "sha256-w14oMsUOvUytR1oK24B8+chUgmeckSVfdhkuwDHTiX0=";
     };
 
     nativeBuildInputs = [
