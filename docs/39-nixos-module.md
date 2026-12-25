@@ -334,7 +334,7 @@ section.
 
 ```nix
 # flake.nix of the host configuration
-inputs.runnero.url = "github:noosxe/runnero/v1.1.0";
+inputs.runnero.url = "github:noosxe/runnero/v1.0.0-rc.2";
 
 # configuration.nix
 { inputs, config, ... }: {

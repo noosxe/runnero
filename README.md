@@ -72,7 +72,7 @@ On NixOS the supervisor can run natively as a hardened systemd service instead o
 
 ```nix
 # flake.nix of the host configuration
-inputs.runnero.url = "github:noosxe/runnero/v1.1.0"; # pin a release tag
+inputs.runnero.url = "github:noosxe/runnero/v1.0.0-rc.2"; # pin a release tag
 
 # configuration.nix
 { inputs, config, ... }: {
