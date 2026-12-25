@@ -25,3 +25,18 @@ func Error(raw string) string {
 	s = strings.TrimSpace(s)
 	return s
 }
+
+var (
+	urlUserinfoRegex = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s"'?#]*@`)
+	urlQueryRegex    = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.\-]*://[^\s"'?#]*)\?[^\s"']+`)
+	basicAuthRegex   = regexp.MustCompile(`(?i)\bbasic\s+[A-Za-z0-9+/]{8,}=*`)
+)
+
+// WithURLs is Error plus the credentials URLs carry: userinfo and query
+// strings, where registries and storage backends put signatures and tokens.
+func WithURLs(raw string) string {
+	s := urlUserinfoRegex.ReplaceAllString(raw, "${1}[REDACTED]@")
+	s = urlQueryRegex.ReplaceAllString(s, "${1}?[REDACTED]")
+	s = basicAuthRegex.ReplaceAllString(s, "[REDACTED_TOKEN]")
+	return Error(s)
+}
