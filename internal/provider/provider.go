@@ -110,6 +110,19 @@ type RenovateTokenProvider interface {
 	GetRenovateToken(ctx context.Context, targetURL string) (string, error)
 }
 
+// ErrRunnerNotRegistered is returned by DeregisterIdleRunner when the provider
+// knows no such runner where it was asked about, which says nothing about what
+// the runner is doing.
+var ErrRunnerNotRegistered = errors.New("runner is not registered")
+
+// IdleRunnerDeregistrar is optionally implemented by GitProviders that can show
+// a runner to be idle. DeregisterIdleRunner returns nil only when the provider
+// has just removed the registration, which it refuses with ErrRunnerBusy for a
+// runner that is running a job.
+type IdleRunnerDeregistrar interface {
+	DeregisterIdleRunner(ctx context.Context, scope RegistrationScope, targetURL, runnerName string) error
+}
+
 // RunnerDeregistrar is optionally implemented by GitProviders that support API-driven runner deregistration (docs/03 §7).
 type RunnerDeregistrar interface {
 	// DeregisterRunner removes a registered runner from the Git provider via its API to prevent ghost runners.

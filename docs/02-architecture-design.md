@@ -364,7 +364,7 @@ Every value from the file or the database is quoted and escaped. If the database
 
 #### Running runners
 
-An import writes to the database without telling the supervisor. Each runner container is therefore labelled with the definition of its pool (`com.runnero.definition`, a hash of what a runner is started with: provider, scope, auth profile, targets, labels, image, Docker access and limits). On its next cycle, or at its next start, the supervisor replaces the idle runners whose definition is no longer the pool's, like after an edit in the web UI (docs/22 §6.2). Busy runners finish their job.
+An import writes to the database without telling the supervisor. Each runner container is therefore labelled with the definition of its pool (`com.runnero.definition`, a hash of what a runner is started with: provider, scope, auth profile, targets, labels, image, Docker access and limits). On its next cycle, or at its next start, the supervisor treats a runner with another definition as no standby, starts new ones as far as `max_concurrency` allows, and removes an old one only after the provider has deleted its registration, which GitHub refuses for a runner that is running a job. If that cannot be shown (an error, no access to the old target, a registration that is not found, Gitea or Forgejo), the runner stays until its job ends it (docs/22 §6.2). One that never gets a job stays until you remove its container or edit the pool in the web UI.
 
 Runners started by an earlier version carry no label and are only replaced after they have run a job. While a pool's auth profile has no usable credential, as after the import dropped it, its idle runners stay until one is added.
 

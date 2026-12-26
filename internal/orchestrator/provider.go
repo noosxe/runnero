@@ -47,6 +47,8 @@ type RunnerConfig struct {
 	Network      string `json:"network,omitempty"`        // Managed bridge network name (defaults to DefaultNetworkName)
 	// Definition identifies what the runner is started with (db.RunnerPool.Definition).
 	Definition string `json:"definition,omitempty"`
+	// Scope is the scope the runner registers in.
+	Scope string `json:"scope,omitempty"`
 }
 
 // RunnerStatus represents the current state of a containerized runner.
@@ -88,11 +90,20 @@ type RunnerStatus struct {
 	// Definition is the pool definition the runner was started with, from the
 	// com.runnero.definition label; empty for one started before it existed.
 	Definition string `json:"definition,omitempty"`
+	// Scope is the scope the runner registered in, from the com.runnero.scope
+	// label; empty for one started before it existed.
+	Scope string `json:"scope,omitempty"`
+	// Outdated says that the pool is now defined differently than the runner
+	// was started. It still takes a capacity slot but covers no demand.
+	Outdated bool `json:"outdated,omitempty"`
+	// ReplaceTriedAt is the last attempt at replacing an outdated runner that
+	// the provider did not allow.
+	ReplaceTriedAt time.Time `json:"replace_tried_at,omitempty"`
 }
 
 // available reports whether the runner can serve new demand.
 func (r RunnerStatus) available() bool {
-	return !r.IsBusy && r.RecyclePendingSince.IsZero()
+	return !r.IsBusy && r.RecyclePendingSince.IsZero() && !r.Outdated
 }
 
 // ErrLogsUnavailable is returned by CaptureLogs when the container's logs can

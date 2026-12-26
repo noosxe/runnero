@@ -230,6 +230,9 @@ func (c *PoolController) HandleWorkflowJob(ctx context.Context, providerName str
 		// known target (legacy adoptions) are not attributable and never mask
 		// demand, matching idleByTarget accounting.
 		matchedNormalized := NormalizeRepositoryURL(matchedTargetURL)
+		// A change the next reconcile has not seen yet must not leave this job
+		// to a runner of the old definition.
+		c.markOutdatedRunners(ctx, *targetPool)
 		tracked := c.reconciler.TrackedPoolRunners(targetPool.ID)
 		activeCount := int64(0)
 		idleOnTarget := int64(0)
@@ -385,6 +388,8 @@ func (c *PoolController) replenishIdleStandby(ctx context.Context, p *db.RunnerP
 	if p == nil || p.MinIdleRunners <= 0 || c.reconciler == nil {
 		return
 	}
+
+	c.markOutdatedRunners(ctx, *p)
 
 	// Refill the slot on the target the busy runner was serving; legacy
 	// adoptions carry no target, so fall back to pool-wide idle accounting

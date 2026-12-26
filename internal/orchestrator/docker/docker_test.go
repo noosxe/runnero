@@ -455,7 +455,7 @@ func TestDockerClient_DefinitionLabel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	if _, err := cli.SpawnRunner(ctx, orchestrator.RunnerConfig{PoolName: "p", Definition: "1:abc"}); err != nil {
+	if _, err := cli.SpawnRunner(ctx, orchestrator.RunnerConfig{PoolName: "p", Definition: "1:abc", Scope: "org"}); err != nil {
 		t.Fatalf("SpawnRunner: %v", err)
 	}
 	for owner, want := range map[string]string{"this-instance": "1:abc", "another-instance": ""} {
@@ -466,6 +466,9 @@ func TestDockerClient_DefinitionLabel(t *testing.T) {
 		}
 		if got := statuses[0].Definition; got != want {
 			t.Errorf("owner %s: definition = %q, want %q", owner, got, want)
+		}
+		if got := statuses[0].Scope; got != "org" {
+			t.Errorf("owner %s: scope = %q, want org", owner, got)
 		}
 	}
 }

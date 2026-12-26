@@ -309,6 +309,9 @@ func (c *Client) spawn(ctx context.Context, config orchestrator.RunnerConfig, ta
 	if config.Definition != "" {
 		labels[orchestrator.LabelDefinition] = config.Definition
 	}
+	if config.Scope != "" {
+		labels[orchestrator.LabelScope] = config.Scope
+	}
 
 	env := config.Env
 	if len(env) == 0 {
@@ -655,6 +658,7 @@ func (c *Client) AuditRunners(ctx context.Context) ([]orchestrator.RunnerStatus,
 			TargetURL:  cnt.Labels[orchestrator.LabelTargetURL],
 			Owner:      cnt.Labels[orchestrator.LabelOwner],
 			Definition: definition,
+			Scope:      cnt.Labels[orchestrator.LabelScope],
 		})
 	}
 

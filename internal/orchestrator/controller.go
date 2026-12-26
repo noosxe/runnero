@@ -584,6 +584,7 @@ func (c *PoolController) Boot(ctx context.Context) error {
 
 	// 4. Validate provider credentials & 5. Provision min_idle_runners
 	ctx = c.withDeregisterBudget(ctx)
+	c.markOutdatedPools(ctx, pools)
 	for _, p := range pools {
 		if err := c.validateAndProvisionPool(ctx, p); err != nil {
 			c.logger.Error("failed validating or provisioning pool on boot", "pool", p.Name, "err", err)
@@ -671,6 +672,7 @@ func (c *PoolController) reconcileCycle(ctx context.Context) (hung []hungRunner,
 		return nil, fmt.Errorf("loading pools for reconcile: %w", err)
 	}
 	c.refreshPoolIDs(pools)
+	c.markOutdatedPools(ctx, pools)
 
 	// 5. Detect removed pools and drain their runners (keyed by pool id so
 	// renames never look like deletes; RUN-126, docs/22 §5.4)
@@ -2363,9 +2365,11 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 	listings := c.listRemoteRunnersByTarget(ctx, gitProv, p)
 	c.applyRemoteBusyState(ctx, p, gitProv, listings)
 	c.ghostSweep(ctx, gitProv, p, listings)
-	// Retry deferred recycles first, so the classification below sees what
-	// they removed and what the provider vetoed as busy.
+	// Replace outdated runners and retry deferred recycles first, so the
+	// classification below sees what they removed and what the provider vetoed
+	// as busy.
 	c.markOutdatedRunners(ctx, p)
+	c.replaceOutdatedRunners(ctx, gitProv, p)
 	c.retryPendingRecycles(ctx, p)
 
 	tracked := c.reconciler.TrackedPoolRunners(p.ID)
@@ -2744,6 +2748,7 @@ func (c *PoolController) spawnSingleRunner(ctx context.Context, p db.RunnerPool,
 		AllowDocker: p.AllowDocker,
 		Env:         env,
 		Definition:  definition,
+		Scope:       p.Scope,
 	}
 	if p.CpuLimit.Valid {
 		config.CPULimit = p.CpuLimit.String
@@ -2781,6 +2786,7 @@ func (c *PoolController) spawnSingleRunner(ctx context.Context, p db.RunnerPool,
 		OnDemand:   onDemand,
 		TargetURL:  targetURL,
 		Definition: definition,
+		Scope:      p.Scope,
 	})
 
 	if onDemand {
@@ -3531,11 +3537,19 @@ func (c *PoolController) recycleIdleRunner(ctx context.Context, poolID int64, r 
 	return true
 }
 
-// markOutdatedRunners marks for recycling the idle runners started with another
-// definition of the pool: an import changes the database without telling the
-// supervisor, which may not even have been running. The caller holds
-// provisionMu.
+func (c *PoolController) markOutdatedPools(ctx context.Context, pools []db.RunnerPool) {
+	for _, p := range pools {
+		c.markOutdatedRunners(ctx, p)
+	}
+}
+
+// markOutdatedRunners notes which of the pool's runners were started with
+// another definition than it has now. An import changes the database without
+// telling the supervisor, which may not even have been running.
 func (c *PoolController) markOutdatedRunners(ctx context.Context, p db.RunnerPool) {
+	if c.reconciler == nil {
+		return
+	}
 	targets, err := c.listPoolTargets(ctx, p)
 	if err != nil {
 		c.logger.Warn("could not check runners for an older pool definition", "pool", p.Name, "pool_id", p.ID, "err", err)
@@ -3544,14 +3558,86 @@ func (c *PoolController) markOutdatedRunners(ctx context.Context, p db.RunnerPoo
 	definition := p.Definition(targets)
 	marked := 0
 	for _, r := range c.reconciler.TrackedPoolRunners(p.ID) {
-		if r.State != "running" || r.IsBusy || !r.RecyclePendingSince.IsZero() || !db.DefinitionOutdated(r.Definition, definition) {
+		outdated := db.DefinitionOutdated(r.Definition, definition)
+		if outdated == r.Outdated {
 			continue
 		}
-		c.reconciler.update(r.ID, func(s *RunnerStatus) { s.RecyclePendingSince = c.now() })
-		marked++
+		c.reconciler.update(r.ID, func(s *RunnerStatus) { s.Outdated = outdated })
+		if outdated {
+			marked++
+		}
 	}
 	if marked > 0 {
-		c.logger.Info("replacing idle runners started with an older pool definition", "pool", p.Name, "pool_id", p.ID, "runners", marked)
+		c.logger.Info("runners were started with an older pool definition", "pool", p.Name, "pool_id", p.ID, "runners", marked)
+	}
+}
+
+// replaceOutdatedRunners removes the outdated runners that the provider shows
+// to be idle by deleting their registration, which it refuses for a busy one.
+// Whatever else happens, the runner is kept until its job ends it: what the
+// supervisor knows about its state may be older than the change that made it
+// outdated. So there is no deferral limit here. The caller holds provisionMu.
+func (c *PoolController) replaceOutdatedRunners(ctx context.Context, gitProv provider.GitProvider, p db.RunnerPool) {
+	dereg, ok := gitProv.(provider.IdleRunnerDeregistrar)
+	if !ok {
+		return
+	}
+	now := c.now()
+	var due []RunnerStatus
+	for _, r := range c.reconciler.TrackedPoolRunners(p.ID) {
+		// A pending recycle is a UI edit's to finish. A runner whose name or
+		// target is unknown cannot be asked about.
+		if r.State == "running" && r.Outdated && !r.IsBusy && r.RecyclePendingSince.IsZero() &&
+			r.Name != "" && r.TargetURL != "" && now.Sub(r.ReplaceTriedAt) >= deregisterRetryInterval {
+			due = append(due, r)
+		}
+	}
+	slices.SortStableFunc(due, func(a, b RunnerStatus) int { return a.ReplaceTriedAt.Compare(b.ReplaceTriedAt) })
+
+	remaining, ok := ctx.Value(deregisterBudgetKey{}).(*time.Duration)
+	if !ok {
+		budget := c.deregisterBudget
+		remaining = &budget
+	}
+	replaced := 0
+	for _, r := range due {
+		if *remaining <= 0 || ctx.Err() != nil {
+			break
+		}
+		scope := r.Scope
+		if scope == "" {
+			scope = p.Scope
+		}
+		callCtx, cancel := context.WithTimeout(ctx, *remaining)
+		start := c.now()
+		err := dereg.DeregisterIdleRunner(callCtx, provider.RegistrationScope(scope), r.TargetURL, r.Name)
+		*remaining -= c.now().Sub(start)
+		cancel()
+
+		log := c.logger.With("pool", p.Name, "pool_id", p.ID, "runner", r.ID, "name", r.Name, "target", r.TargetURL)
+		switch {
+		case errors.Is(err, provider.ErrRunnerBusy):
+			log.Info("outdated runner is running a job, keeping it until the job ends")
+			c.reconciler.MarkRunnerBusy(r.ID, true)
+			c.recordJobTransition(ctx, p, r.Name, true)
+		case err != nil:
+			log.Debug("provider did not show the outdated runner to be idle, keeping it", "err", err)
+			c.reconciler.update(r.ID, func(s *RunnerStatus) { s.ReplaceTriedAt = c.now() })
+		default:
+			if _, err := c.terminateAndRecord(ctx, removalOpts{
+				poolID: p.ID, r: r, reason: RemovalReasonRecycle, untrack: true,
+			}); err != nil {
+				// Without its registration it takes no job any more, so the
+				// ordinary retry may stop it.
+				log.Warn("failed terminating a deregistered outdated runner", "err", err)
+				c.reconciler.update(r.ID, func(s *RunnerStatus) { s.RecyclePendingSince = c.now() })
+				continue
+			}
+			replaced++
+		}
+	}
+	if replaced > 0 {
+		c.logger.Info("replaced idle runners started with an older pool definition", "pool", p.Name, "pool_id", p.ID, "runners", replaced)
 	}
 }
 
@@ -3572,7 +3658,7 @@ func (c *PoolController) retryPendingRecycles(ctx context.Context, p db.RunnerPo
 		}
 	}
 	if recycled > 0 {
-		c.logger.Info("recycled idle runners that were waiting for it", "pool", p.Name, "pool_id", p.ID, "recycled", recycled)
+		c.logger.Info("recycled previously deferred idle runners", "pool", p.Name, "pool_id", p.ID, "recycled", recycled)
 	}
 }
 

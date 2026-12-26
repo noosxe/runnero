@@ -329,10 +329,23 @@ pool. Properties:
 - **Changes made outside the server (RUN-345).** `supervisor import` writes
   the database without telling the running supervisor, which may not be
   running at all. Each runner is therefore labelled at spawn with a hash of
-  the spawn identity (`com.runnero.definition`), and each reconcile of a pool
-  marks its idle runners with another hash as pending recycle, so that the
-  retry above replaces them. Runners without the label, started by an earlier
-  version, and those of another supervisor instance are not judged.
+  the spawn identity (`com.runnero.definition`) and with its scope
+  (`com.runnero.scope`). A runner whose hash is not the pool's is *outdated*:
+  it takes a capacity slot but is no standby and covers no queued job, so a
+  new one can start within `max_concurrency`. The supervisor may know nothing
+  about what such a runner is doing (after a restart, or when the pool's
+  targets or scope moved, the busy-state listing does not reach it), so it is
+  stopped only when the provider has shown it to be idle, by deleting its
+  registration in the scope and target it was started in. GitHub refuses that
+  for a runner that is running a job. A refusal, a registration that is not
+  found, any other error, and a provider without this call (Gitea, Forgejo)
+  keep the runner: none of the rules above applies, neither the deferral limit
+  nor "deregistration can never succeed". It then ends with its one job, and
+  `max_runner_lifetime_seconds` applies once the runner is known to be busy.
+  One that never gets a job stays until its container is removed or a UI edit
+  recycles the pool, and at `max_concurrency` it keeps a new runner from
+  starting. Runners without the label, started by an earlier version, and
+  those of another supervisor instance are not judged.
 - **Best-effort.** Failures (deregistration, removal, deadline) are logged
   by the controller with the pool id and never surface to the finished RPC.
 - **Observable.** While a pass sweeps, the pool's diagnostics carry

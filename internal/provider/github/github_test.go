@@ -541,3 +541,45 @@ func TestGitHubDiscoveryPagination(t *testing.T) {
 		t.Fatalf("expected 112 pat orgs, got %d", len(patOrgs))
 	}
 }
+
+// TestDeregisterIdleRunner: only a registration GitHub deletes now shows a
+// runner to be idle. One it does not know about shows nothing, although
+// DeregisterRunner has nothing left to do for it.
+func TestDeregisterIdleRunner(t *testing.T) {
+	cases := map[string]struct {
+		runner      string
+		status      int
+		idle, plain error
+	}{
+		"deleted":    {runner: "a", status: http.StatusNoContent},
+		"gone since": {runner: "a", status: http.StatusNotFound, idle: provider.ErrRunnerNotRegistered},
+		"not listed": {runner: "other", status: http.StatusNoContent, idle: provider.ErrRunnerNotRegistered},
+		"mid-job":    {runner: "a", status: http.StatusUnprocessableEntity, idle: provider.ErrRunnerBusy, plain: provider.ErrRunnerBusy},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(`{"message":"Runner is currently running a job and cannot be deleted."}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"total_count":1,"runners":[{"id":7,"name":"a"}]}`))
+			}))
+			t.Cleanup(server.Close)
+			client, err := github.NewPATProvider("fake-token", github.WithBaseURL(server.URL))
+			if err != nil {
+				t.Fatalf("NewPATProvider: %v", err)
+			}
+			const target = "https://github.com/o/r"
+			err = client.DeregisterIdleRunner(context.Background(), provider.ScopeRepo, target, tc.runner)
+			if !errors.Is(err, tc.idle) {
+				t.Errorf("DeregisterIdleRunner = %v, want %v", err, tc.idle)
+			}
+			err = client.DeregisterRunner(context.Background(), provider.ScopeRepo, target, tc.runner)
+			if !errors.Is(err, tc.plain) {
+				t.Errorf("DeregisterRunner = %v, want %v", err, tc.plain)
+			}
+		})
+	}
+}

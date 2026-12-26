@@ -464,6 +464,16 @@ func (c *Client) RunnerLatestJobs(ctx context.Context, scope provider.Registrati
 // a 404 on the runners listing (the target is gone or hidden from the
 // credential). Anything else, 401 and 403 included, may be fixed later.
 func (c *Client) DeregisterRunner(ctx context.Context, scope provider.RegistrationScope, targetURL, runnerName string) error {
+	// A registration that no longer exists needs no deregistration.
+	if err := c.DeregisterIdleRunner(ctx, scope, targetURL, runnerName); !errors.Is(err, provider.ErrRunnerNotRegistered) {
+		return err
+	}
+	return nil
+}
+
+// DeregisterIdleRunner implements provider.IdleRunnerDeregistrar: GitHub
+// refuses to delete the registration of a runner that is running a job.
+func (c *Client) DeregisterIdleRunner(ctx context.Context, scope provider.RegistrationScope, targetURL, runnerName string) error {
 	owner, repo, err := parseTargetURL(targetURL)
 	if err != nil {
 		return fmt.Errorf("%w: %w", provider.ErrDeregistrationImpossible, err)
@@ -541,8 +551,7 @@ func (c *Client) DeregisterRunner(ctx context.Context, scope provider.Registrati
 		}
 	}
 	if !found {
-		// Registration no longer exists — deregistration already complete.
-		return nil
+		return provider.ErrRunnerNotRegistered
 	}
 
 	deleteURL := fmt.Sprintf("%s/%d", endpoint, runnerID)
@@ -560,8 +569,10 @@ func (c *Client) DeregisterRunner(ctx context.Context, scope provider.Registrati
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	switch resp.StatusCode {
-	case http.StatusNoContent, http.StatusNotFound:
+	case http.StatusNoContent:
 		return nil
+	case http.StatusNotFound:
+		return provider.ErrRunnerNotRegistered
 	default:
 		bodyText := strings.TrimSpace(string(body))
 		// GitHub refuses to delete a runner that is mid-job with a 422 and a
@@ -687,7 +698,10 @@ func (c *Client) getInstallationTokenByID(ctx context.Context, installationID in
 }
 
 var _ provider.AppMetadataProvider = (*Client)(nil)
-var _ provider.RunnerDeregistrar = (*Client)(nil)
+var (
+	_ provider.RunnerDeregistrar     = (*Client)(nil)
+	_ provider.IdleRunnerDeregistrar = (*Client)(nil)
+)
 
 // GetAppMetadata returns the app's install URL and active installations list.
 func (c *Client) GetAppMetadata(ctx context.Context) (string, []provider.AppInstallation, error) {
