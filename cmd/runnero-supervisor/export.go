@@ -23,8 +23,9 @@ func newExportCommand() *cobra.Command {
 configuration. All credentials and private keys are replaced with placeholders or reference keys;
 zero plaintext secrets are ever exported.
 
-An export holds no secrets and is not a full backup: it also leaves out history and
-all but the first target of each pool. Use the backup command to back up the database.`,
+It covers the global settings, the auth profiles without their credentials, and
+every pool with its targets and Renovate settings. It holds no secrets and no
+history, so it is not a backup: use the backup command to back up the database.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			derivedKeys, err := keys.Derive(cfg.DBEncryptionKey)
 			if err != nil {

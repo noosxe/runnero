@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/noosxe/runnero/internal/db"
@@ -157,5 +158,63 @@ func TestSeedNeverReadsPoolsFromSettingsFile(t *testing.T) {
 	cfg.ConfigFile = settings
 	if got := seededPools(t); len(got) != 0 {
 		t.Errorf("seeded pools = %v, want none", got)
+	}
+}
+
+// TestSeedFirstBoot: an empty file leaves the next boot to read the seed, and
+// one with an unknown key stops the boot without importing any of it.
+func TestSeedFirstBoot(t *testing.T) {
+	validKeyEnv(t)
+	dataDir := t.TempDir()
+	t.Setenv("SUPERVISOR_DATA_DIR", dataDir)
+	t.Setenv("SUPERVISOR_CONFIG", "")
+	if err := loadTestConfig(t); err != nil {
+		t.Fatalf("loading configuration: %v", err)
+	}
+	derived, err := keys.Derive(cfg.DBEncryptionKey)
+	if err != nil {
+		t.Fatalf("deriving keys: %v", err)
+	}
+	database, err := db.Open(db.Options{Path: filepath.Join(dataDir, "seed.db"), EncryptionKey: derived.DBEncryptionKey})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+
+	ctx := context.Background()
+	seed := filepath.Join(dataDir, "config.yml")
+	pools := func() int64 {
+		n, err := database.CountRunnerPools(ctx)
+		if err != nil {
+			t.Fatalf("CountRunnerPools: %v", err)
+		}
+		return n
+	}
+
+	writeFile(t, seed, "")
+	if err := checkAndImportSeed(ctx, database); err != nil {
+		t.Fatalf("empty seed: %v", err)
+	}
+
+	writeFile(t, seed, strings.Replace(seedYAML("seed-pool"), "labels:", "lables:", 1))
+	if err := checkAndImportSeed(ctx, database); err == nil || !strings.Contains(err.Error(), `unknown key "lables"`) {
+		t.Fatalf("error = %v, want the unknown key", err)
+	}
+	if n := pools(); n != 0 {
+		t.Fatalf("%d pools after a refused seed", n)
+	}
+
+	writeFile(t, seed, seedYAML("seed-pool"))
+	if err := checkAndImportSeed(ctx, database); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if n := pools(); n != 1 {
+		t.Fatalf("%d pools after the seed, want 1", n)
+	}
+
+	// Once seeded, the file is never read again, whatever it holds.
+	writeFile(t, seed, "pool: []\n")
+	if err := checkAndImportSeed(ctx, database); err != nil {
+		t.Errorf("a later boot read the seed: %v", err)
 	}
 }

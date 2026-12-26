@@ -99,7 +99,7 @@ func TestSeedImportAndSanitizedExport(t *testing.T) {
 	}
 
 	// 1. Import
-	if err := database.ImportSeedConfig(ctx, seedCfg, ImportModeOverwrite); err != nil {
+	if _, err := database.ImportSeedConfig(ctx, seedCfg, ImportModeOverwrite, nil); err != nil {
 		t.Fatalf("ImportSeedConfig failed: %v", err)
 	}
 
@@ -213,7 +213,7 @@ pools:
 		t.Fatalf("ParseSeedConfig: %v", err)
 	}
 
-	err = database.ImportSeedConfig(context.Background(), cfg, ImportModeMerge)
+	_, err = database.ImportSeedConfig(context.Background(), cfg, ImportModeMerge, nil)
 	if err == nil || !strings.Contains(err.Error(), "unknown auth_profile") {
 		t.Fatalf("expected unknown auth_profile error, got: %v", err)
 	}
@@ -279,7 +279,7 @@ pools:
     runner_image: "img1"
 `
 	cfg1, _ := ParseSeedConfig([]byte(cfg1YAML))
-	if err := database.ImportSeedConfig(ctx, cfg1, ImportModeMerge); err != nil {
+	if _, err := database.ImportSeedConfig(ctx, cfg1, ImportModeMerge, nil); err != nil {
 		t.Fatalf("Import 1 failed: %v", err)
 	}
 
@@ -298,7 +298,7 @@ pools:
     runner_image: "img2"
 `
 	cfg2, _ := ParseSeedConfig([]byte(cfg2YAML))
-	if err := database.ImportSeedConfig(ctx, cfg2, ImportModeMerge); err != nil {
+	if _, err := database.ImportSeedConfig(ctx, cfg2, ImportModeMerge, nil); err != nil {
 		t.Fatalf("Import 2 (merge) failed: %v", err)
 	}
 
@@ -322,7 +322,7 @@ pools:
     runner_image: "img3"
 `
 	cfg3, _ := ParseSeedConfig([]byte(cfg3YAML))
-	if err := database.ImportSeedConfig(ctx, cfg3, ImportModeOverwrite); err != nil {
+	if _, err := database.ImportSeedConfig(ctx, cfg3, ImportModeOverwrite, nil); err != nil {
 		t.Fatalf("Import 3 (overwrite) failed: %v", err)
 	}
 
@@ -343,7 +343,6 @@ func TestPrivateKeyFileResolution(t *testing.T) {
 
 	prof := SeedAuthProfile{
 		AuthMethod:     "github_app",
-		AppID:          1234,
 		PrivateKeyPath: keyFile,
 	}
 

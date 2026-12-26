@@ -315,7 +315,7 @@ func TestExportSanitization_NegativeLeakageScan(t *testing.T) {
 		t.Fatalf("ParseSeedConfig failed: %v", err)
 	}
 
-	if err := database.ImportSeedConfig(ctx, reParsed, ImportModeMerge); err != nil {
+	if _, err := database.ImportSeedConfig(ctx, reParsed, ImportModeMerge, nil); err != nil {
 		t.Fatalf("ImportSeedConfig (merge) failed: %v", err)
 	}
 

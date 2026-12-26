@@ -119,6 +119,7 @@ func TestImportRefusals(t *testing.T) {
 	const needsConfig = "the --config flag is required"
 	const isSettings = "is the settings file"
 	const declaresNothing = "declares no pools and no auth profiles"
+	const unknownLogLevel = `unknown key "log-level"`
 
 	tests := []struct {
 		name string
@@ -149,14 +150,14 @@ func TestImportRefusals(t *testing.T) {
 			run: func(t *testing.T, f importFixture) []string {
 				return []string{"--config", f.file(t, "settings.yml", "log-level: info\n"), "import"}
 			},
-			want: declaresNothing,
+			want: unknownLogLevel,
 		},
 		{
 			name: "settings file before the subcommand with an equals sign",
 			run: func(t *testing.T, f importFixture) []string {
 				return []string{"--config=" + f.file(t, "settings.yml", "log-level: info\n"), "import"}
 			},
-			want: declaresNothing,
+			want: unknownLogLevel,
 		},
 		{
 			name: "comment-only TOML settings file before the subcommand",
@@ -222,18 +223,33 @@ func TestImportRefusals(t *testing.T) {
 		{
 			name: "file with neither pools nor profiles",
 			run: func(t *testing.T, f importFixture) []string {
-				return []string{"import", "--config", f.file(t, "other.yml", "version: \"1.0\"\nlog-level: info\n")}
+				return []string{"import", "--config", f.file(t, "other.yml", "version: \"1.0\"\n")}
 			},
 			want: declaresNothing,
+		},
+		{
+			name: "both sections empty",
+			run: func(t *testing.T, f importFixture) []string {
+				return []string{"import", "--config", f.file(t, "none.yml", "auth_profiles: {}\npools: []\n")}
+			},
+			want: declaresNothing,
+		},
+		{
+			name: "a misspelled section",
+			run: func(t *testing.T, f importFixture) []string {
+				typo := strings.Replace(importPools("keep-pool", "keep-prof"), "pools:", "pool:", 1)
+				return []string{"import", "--config", f.file(t, "typo.yml", importProfiles("keep-prof")+typo)}
+			},
+			want: `line 7: unknown key "pool"`,
 		},
 		{
 			// Allowed by the guard, rejected by the import itself: overwrite
 			// removes the profile the pool refers to, and rolls back.
 			name: "pools referring to a profile that overwrite would delete",
 			run: func(t *testing.T, f importFixture) []string {
-				return []string{"import", "--config", f.file(t, "pools.yml", importPools("new-pool", "keep-prof"))}
+				return []string{"import", "--config", f.file(t, "pools.yml", importProfiles("new-prof")+importPools("new-pool", "keep-prof"))}
 			},
-			want: "unknown auth_profile",
+			want: "overwrite would delete it",
 		},
 	}
 	for _, tt := range tests {
@@ -275,8 +291,16 @@ func TestImportAccepted(t *testing.T) {
 		{
 			name:         "overwrite with profiles only",
 			mode:         "overwrite",
-			content:      importProfiles("new-prof"),
-			wantProfiles: []string{"new-prof"},
+			content:      importProfiles("keep-prof"),
+			wantPools:    []string{"keep-pool"},
+			wantProfiles: []string{"keep-prof"},
+		},
+		{
+			name:         "overwrite with pools only",
+			mode:         "overwrite",
+			content:      importPools("new-pool", "keep-prof"),
+			wantPools:    []string{"new-pool"},
+			wantProfiles: []string{"keep-prof"},
 		},
 		{
 			name:         "merge",
@@ -314,19 +338,22 @@ func TestImportAccepted(t *testing.T) {
 	}
 }
 
-// TestImportConfirmationPrompt checks that the overwrite prompt names what is
-// lost, and that declining changes nothing.
+// TestImportConfirmationPrompt checks that the prompt names what goes, and
+// that declining changes nothing.
 func TestImportConfirmationPrompt(t *testing.T) {
-	const warning = "DELETE all existing pools and auth profiles"
 	for _, mode := range []string{"overwrite", "merge"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newImportFixture(t)
-			path := f.file(t, "seed.yml", importProfiles("new-prof"))
+			path := f.file(t, "seed.yml", importProfiles("new-prof")+importPools("new-pool", "new-prof"))
 			out, err := runImport(t, "n\n", "import", "--config", path, "--mode", mode)
 			if err == nil || !strings.Contains(err.Error(), "cancelled") {
 				t.Errorf("error = %v, want a cancellation", err)
 			}
-			for _, text := range []string{warning, overwriteLoss} {
+			for _, text := range []string{
+				"Pools to delete, with their job, Renovate run and name history: keep-pool",
+				"Auth profiles to delete, with their credentials: keep-prof",
+				exportIsNoBackup,
+			} {
 				if got := strings.Contains(out, text); got != (mode == "overwrite") {
 					t.Errorf("prompt contains %q = %v in %s mode: %q", text, got, mode, out)
 				}
@@ -336,13 +363,51 @@ func TestImportConfirmationPrompt(t *testing.T) {
 	}
 }
 
+// changingReader changes the database while the prompt waits for its answer.
+type changingReader struct {
+	change func()
+	answer *strings.Reader
+}
+
+func (r *changingReader) Read(p []byte) (int, error) {
+	if r.change != nil {
+		r.change()
+		r.change = nil
+	}
+	return r.answer.Read(p)
+}
+
+// TestImportChangedWhileAsking: a yes covers only what the prompt named.
+func TestImportChangedWhileAsking(t *testing.T) {
+	f := newImportFixture(t)
+	path := f.file(t, "seed.yml", importProfiles("keep-prof")+importPools("new-pool", "keep-prof"))
+	added := f.file(t, "added.yml", importPools("added-pool", "keep-prof"))
+
+	root := NewRootCommand()
+	root.SetOut(&strings.Builder{})
+	root.SetErr(&strings.Builder{})
+	root.SetIn(&changingReader{
+		answer: strings.NewReader("y\n"),
+		change: func() {
+			if _, err := runImport(t, "", "import", "--config", added, "--mode", "merge", "--yes"); err != nil {
+				t.Errorf("adding a pool: %v", err)
+			}
+		},
+	})
+	root.SetArgs([]string{"import", "--config", path})
+	if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "changed while waiting") {
+		t.Errorf("error = %v, want a refusal", err)
+	}
+	f.assertContents(t, []string{"added-pool", "keep-pool"}, []string{"keep-prof"})
+}
+
 // TestImportWarnsOnStderrWithYes checks that an unprompted overwrite still says
-// what it loses, without touching stdout.
+// what it deletes, without touching stdout.
 func TestImportWarnsOnStderrWithYes(t *testing.T) {
 	for _, mode := range []string{"overwrite", "merge"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newImportFixture(t)
-			path := f.file(t, "seed.yml", importProfiles("new-prof"))
+			path := f.file(t, "seed.yml", importProfiles("new-prof")+importPools("new-pool", "new-prof"))
 			root := NewRootCommand()
 			stdout, stderr := &strings.Builder{}, &strings.Builder{}
 			root.SetOut(stdout)
@@ -351,8 +416,8 @@ func TestImportWarnsOnStderrWithYes(t *testing.T) {
 			if err := root.Execute(); err != nil {
 				t.Fatalf("import: %v", err)
 			}
-			if got := strings.Contains(stderr.String(), overwriteLoss); got != (mode == "overwrite") {
-				t.Errorf("stderr warns = %v in %s mode: %q", got, mode, stderr)
+			if got := strings.Contains(stderr.String(), "keep-pool"); got != (mode == "overwrite") {
+				t.Errorf("stderr names the deleted pool = %v in %s mode: %q", got, mode, stderr)
 			}
 			want := "Successfully imported configuration from " + path + " (mode: " + mode + ")\n"
 			if stdout.String() != want {
@@ -362,23 +427,74 @@ func TestImportWarnsOnStderrWithYes(t *testing.T) {
 	}
 }
 
+// TestExportImportKeepsTheDatabase runs both commands: rows, ids and
+// credentials are the same afterwards.
+func TestExportImportKeepsTheDatabase(t *testing.T) {
+	for _, mode := range []string{"overwrite", "merge"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newImportFixture(t)
+			snapshot := func() (db.RunnerPool, db.AuthProfile, []db.PoolTarget) {
+				database, err := db.Open(db.Options{Path: f.dbPath})
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				defer func() { _ = database.Close() }()
+				ctx := context.Background()
+				pool, err := database.GetRunnerPoolByName(ctx, "keep-pool")
+				if err != nil {
+					t.Fatalf("GetRunnerPoolByName: %v", err)
+				}
+				profile, err := database.GetAuthProfileByName(ctx, "keep-prof")
+				if err != nil {
+					t.Fatalf("GetAuthProfileByName: %v", err)
+				}
+				targets, err := database.ListPoolTargetsByPoolId(ctx, pool.ID)
+				if err != nil {
+					t.Fatalf("ListPoolTargetsByPoolId: %v", err)
+				}
+				return pool, profile, targets
+			}
+			pool, profile, targets := snapshot()
+
+			path := filepath.Join(f.dir, "export.yml")
+			if _, err := runImport(t, "", "export", "--output", path); err != nil {
+				t.Fatalf("export: %v", err)
+			}
+			out, err := runImport(t, "y\n", "import", "--config", path, "--mode", mode)
+			if err != nil {
+				t.Fatalf("import: %v", err)
+			}
+			if strings.Contains(out, "without a credential") {
+				t.Errorf("a credential is reported missing: %q", out)
+			}
+
+			poolAfter, profileAfter, targetsAfter := snapshot()
+			if poolAfter != pool || profileAfter != profile || !slices.Equal(targetsAfter, targets) {
+				t.Errorf("changed:\n%+v\n%+v\n%+v\nbefore:\n%+v\n%+v\n%+v",
+					poolAfter, profileAfter, targetsAfter, pool, profile, targets)
+			}
+		})
+	}
+}
+
 // TestImportConfigBeforeSubcommand checks that a --config before the
-// subcommand names the file to import, and that merging a settings file given
-// that way changes no pools, auth profiles or settings.
+// subcommand names the file to import, and that a settings file given that way
+// is refused for its keys.
 func TestImportConfigBeforeSubcommand(t *testing.T) {
 	t.Run("seed file", func(t *testing.T) {
 		f := newImportFixture(t)
-		path := f.file(t, "seed.yml", importProfiles("new-prof"))
+		path := f.file(t, "seed.yml", importProfiles("new-prof")+importPools("new-pool", "new-prof"))
 		if _, err := runImport(t, "", "--config", path, "import", "--yes"); err != nil {
 			t.Fatalf("import: %v", err)
 		}
-		f.assertContents(t, nil, []string{"new-prof"})
+		f.assertContents(t, []string{"new-pool"}, []string{"new-prof"})
 	})
 	t.Run("settings file in merge mode", func(t *testing.T) {
 		f := newImportFixture(t)
 		path := f.file(t, "settings.yml", "log-level: info\n")
-		if _, err := runImport(t, "", "--config", path, "import", "--mode", "merge", "--yes"); err != nil {
-			t.Fatalf("import: %v", err)
+		_, err := runImport(t, "", "--config", path, "import", "--mode", "merge", "--yes")
+		if err == nil || !strings.Contains(err.Error(), `unknown key "log-level"`) {
+			t.Errorf("error = %v, want the unknown key", err)
 		}
 		f.assertContents(t, []string{"keep-pool"}, []string{"keep-prof"})
 	})
