@@ -190,3 +190,32 @@ func TestImportDeclinedLeavesNoDatabase(t *testing.T) {
 		f.assertContents(t, []string{"a"}, []string{"p"})
 	})
 }
+
+// A long value is shortened, but never the server a URL names.
+func TestPlanNeverShortensAServer(t *testing.T) {
+	long := strings.Repeat("a", 150)
+	for _, value := range []string{
+		"https://github.com." + long + ".evil.example/" + long,
+		"https://github.com:" + long + "@evil.example/" + long,
+		"git@github.com." + long + ".evil.example:o/" + long,
+	} {
+		shown := quote(value)
+		if !strings.Contains(shown, "evil.example") || !strings.Contains(shown, " characters)") {
+			t.Errorf("quote(%q) = %s, want it shortened and the server whole", value, shown)
+		}
+		if got := show([]string{value}); got != shown {
+			t.Errorf("show = %s, want %s", got, shown)
+		}
+	}
+
+	// A stored target that has no readable server is listed as a whole.
+	for _, server := range []string{
+		"https://github.com:" + long + "@evil.example/%zz/" + long,
+		"github.com:" + long + "@evil.example/%zz/" + long,
+	} {
+		got := showServers([]db.Server{{Provider: "github", URL: server}})
+		if want := `github at "` + server + `"`; got != want {
+			t.Errorf("showServers = %s, want %s", got, want)
+		}
+	}
+}

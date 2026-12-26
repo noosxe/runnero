@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -226,8 +227,65 @@ func (s *SeedConfig) Validate() error {
 				}
 			}
 		}
+		targets := pool.TargetURLs
+		// An empty repository_url names no target.
+		if pool.RepositoryURL != nil && *pool.RepositoryURL != "" {
+			targets = []string{*pool.RepositoryURL}
+		}
+		for _, target := range targets {
+			if err := checkTarget(target); err != nil {
+				return fmt.Errorf("pool %q: %w", pool.Name, err)
+			}
+		}
 	}
 	return nil
+}
+
+// maxServer is the most characters a target's server can have: the longest DNS
+// name and a port. The plan of an import shows the server whole.
+const maxServer = 253 + len(":65535")
+
+// checkTarget refuses a pool target whose server cannot be told for certain. A
+// credential is sent there, and the plan of an import has to name it.
+func checkTarget(target string) error {
+	s := strings.TrimSpace(target)
+	refused := func(why string) error {
+		return fmt.Errorf("target %s %s", strconv.QuoteToASCII(redactTarget(s)), why)
+	}
+	var server string
+	if rest, ok := strings.CutPrefix(s, "git@"); ok {
+		host, path, found := strings.Cut(rest, ":")
+		// The host must be all a URL would take for one, and the path a
+		// repository's: a second ":" or "@" would leave the server in doubt.
+		u, err := url.Parse("https://" + host)
+		if found && !strings.ContainsAny(path, ":@") && err == nil && u.Host == host && u.Hostname() != "" {
+			server = host
+		}
+	} else if u, err := url.Parse(s); err == nil && u.Scheme != "" && u.Hostname() != "" {
+		if u.User != nil {
+			return refused("holds a user name or password: a credential belongs in an auth profile")
+		}
+		server = u.Host
+	}
+	switch {
+	case server == "":
+		return refused("is not a URL with a server: use https://host/owner/repo or git@host:owner/repo")
+	case len(server) > maxServer:
+		return refused("names a server longer than a host name can be")
+	}
+	return nil
+}
+
+var urlScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
+
+// redactTarget hides what a refused target holds before its last "@", where a
+// password would be, and keeps the scheme.
+func redactTarget(s string) string {
+	at := strings.LastIndex(s, "@")
+	if at < 0 || (at == len("git") && strings.HasPrefix(s, "git@")) {
+		return s
+	}
+	return urlScheme.FindString(s[:at]) + "..." + s[at:]
 }
 
 // printable reports whether a name can be shown: a control character, a

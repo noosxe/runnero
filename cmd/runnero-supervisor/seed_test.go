@@ -204,6 +204,16 @@ func TestSeedFirstBoot(t *testing.T) {
 		t.Fatalf("%d pools after a refused seed", n)
 	}
 
+	bad := strings.Replace(seedYAML("seed-pool"), "https://", "https://someone@", 1)
+	writeFile(t, seed, bad)
+	if err := checkAndImportSeed(ctx, database); err == nil ||
+		!strings.Contains(err.Error(), "config.yml") || !strings.Contains(err.Error(), `pool "seed-pool": target`) {
+		t.Fatalf("error = %v, want the file, pool and target", err)
+	}
+	if n := pools(); n != 0 {
+		t.Fatalf("%d pools after a refused target", n)
+	}
+
 	writeFile(t, seed, seedYAML("seed-pool"))
 	if err := checkAndImportSeed(ctx, database); err != nil {
 		t.Fatalf("seed: %v", err)
