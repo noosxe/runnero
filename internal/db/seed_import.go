@@ -651,8 +651,14 @@ func (im *seedImport) pool(ctx context.Context, seed SeedPool) error {
 		next.PidsLimit = sql.NullInt64{Int64: *seed.PidsLimit, Valid: true}
 	}
 	// Labels that are already stored keep their exact encoding.
-	if wanted := labels.Split(seed.Labels...); wanted != nil && !slices.Equal(labels.Parse(next.Labels), wanted) {
+	wanted := labels.Split(seed.Labels...)
+	if wanted != nil && !slices.Equal(labels.Parse(next.Labels), wanted) {
 		next.Labels = labels.Join(wanted)
+	}
+	// An empty list is what export writes for a pool without labels, which the
+	// API can create. It does not remove any.
+	if seed.Labels != nil && wanted == nil && len(labels.Parse(next.Labels)) > 0 {
+		return fmt.Errorf("pool %q: labels must not be empty", seed.Name)
 	}
 	if seed.AuthProfile != nil {
 		profile, err := im.q.GetAuthProfileByName(ctx, *seed.AuthProfile)

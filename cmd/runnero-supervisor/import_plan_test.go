@@ -56,6 +56,7 @@ func TestImportShowsThePlan(t *testing.T) {
 				`Pool "keep-pool": the Renovate image "attacker.example.com/renovate\u202e" receives the credential of auth profile "keep-prof"`,
 				`Auth profile "keep-prof": token kept; sent to github at "https://github.com".`,
 				`Auth profile "env-prof": token added, token taken from the environment variable "SUPERVISOR_ENV-PROF_TOKEN"; sent to gitea at "https://gitea.example.com".`,
+				`Auth profile "env-prof": the environment variable "SUPERVISOR_ENV-PROF_TOKEN" is used against gitea at "https://gitea.example.com".`,
 				`New pool "env-pool":`,
 				`runner_image: "example.com/runner"`,
 				`allow_docker: false -> true`,
@@ -101,6 +102,34 @@ pools: [{name: keep-pool, auth_profile: other-prof}]
 	want = `Pool "keep-pool": the Renovate image "example.com/renovate" receives the credential of auth profile "other-prof"`
 	if out, _ := runImport(t, "n\n", "import", "--config", moved, "--mode", "merge"); !strings.Contains(out, want) {
 		t.Errorf("output lacks %q:\n%s", want, out)
+	}
+}
+
+// TestImportPlanNamesWhatDockerReaches: with Docker access, the Renovate image
+// gets the socket too, a scope change is listed, long values are cut in the
+// middle, and the line above the question counts what to check.
+func TestImportPlanNamesWhatDockerReaches(t *testing.T) {
+	f := newImportFixture(t)
+	first := f.file(t, "docker.yml", `pools: [{name: keep-pool, allow_docker: true, renovate: {enabled: true, image: example.com/renovate}}]`)
+	out, err := runImport(t, "", "import", "--config", first, "--mode", "merge", "--yes")
+	if want := `receives the credential of auth profile "keep-prof" and gets the host's Docker socket`; err != nil || !strings.Contains(out, want) {
+		t.Fatalf("error = %v, output lacks %q:\n%s", err, want, out)
+	}
+
+	image := "example.com/" + strings.Repeat("a", 5000) + ":the-end"
+	second := f.file(t, "scope.yml", `pools: [{name: keep-pool, scope: org, runner_image: "`+image+`"}]`)
+	out, _ = runImport(t, "n\n", "import", "--config", second, "--mode", "merge")
+	for _, want := range []string{
+		`jobs of "https://github.com/org/repo" (scope "org").`,
+		`:the-end" (5020 characters)`,
+		"2 of these changes give access to credentials or to the host: check the first section, at the top.\nAre you sure?",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, strings.Repeat("a", 500)) {
+		t.Errorf("the long value was not cut")
 	}
 }
 

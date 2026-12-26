@@ -510,7 +510,7 @@ func checkAndImportSeed(ctx context.Context, database *db.DB) error {
 	// The seed file may name a variable or a file the credential comes from.
 	for _, p := range report.Plan.Profiles {
 		for _, source := range []string{p.TokenSource, p.KeySource} {
-			if source != "" && source != "the file" {
+			if source != "" && source != db.SourceFile {
 				logger.Info("seeded auth profile takes a credential from outside the seed file",
 					"profile", p.Name, "source", source, "servers", p.Servers)
 			}

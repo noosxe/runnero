@@ -15,11 +15,23 @@ import (
 // character can rewrite what the question is about.
 
 // quoteName quotes a pool, profile or setting name.
-func quoteName(name string) string { return strconv.Quote(name) }
+func quoteName(name string) string { return shorten(name, strconv.Quote) }
 
 // quote quotes a value that decides where something is sent or what runs, with
 // every character outside ASCII escaped.
-func quote(value string) string { return strconv.QuoteToASCII(value) }
+func quote(value string) string { return shorten(value, strconv.QuoteToASCII) }
+
+// longValue is the number of characters above which a value is shown by its
+// two ends and its length, so that it cannot push the rest off the screen.
+const longValue = 200
+
+func shorten(value string, render func(string) string) string {
+	runes := []rune(value)
+	if len(runes) <= longValue {
+		return render(value)
+	}
+	return fmt.Sprintf("%s...%s (%d characters)", render(string(runes[:120])), render(string(runes[len(runes)-60:])), len(runes))
+}
 
 // show renders a stored setting.
 func show(value any) string {
@@ -86,6 +98,8 @@ func accessLines(plan db.ImportPlan) []string {
 		image := text(pool.New("runner_image"))
 		newImage := pool.Created() || image != text(pool.Old("runner_image"))
 
+		scope := text(pool.New("scope"))
+		jobs := show(targets) + " (scope " + quote(scope) + ")"
 		if newImage {
 			was := ""
 			if !pool.Created() {
@@ -93,8 +107,12 @@ func accessLines(plan db.ImportPlan) []string {
 			}
 			say("%s: the image %s%s runs its jobs and receives a runner registration token, for %s.", name, quote(image), was, show(targets))
 		}
-		if docker := pool.New("allow_docker") == true; docker && (newImage || moreTargets || pool.Old("allow_docker") != true) {
-			say("%s: its jobs get the host's Docker socket, which is full control of this host: image %s, jobs of %s.", name, quote(image), show(targets))
+		docker := pool.New("allow_docker") == true
+		newDocker := docker && (pool.Created() || pool.Old("allow_docker") != true)
+		// Another scope lets other repositories send jobs to the pool.
+		newScope := scope != text(pool.Old("scope"))
+		if docker && (newImage || newDocker || newScope || moreTargets) {
+			say("%s: its jobs get the host's Docker socket, which is full control of this host: image %s, jobs of %s.", name, quote(image), jobs)
 		}
 
 		renovate := text(pool.New("renovate.image"))
@@ -107,13 +125,39 @@ func accessLines(plan db.ImportPlan) []string {
 		reachable := on || renovate != db.DefaultRenovateImage
 		profile := text(pool.New("auth_profile"))
 		changed := renovate != text(pool.Old("renovate.image")) || profile != text(pool.Old("auth_profile")) || moreTargets
-		if reachable && (changed || (on && pool.Old("renovate.enabled") != true)) {
+		if reachable && (changed || newDocker || (on && pool.Old("renovate.enabled") != true)) {
 			state := "Renovate is on"
 			if !on {
 				state = "Renovate is off, but a run started by hand uses this image"
 			}
-			say("%s: the Renovate image %s receives the credential of auth profile %s, for %s (%s).",
-				name, quote(renovate), quoteName(profile), show(targets), state)
+			// Renovate runs with the pool's Docker access.
+			socket := ""
+			if docker {
+				socket = " and gets the host's Docker socket"
+			}
+			say("%s: the Renovate image %s receives the credential of auth profile %s%s, for %s (%s).",
+				name, quote(renovate), quoteName(profile), socket, show(targets), state)
+		}
+	}
+	return lines
+}
+
+// hostSecretLines says which secrets of this host, which the file only names,
+// are newly used against a server.
+func hostSecretLines(plan db.ImportPlan) []string {
+	var lines []string
+	for _, p := range plan.Profiles {
+		newly := p.Created() || p.Moved || slices.ContainsFunc(p.Credentials, func(c db.Credential) bool {
+			return c.Status == db.CredentialAdded || c.Status == db.CredentialReplaced
+		})
+		if p.Deleted() || !newly || len(p.Servers) == 0 {
+			continue
+		}
+		for _, source := range []string{p.TokenSource, p.KeySource} {
+			if source != "" && source != db.SourceFile {
+				lines = append(lines, fmt.Sprintf("Auth profile %s: %s is used against %s.",
+					quoteName(p.Name), shorten(source, asciiOnly), showServers(p.Servers)))
+			}
 		}
 	}
 	return lines
@@ -135,10 +179,10 @@ func credentialLines(report db.ImportReport) []string {
 			parts = append(parts, "credential missing")
 		}
 		if p.TokenSource != "" {
-			parts = append(parts, "token taken from "+asciiOnly(p.TokenSource))
+			parts = append(parts, "token taken from "+shorten(p.TokenSource, asciiOnly))
 		}
 		if p.KeySource != "" {
-			parts = append(parts, "private key taken from "+asciiOnly(p.KeySource))
+			parts = append(parts, "private key taken from "+shorten(p.KeySource, asciiOnly))
 		}
 
 		where := "no pool uses it"
@@ -179,7 +223,8 @@ func importNotes(report db.ImportReport, mode db.ImportMode) string {
 	plan := report.Plan
 	overwrite := mode == db.ImportModeOverwrite
 
-	section("Access to credentials and to the host, check each:", accessLines(plan))
+	access := append(accessLines(plan), hostSecretLines(plan)...)
+	section("Access to credentials and to the host, check each:", access)
 	section("Credentials:", credentialLines(report))
 
 	var removed []string
@@ -246,11 +291,15 @@ func importNotes(report db.ImportReport, mode db.ImportMode) string {
 		for i, v := range report.ChangedPools {
 			quoted[i] = quoteName(v)
 		}
-		_, _ = fmt.Fprintf(&b, "The supervisor replaces the idle runners of these pools; busy ones finish their job: %s. "+
-			"Runners started by an earlier version are replaced only after they have run a job.\n", strings.Join(quoted, ", "))
+		_, _ = fmt.Fprintf(&b, "Runners of these pools now start differently: %s. The supervisor removes an old one "+
+			"only once GitHub shows it to be idle; any other stays until it has run a job.\n", strings.Join(quoted, ", "))
 	}
 	if overwrite {
 		b.WriteString(exportIsNoBackup + "\n")
+	}
+	// Last, so that it stays on screen above the question.
+	if len(access) > 0 {
+		_, _ = fmt.Fprintf(&b, "%d of these changes give access to credentials or to the host: check the first section, at the top.\n", len(access))
 	}
 	return b.String()
 }
