@@ -2,12 +2,14 @@ package db
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -162,17 +164,127 @@ pools:
 }
 
 // TestSeedCannotNameSupervisorSecrets: a file must not send the supervisor's
-// own secrets, or another profile's token, to the server it names.
+// own settings and secrets, or another profile's token, to the server it names.
 func TestSeedCannotNameSupervisorSecrets(t *testing.T) {
 	for _, key := range []string{"token_env_var", "gitea_token_env_var", "forgejo_token_env_var"} {
-		for _, variable := range []string{"SUPERVISOR_DB_ENCRYPTION_KEY", "SUPERVISOR_TAILSCALE_AUTHKEY", "SUPERVISOR_OTHER_TOKEN", "supervisor_p_token"} {
+		for _, variable := range []string{"SUPERVISOR_DB_ENCRYPTION_KEY", "SUPERVISOR_TAILSCALE_AUTHKEY", "supervisor_webhook_github_secret"} {
 			content := fmt.Sprintf("auth_profiles: {p: {auth_method: pat, %s: %s}}", key, variable)
-			if _, err := ParseSeedConfig([]byte(content)); err == nil || !strings.Contains(err.Error(), "SUPERVISOR_P_TOKEN") {
+			if _, err := ParseSeedConfig([]byte(content)); err == nil || !strings.Contains(err.Error(), "SUPERVISOR_<X>_TOKEN") {
 				t.Errorf("%s: %s: error = %v, want a refusal", key, variable, err)
 			}
 		}
-		parseSeed(t, fmt.Sprintf("auth_profiles: {p: {auth_method: pat, %s: SUPERVISOR_P_TOKEN}}", key))
-		parseSeed(t, fmt.Sprintf("auth_profiles: {p: {auth_method: pat, %s: MY_GIT_TOKEN}}", key))
+		for _, variable := range []string{"SUPERVISOR_P_TOKEN", "SUPERVISOR_GITEA_TOKEN", "MY_GIT_TOKEN"} {
+			parseSeed(t, fmt.Sprintf("auth_profiles: {p: {auth_method: pat, %s: %s}}", key, variable))
+		}
+	}
+	for name, content := range map[string]string{
+		"another profile's":        "auth_profiles: {a: {auth_method: pat}, b: {auth_method: pat, token_env_var: SUPERVISOR_A_TOKEN}}",
+		"shared by case":           "auth_profiles: {g: {auth_method: pat}, G: {auth_method: pat, token_env_var: SUPERVISOR_G_TOKEN}}",
+		"shared by a dotless i":    "auth_profiles: {github: {auth_method: pat}, g\u0131thub: {auth_method: pat, token_env_var: SUPERVISOR_GITHUB_TOKEN}}",
+		"another's, in lower case": "auth_profiles: {a: {auth_method: pat}, b: {auth_method: pat, token_env_var: supervisor_a_token}}",
+	} {
+		if _, err := ParseSeedConfig([]byte(content)); err == nil || !strings.Contains(err.Error(), "token variable of auth profile") {
+			t.Errorf("%s: error = %v, want a refusal", name, err)
+		}
+	}
+}
+
+// TestImportRefusesAStoredProfilesVariable: the profile whose variable a file
+// names may only be in the database.
+func TestImportRefusesAStoredProfilesVariable(t *testing.T) {
+	database := newSeedTestDB(t)
+	importSeed(t, database, parseSeed(t, "auth_profiles: {a: {auth_method: pat, token: fake-token}, G: {auth_method: pat}}"), ImportModeMerge)
+	t.Setenv("SUPERVISOR_A_TOKEN", "fake-environment-token")
+	for _, content := range []string{
+		"auth_profiles: {b: {auth_method: pat, token_env_var: SUPERVISOR_A_TOKEN}}",
+		"auth_profiles: {g: {auth_method: pat, token_env_var: SUPERVISOR_G_TOKEN}}",
+	} {
+		seed := parseSeed(t, content)
+		for _, mode := range []ImportMode{ImportModeMerge, ImportModeOverwrite} {
+			_, err := database.ImportSeedConfig(context.Background(), seed, mode, nil)
+			if err == nil || !strings.Contains(err.Error(), "token variable of auth profile") {
+				t.Errorf("%s, %s: error = %v, want a refusal", content, mode, err)
+			}
+		}
+	}
+}
+
+// TestExportNamesNoSharedVariable: two profiles that would share a variable get
+// none, so that the export imports again.
+func TestExportNamesNoSharedVariable(t *testing.T) {
+	database := newSeedTestDB(t)
+	importSeed(t, database, parseSeed(t, "auth_profiles: {g: {auth_method: pat, token: fake-one}, G: {auth_method: pat, token: fake-two}}"), ImportModeMerge)
+	exported, err := database.ExportSanitizedConfig(context.Background())
+	if err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	for name, profile := range exported.AuthProfiles {
+		if profile.TokenEnvVar != "" {
+			t.Errorf("profile %s names %q", name, profile.TokenEnvVar)
+		}
+	}
+	data, err := exported.ToYAML()
+	if err != nil {
+		t.Fatalf("ToYAML: %v", err)
+	}
+	before := everything(t, database)
+	importSeed(t, database, parseSeed(t, string(data)), ImportModeOverwrite)
+	assertSame(t, "database", everything(t, database), before)
+}
+
+// TestNoSettingEndsInToken: the rule for seed files takes it that no setting or
+// secret of the supervisor looks like a profile's token variable.
+func TestNoSettingEndsInToken(t *testing.T) {
+	source, err := os.ReadFile("../config/config.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := regexp.MustCompile(`EnvPrefix \+ "([A-Z0-9_]+)"`).FindAllStringSubmatch(string(source), -1)
+	if len(names) < 20 {
+		t.Fatalf("found only %d settings in the config package", len(names))
+	}
+	for _, name := range names {
+		if strings.HasSuffix(name[1], "_TOKEN") {
+			t.Errorf("SUPERVISOR_%s: checkReferences must refuse it by name", name[1])
+		}
+	}
+}
+
+// TestImportDocumentedExamples: the seed examples of the documentation, the one
+// of v1.0.0-rc.2 included, import into an empty database as on a first boot.
+func TestImportDocumentedExamples(t *testing.T) {
+	docs, err := os.ReadFile("../../docs/02-architecture-design.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := regexp.MustCompile("(?s)```yaml\n(.*?)\n```").FindSubmatch(docs)
+	if current == nil {
+		t.Fatal("no YAML example in docs/02")
+	}
+	released, err := os.ReadFile("testdata/docs-example-v1.0.0-rc.2.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(t.TempDir(), "app.pem")
+	if err := os.WriteFile(key, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("fake")}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	examples := map[string]string{"current": string(current[1]), "v1.0.0-rc.2": string(released)}
+	for name, content := range examples {
+		t.Run(name, func(t *testing.T) {
+			variables := regexp.MustCompile(`_token_env_var: "([A-Z_]+)"`).FindAllStringSubmatch(content, -1)
+			if len(variables) != 2 {
+				t.Fatalf("found %d token variables", len(variables))
+			}
+			for _, v := range variables {
+				t.Setenv(v[1], "fake-token")
+			}
+			database := newSeedTestDB(t)
+			report := importSeed(t, database, parseSeed(t, strings.Replace(content, "/run/secrets/gh_app_key.pem", key, 1)), ImportModeMerge)
+			if len(report.MissingCredentials) > 0 {
+				t.Errorf("MissingCredentials = %v", report.MissingCredentials)
+			}
+		})
 	}
 }
 

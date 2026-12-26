@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -187,7 +188,7 @@ func (s *SeedConfig) Validate() error {
 		if !slices.Contains(validAuthMethods, prof.AuthMethod) {
 			return fmt.Errorf("auth_profile %q: invalid auth_method %q (allowed: github_app, gitea_token, forgejo_token, pat)", name, prof.AuthMethod)
 		}
-		if err := checkReferences(name, prof); err != nil {
+		if err := checkReferences(name, prof, slices.Collect(maps.Keys(s.AuthProfiles))); err != nil {
 			return err
 		}
 	}
@@ -237,23 +238,37 @@ func printable(name string) bool {
 	return !strings.ContainsFunc(name, func(r rune) bool { return !unicode.IsPrint(r) })
 }
 
-// TokenEnvVar is the variable export names for a profile's token, and the only
-// SUPERVISOR_ variable a seed may take that profile's token from.
+// TokenEnvVar is the variable export names for a profile's token. Profiles
+// whose names differ only in case can share one.
 func TokenEnvVar(profile string) string {
 	return "SUPERVISOR_" + strings.ToUpper(profile) + "_TOKEN"
 }
 
-// checkReferences keeps a seed from naming the supervisor's own secrets as a
-// credential, which would then be sent to the server the seed names.
-func checkReferences(name string, prof SeedAuthProfile) error {
+// checkReferences keeps a seed from naming as a token the supervisor's own
+// settings and secrets, or the variable of another profile, which would then be
+// sent to the server the seed names. Every setting and secret of the supervisor
+// is a SUPERVISOR_ variable, and none of them ends in _TOKEN. profiles are
+// those of the file and the database.
+func checkReferences(name string, prof SeedAuthProfile, profiles []string) error {
+	slices.Sort(profiles)
 	for _, ref := range []struct{ key, variable string }{
 		{"gitea_token_env_var", prof.GiteaTokenEnvVar},
 		{"forgejo_token_env_var", prof.ForgejoTokenEnvVar},
 		{"token_env_var", prof.TokenEnvVar},
 	} {
-		if strings.HasPrefix(strings.ToUpper(ref.variable), "SUPERVISOR_") && ref.variable != TokenEnvVar(name) {
-			return fmt.Errorf("auth_profile %q: %s must not name %q: of the SUPERVISOR_ variables only %q can supply the token of this profile",
-				name, ref.key, ref.variable, TokenEnvVar(name))
+		upper := strings.ToUpper(ref.variable)
+		if !strings.HasPrefix(upper, "SUPERVISOR_") {
+			continue
+		}
+		if !strings.HasSuffix(upper, "_TOKEN") {
+			return fmt.Errorf("auth_profile %q: %s must not name %q: of the SUPERVISOR_ variables only a SUPERVISOR_<X>_TOKEN one can supply a token",
+				name, ref.key, ref.variable)
+		}
+		for _, other := range profiles {
+			if other != name && TokenEnvVar(other) == upper {
+				return fmt.Errorf("auth_profile %q: %s must not name %q: it is the token variable of auth profile %q",
+					name, ref.key, ref.variable, other)
+			}
 		}
 	}
 	return nil
@@ -318,6 +333,10 @@ func (d *DB) ExportSanitizedConfig(ctx context.Context) (*SeedConfig, error) {
 		return nil, fmt.Errorf("listing auth profiles: %w", err)
 	}
 
+	sharing := make(map[string]int, len(profiles))
+	for _, p := range profiles {
+		sharing[TokenEnvVar(p.Name)]++
+	}
 	authProfileNameByID := make(map[int64]string)
 	for _, p := range profiles {
 		authProfileNameByID[p.ID] = p.Name
@@ -333,8 +352,9 @@ func (d *DB) ExportSanitizedConfig(ctx context.Context) (*SeedConfig, error) {
 		if p.PrivateKeyEncrypted.Valid && p.PrivateKeyEncrypted.String != "" {
 			sanitized.PrivateKeyPath = SanitizedRedactedPlaceholder
 		}
-		if p.TokenEncrypted.Valid && p.TokenEncrypted.String != "" {
-			envVar := TokenEnvVar(p.Name)
+		// A variable that two profiles would share is not named: an import
+		// refuses it, and would give both the same token.
+		if envVar := TokenEnvVar(p.Name); p.TokenEncrypted.Valid && p.TokenEncrypted.String != "" && sharing[envVar] == 1 {
 			switch p.AuthMethod {
 			case "gitea_token":
 				sanitized.GiteaTokenEnvVar = envVar
