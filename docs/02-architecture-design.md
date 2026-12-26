@@ -346,19 +346,19 @@ Before changing anything, and even with `--yes`, the command refuses:
 - in overwrite mode, a file that declares neither pools nor auth profiles;
 - an unknown key at any level, naming the key and its line;
 - a file with more than one YAML document;
-- a pool or auth profile name with a control or other non-printable character;
-- a credential reference to one of the supervisor's own secrets ([credentials](#credentials)).
+- a pool or auth profile name with a control character, a bidirectional override or a line separator;
+- a credential reference to the supervisor's own settings and secrets, or to another profile's token variable ([credentials](#credentials)).
 
 #### What the command shows before it writes
 
 Both modes print the whole plan and ask for confirmation. It is read from the database before and after a run of the import that is rolled back, column by column, so that it holds every change:
 
-1. **Access to credentials and to the host**, first: each pool whose runner image is new or changed (that image runs the jobs and gets a registration token), whose jobs newly get the host's Docker socket (full control of the host), and whose Renovate image, or enablement, means an image **receives the stored credential** of its auth profile. A custom Renovate image is named even with Renovate off, because a run started by hand uses it.
+1. **Access to credentials and to the host**, first: each pool whose runner image is new or changed (that image runs the jobs and gets a registration token), whose jobs newly get the host's Docker socket (full control of the host), and whose Renovate image, or enablement, means an image **receives the stored credential** of its auth profile. A custom Renovate image is named even with Renovate off, because a run started by hand uses it. On a pool with Docker access the Renovate image gets the socket too, and the line says so; a new target or another scope lists such a pool again, naming whose jobs reach the host. A secret of this host that the file only names, an environment variable or a key file, is listed here with the server it is newly used against.
 2. **Credentials**, per auth profile: kept, added, replaced, dropped or missing; the environment variable or key file a supplied one is taken from; and the servers it is sent to, with the previous ones if that changes. A secret is never printed.
 3. **Removals**: pools and auth profiles to delete, targets to remove, and targets kept although the file does not list them.
 4. **Settings written**: every setting of a new pool or auth profile, each changed one of an existing entry as old and new value, and changed global settings.
 
-Every value from the file or the database is quoted and escaped. If the database changes while the prompt waits, so that the plan differs, nothing is imported. Saying no changes nothing: if there is no database yet, or it has an older schema, the prompt says so, finds the plan on a stand-in (in memory, or a copy next to the database that is removed again), and creates or migrates only after a yes.
+Every value from the file or the database is quoted and escaped, and a very long one is shown by its two ends and its length. The line above the question counts the changes of the first section. If the database changes while the prompt waits, so that the plan differs, nothing is imported. Saying no changes nothing: if there is no database yet, or it has an older schema, the prompt says so, finds the plan on a stand-in (in memory, or a copy next to the database that is removed again), and creates or migrates only after a yes. Ctrl-C or SIGTERM during this removes the copy; one left by a killed run is removed by the next import.
 
 **`--yes` means that the file has been checked.** It prints the same plan to stderr and imports without asking. Only use it with a file you wrote or read: a seed file decides which images run your jobs, whether they control the host, and which image is given your tokens.
 
@@ -374,7 +374,7 @@ For an existing pool or auth profile, **a setting missing from the file keeps it
 
 `max_runner_lifetime_seconds: 0` turns off the limit that stops a hung runner. Versions up to v1.0.0-rc.2 turned a `0` into 7200 on import, so check old files for it.
 
-Labels are compared as the pool stores them, in whichever form, and written separated by commas, as the web UI does. An entry holding commas counts as several labels, since a runner is registered that way.
+Labels are compared as the pool stores them, in whichever form, and written separated by commas, as the web UI does. An entry holding commas counts as several labels, since a runner is registered that way. `labels: []` is what `export` writes for a pool without labels, which the API can create: it is accepted for a new pool and for one that has none, and never removes a pool's labels.
 
 A new pool must have `provider`, `auth_profile`, `labels`, `runner_image` and a target. A new profile must have `auth_method`, and `app_id` for `github_app`. Other settings of a new pool default as follows:
 
@@ -404,7 +404,9 @@ Files written by `export` up to v1.0.0-rc.2 name only the pool's first target, a
 
 An export holds no secrets. A file supplies them as an inline `token:` or `private_key:`, a `private_key_path` pointing at a real key file, or an environment variable it names; an export names `SUPERVISOR_<NAME>_TOKEN`, except for profiles whose names would share that variable, such as `ci` and `CI`. A supplied credential replaces the stored one.
 
-A file cannot name the supervisor's own settings and secrets, which would send them to the server it names: of the `SUPERVISOR_` variables, only a `SUPERVISOR_<X>_TOKEN` one can supply a token, and not the `SUPERVISOR_<NAME>_TOKEN` of another profile in the file or the database. A `private_key_path` must hold a PEM private key. This applies to the first boot too, which logs the variables and key files it used. Other variables of the supervisor's environment can be named; the plan shows each with the server it is sent to. Otherwise the stored one stays, **unless it would now be sent somewhere else**:
+A file cannot name the supervisor's own settings and secrets, which would send them to the server it names: of the `SUPERVISOR_` variables, only a `SUPERVISOR_<X>_TOKEN` one can supply a token, and not the `SUPERVISOR_<NAME>_TOKEN` of another profile in the file or the database. A `private_key_path` must hold a PEM private key. This applies to the first boot too, which logs the variables and key files it used. Other variables of the supervisor's environment can be named; the plan shows each with the server it is sent to.
+
+Without a supplied credential the stored one stays, **unless it would now be sent somewhere else**:
 
 - the profile's `auth_method` changes; or
 - after the import, the profile's pools reach a combination of provider and server (scheme and host of a target URL) that they did not reach before. Every auth method is judged this way, because a Renovate run is given the credential with the target as its endpoint. A GitHub profile that no pool used is taken to belong to `https://github.com`. Nothing says where the token of an unused Gitea or Forgejo profile belongs, so any server it gains through an import is new: supply the token again with the file, or add it in the web UI afterwards.

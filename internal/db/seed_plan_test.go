@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"encoding/pem"
 	"errors"
@@ -332,12 +333,99 @@ func TestImportKeepsLabelEncoding(t *testing.T) {
 	}
 }
 
-func TestImportRejectsEmptyLabels(t *testing.T) {
+// TestImportEmptyLabels: an empty list never removes the labels of a pool.
+func TestImportEmptyLabels(t *testing.T) {
+	database := newSeedTestDB(t, roundTripFixture)
 	for _, labels := range []string{"[]", `[""]`, `[" , "]`} {
-		_, err := ParseSeedConfig([]byte("pools: [{name: p, labels: " + labels + "}]"))
+		seed := parseSeed(t, "pools: [{name: full, labels: "+labels+"}]")
+		_, err := database.ImportSeedConfig(context.Background(), seed, ImportModeMerge, nil)
 		if err == nil || !strings.Contains(err.Error(), "labels must not be empty") {
 			t.Errorf("labels %s: error = %v", labels, err)
 		}
+	}
+}
+
+// TestExportImportsAPoolWithoutLabels: the API can create one, so its export
+// imports into the same and into an empty database.
+func TestExportImportsAPoolWithoutLabels(t *testing.T) {
+	database := newSeedTestDB(t, roundTripFixture, "UPDATE runner_pools SET labels = '' WHERE name = 'full'")
+	exported, err := database.ExportSanitizedConfig(context.Background())
+	if err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	data, err := exported.ToYAML()
+	if err != nil {
+		t.Fatalf("ToYAML: %v", err)
+	}
+	before := everything(t, database)
+	importSeed(t, database, parseSeed(t, string(data)), ImportModeOverwrite)
+	assertSame(t, "same database", everything(t, database), before)
+
+	empty := newSeedTestDB(t)
+	importSeed(t, empty, parseSeed(t, string(data)), ImportModeOverwrite)
+	assertSame(t, "empty database", rows(t, empty, "SELECT labels FROM runner_pools WHERE name = 'full'"), []string{"labels="})
+}
+
+// TestNamesThatAreOnlyUnusualRoundTrip: a name that cannot change what the
+// terminal shows stays usable.
+func TestNamesThatAreOnlyUnusualRoundTrip(t *testing.T) {
+	database := newSeedTestDB(t)
+	const name = "my\u00a0profile\u200b"
+	importSeed(t, database, parseSeed(t, `auth_profiles: {"`+name+`": {auth_method: pat}}`), ImportModeMerge)
+	exported, err := database.ExportSanitizedConfig(context.Background())
+	if err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	data, err := exported.ToYAML()
+	if err != nil {
+		t.Fatalf("ToYAML: %v", err)
+	}
+	before := everything(t, database)
+	importSeed(t, database, parseSeed(t, string(data)), ImportModeOverwrite)
+	assertSame(t, "database", everything(t, database), before)
+}
+
+func TestMissingKeyFileErrorQuotesThePath(t *testing.T) {
+	seed := parseSeed(t, `auth_profiles: {p: {auth_method: github_app, app_id: 1, private_key_path: "/nonexistent/\e[2J"}}`)
+	_, err := newSeedTestDB(t).ImportSeedConfig(context.Background(), seed, ImportModeMerge, nil)
+	if err == nil || strings.Contains(err.Error(), "\x1b") {
+		t.Errorf("error = %q, want the path escaped", err)
+	}
+}
+
+// TestPreviewLeftoversAreRemoved: what a killed preview left is removed, but not
+// while another preview runs.
+func TestPreviewLeftoversAreRemoved(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "supervisor.db")
+	leftover := filepath.Join(dir, ".preview-killed")
+	left := func() bool {
+		_, err := os.Stat(leftover)
+		return err == nil
+	}
+	leaveCopy := func() {
+		t.Helper()
+		if err := os.MkdirAll(leftover, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(leftover, "preview.db"), []byte("fake"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_, _, done, err := OpenPreview(context.Background(), Options{Path: path, EncryptionKey: bytes.Repeat([]byte{0x42}, 32)})
+	if err != nil {
+		t.Fatalf("OpenPreview: %v", err)
+	}
+	leaveCopy()
+	RemovePreviewLeftovers(path)
+	if !left() {
+		t.Fatal("removed while a preview was running")
+	}
+	done()
+	RemovePreviewLeftovers(path)
+	if left() {
+		t.Error("the leftover is still there")
 	}
 }
 

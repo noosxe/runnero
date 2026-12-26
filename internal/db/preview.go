@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/pressly/goose/v3"
 )
@@ -29,6 +30,51 @@ const (
 // it. A current database is opened itself. The returned function closes what
 // was opened and removes the copy.
 func OpenPreview(ctx context.Context, opts Options) (*DB, Pending, func(), error) {
+	path := opts.Path
+	release := claimPreviews(filepath.Dir(path))
+	database, pending, closeDatabase, err := openPreview(ctx, opts)
+	if err != nil {
+		release()
+		return nil, pending, func() {}, err
+	}
+	return database, pending, func() { closeDatabase(); release() }, nil
+}
+
+// RemovePreviewLeftovers removes the copies of a database that killed previews
+// left beside it, unless one is running.
+func RemovePreviewLeftovers(path string) {
+	claimPreviews(filepath.Dir(path))()
+}
+
+// previewPrefix starts the name of every directory that holds a copy.
+const previewPrefix = ".preview-"
+
+// claimPreviews marks dir as holding a running preview until the returned
+// function is called. Every preview shares a lock on the directory, so whoever
+// gets it alone knows that each copy there was left behind, and removes it.
+// Without the lock nothing is removed.
+func claimPreviews(dir string) (release func()) {
+	handle, err := os.Open(filepath.Clean(dir))
+	if err != nil {
+		return func() {}
+	}
+	fd := int(handle.Fd())
+	if syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+		entries, _ := os.ReadDir(dir)
+		for _, entry := range entries {
+			if entry.IsDir() && strings.HasPrefix(entry.Name(), previewPrefix) {
+				_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
+			}
+		}
+	}
+	// Turning the lock into a shared one needs no care: a preview makes its
+	// copy only after this.
+	_ = syscall.Flock(fd, syscall.LOCK_SH)
+	return func() { _ = handle.Close() }
+}
+
+// openPreview is OpenPreview without the lock.
+func openPreview(ctx context.Context, opts Options) (*DB, Pending, func(), error) {
 	none := func() {}
 	path := opts.Path
 
@@ -59,7 +105,7 @@ func OpenPreview(ctx context.Context, opts Options) (*DB, Pending, func(), error
 
 	// The copy holds what the database holds, so it stays beside it, in a
 	// directory only this user can read.
-	dir, err := os.MkdirTemp(filepath.Dir(path), ".preview-*")
+	dir, err := os.MkdirTemp(filepath.Dir(path), previewPrefix+"*")
 	if err != nil {
 		return nil, PendingMigration, none, fmt.Errorf("creating a directory for a copy of the database: %w", err)
 	}

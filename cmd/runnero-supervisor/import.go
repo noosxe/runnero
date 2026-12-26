@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"reflect"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -87,6 +89,7 @@ history, so it is not a backup: use the backup command for that.`,
 			}
 
 			options := db.Options{Path: cfg.DBPath, EncryptionKey: derivedKeys.DBEncryptionKey}
+			db.RemovePreviewLeftovers(cfg.DBPath)
 
 			var approve func(db.ImportReport) error
 			if yes {
@@ -97,7 +100,15 @@ history, so it is not a backup: use the backup command for that.`,
 					return nil
 				}
 			} else {
-				planned, pending, err := planImport(cmd.Context(), options, seedCfg, parsedMode)
+				// An interrupt ends the preview instead of the process, so that
+				// no copy of the database stays behind.
+				interruptible, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+				planned, pending, err := planImport(interruptible, options, seedCfg, parsedMode)
+				interrupted := interruptible.Err() != nil
+				stop()
+				if interrupted {
+					return errors.New("import interrupted: nothing was changed")
+				}
 				if err != nil {
 					return err
 				}

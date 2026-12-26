@@ -80,9 +80,17 @@ func lookup(fields []Field, name string) any {
 // scheme and host of a pool target.
 type Server struct{ Provider, URL string }
 
-// Credential says what an import does to one stored secret: "kept", "added",
-// "replaced" or "dropped". The secret itself is never part of a plan.
+// Credential says what an import does to one stored secret. The secret itself
+// is never part of a plan.
 type Credential struct{ Name, Status string }
+
+// The statuses of a Credential.
+const (
+	CredentialKept     = "kept"
+	CredentialAdded    = "added"
+	CredentialReplaced = "replaced"
+	CredentialDropped  = "dropped"
+)
 
 // ProfilePlan is an auth profile an import lists or affects.
 type ProfilePlan struct {
@@ -110,7 +118,7 @@ type ImportPlan struct {
 func (p ImportPlan) Empty() bool {
 	return len(p.Pools) == 0 && len(p.Settings) == 0 && !slices.ContainsFunc(p.Profiles, func(profile ProfilePlan) bool {
 		return profile.Created() || profile.Deleted() || len(profile.Changes()) > 0 ||
-			slices.ContainsFunc(profile.Credentials, func(c Credential) bool { return c.Status != "kept" })
+			slices.ContainsFunc(profile.Credentials, func(c Credential) bool { return c.Status != CredentialKept })
 	})
 }
 
@@ -308,16 +316,16 @@ func credentialChanges(before, after map[string]string) []Credential {
 	var out []Credential
 	for _, column := range columns {
 		was, is := before[column], after[column]
-		status := "kept"
+		status := CredentialKept
 		switch {
 		case was == "" && is == "":
 			continue
 		case was == "":
-			status = "added"
+			status = CredentialAdded
 		case is == "":
-			status = "dropped"
+			status = CredentialDropped
 		case was != is:
-			status = "replaced"
+			status = CredentialReplaced
 		}
 		name := strings.ReplaceAll(strings.TrimSuffix(column, secretSuffix), "_", " ")
 		out = append(out, Credential{Name: name, Status: status})

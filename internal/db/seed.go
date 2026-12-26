@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -91,7 +92,7 @@ type SeedPool struct {
 	AuthProfile              *string       `yaml:"auth_profile,omitempty"`
 	MinIdleRunners           *int64        `yaml:"min_idle_runners,omitempty"`
 	MaxConcurrency           *int64        `yaml:"max_concurrency,omitempty"`
-	Labels                   []string      `yaml:"labels,omitempty"`
+	Labels                   []string      `yaml:"labels"`
 	RunnerImage              *string       `yaml:"runner_image,omitempty"`
 	AllowDocker              *bool         `yaml:"allow_docker,omitempty"`
 	MaxRunnerLifetimeSeconds *int64        `yaml:"max_runner_lifetime_seconds,omitempty"`
@@ -225,17 +226,17 @@ func (s *SeedConfig) Validate() error {
 				}
 			}
 		}
-		if pool.Labels != nil && len(labels.Split(pool.Labels...)) == 0 {
-			return fmt.Errorf("pool %q: labels must not be empty", pool.Name)
-		}
 	}
 	return nil
 }
 
-// printable reports whether a name can be shown as it is. A control or format
-// character in it could rewrite what the import command prints.
+// printable reports whether a name can be shown: a control character, a
+// bidirectional override or a line separator in it could rewrite or hide what a
+// command prints. Other unusual characters are escaped where they are shown.
 func printable(name string) bool {
-	return !strings.ContainsFunc(name, func(r rune) bool { return !unicode.IsPrint(r) })
+	return !strings.ContainsFunc(name, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || r == '\u2028' || r == '\u2029'
+	})
 }
 
 // TokenEnvVar is the variable export names for a profile's token. Profiles
@@ -427,6 +428,9 @@ func (d *DB) ExportSanitizedConfig(ctx context.Context) (*SeedConfig, error) {
 	return cfg, nil
 }
 
+// SourceFile is the source of a credential that the seed file itself holds.
+const SourceFile = "the file"
+
 // credentials are what a seed profile supplies, and where each came from: ""
 // if it supplies none.
 type credentials struct {
@@ -439,10 +443,15 @@ type credentials struct {
 func resolveCredentials(prof SeedAuthProfile) (credentials, error) {
 	var c credentials
 	if prof.PrivateKey != "" && prof.PrivateKey != SanitizedRedactedPlaceholder {
-		c.privateKey, c.keySource = prof.PrivateKey, "the file"
+		c.privateKey, c.keySource = prof.PrivateKey, SourceFile
 	} else if prof.PrivateKeyPath != "" && prof.PrivateKeyPath != SanitizedRedactedPlaceholder {
 		content, err := os.ReadFile(filepath.Clean(prof.PrivateKeyPath))
 		if err != nil {
+			// The path is the file's, so it is only printed quoted.
+			var failed *fs.PathError
+			if errors.As(err, &failed) {
+				err = failed.Err
+			}
 			return credentials{}, fmt.Errorf("reading private_key_path %q: %w", prof.PrivateKeyPath, err)
 		}
 		// Anything else on disk could be one of the supervisor's secrets.
@@ -454,7 +463,7 @@ func resolveCredentials(prof SeedAuthProfile) (credentials, error) {
 	}
 
 	if prof.Token != "" && prof.Token != SanitizedRedactedPlaceholder {
-		c.token, c.tokenSource = prof.Token, "the file"
+		c.token, c.tokenSource = prof.Token, SourceFile
 		return c, nil
 	}
 	for _, variable := range []string{prof.GiteaTokenEnvVar, prof.ForgejoTokenEnvVar, prof.TokenEnvVar} {
