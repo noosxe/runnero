@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/noosxe/runnero/internal/db"
 )
@@ -22,15 +23,35 @@ func quoteName(name string) string { return shorten(name, strconv.Quote) }
 func quote(value string) string { return shorten(value, strconv.QuoteToASCII) }
 
 // longValue is the number of characters above which a value is shown by its
-// two ends and its length, so that it cannot push the rest off the screen.
+// two ends and its length, so that it cannot push the rest off the screen. The
+// server a URL names is never cut.
 const longValue = 200
 
 func shorten(value string, render func(string) string) string {
 	runes := []rune(value)
-	if len(runes) <= longValue {
+	head := max(120, serverPart(value))
+	if len(runes) <= longValue || head >= len(runes)-60 {
 		return render(value)
 	}
-	return fmt.Sprintf("%s...%s (%d characters)", render(string(runes[:120])), render(string(runes[len(runes)-60:])), len(runes))
+	return fmt.Sprintf("%s...%s (%d characters)", render(string(runes[:head])), render(string(runes[len(runes)-60:])), len(runes))
+}
+
+// serverPart returns the number of characters at the start of a URL that name
+// its server, with what stands before the name, or 0 for any other value.
+func serverPart(value string) int {
+	end := len(value)
+	if _, rest, ok := strings.Cut(value, "://"); ok {
+		if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+			end = len(value) - len(rest) + i
+		}
+	} else if strings.HasPrefix(value, "git@") {
+		if i := strings.IndexByte(value, ':'); i >= 0 {
+			end = i
+		}
+	} else {
+		return 0
+	}
+	return utf8.RuneCountInString(value[:end])
 }
 
 // show renders a stored setting.
@@ -57,7 +78,8 @@ func show(value any) string {
 func showServers(servers []db.Server) string {
 	out := make([]string, len(servers))
 	for i, s := range servers {
-		out[i] = s.Provider + " at " + quote(s.URL)
+		// A server is never shortened, whatever it holds.
+		out[i] = s.Provider + " at " + strconv.QuoteToASCII(s.URL)
 	}
 	return strings.Join(out, ", ")
 }

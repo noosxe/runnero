@@ -400,6 +400,8 @@ A value the import would newly set must be usable: counts must not be negative, 
 
 Files written by `export` up to v1.0.0-rc.2 name only the pool's first target, as `repository_url`. That key still imports: it adds the target if the pool does not have it, keeps all others, and the command says which it kept. A pool takes one of the two keys, not both.
 
+Each target is `https://host/path` (any scheme) or `git@host:path`, because a credential is sent to its host. A file with a target that has no scheme and host that can be read, or that holds a user name or password, is refused. A target already in the database is left as it is: the supervisor starts and `export` writes it, but that file only imports once the target is corrected.
+
 #### Credentials
 
 An export holds no secrets. A file supplies them as an inline `token:` or `private_key:`, a `private_key_path` pointing at a real key file, or an environment variable it names; an export names `SUPERVISOR_<NAME>_TOKEN`, except for profiles whose names would share that variable, such as `ci` and `CI`. A supplied credential replaces the stored one.
