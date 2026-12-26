@@ -29,6 +29,7 @@ com.runnero.id=<unique-runner-id>
 com.runnero.spawned-at=<timestamp>
 com.runnero.target-url=<repository-url>   -- when known at spawn
 com.runnero.owner=<instance-uuid>        -- spawning supervisor (RUN-240, docs/33 §3.4)
+com.runnero.definition=<hash>            -- what the runner was started with (docs/22 §6.2)
 ```
 
 The `com.runnero.owner` label carries the supervisor's persistent instance id

@@ -14,6 +14,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/noosxe/runnero/internal/cron"
 	"github.com/noosxe/runnero/internal/db"
+	"github.com/noosxe/runnero/internal/labels"
 	"github.com/noosxe/runnero/internal/limits"
 	supervisorv1 "github.com/noosxe/runnero/internal/pb/supervisor/v1"
 	"github.com/noosxe/runnero/internal/pb/supervisor/v1/supervisorv1connect"
@@ -183,17 +184,8 @@ func defaultPollIntervalOr(seconds int32, stored int64) int64 {
 }
 
 func parseLabels(raw string) []string {
-	if strings.TrimSpace(raw) == "" {
-		return []string{}
-	}
-	parts := strings.Split(raw, ",")
-	res := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if trimmed := strings.TrimSpace(p); trimmed != "" {
-			res = append(res, trimmed)
-		}
-	}
-	return res
+	// Never nil: the audit log and the API show an empty list.
+	return append([]string{}, labels.Parse(raw)...)
 }
 
 // normalizeValueSet trims, drops empties, de-duplicates, and sorts a set of
@@ -236,7 +228,7 @@ func normalizeStoredTargets(targets []db.PoolTarget) []string {
 
 // normalizeLabels normalizes a stored labels string into a comparable set.
 func normalizeLabels(raw string) []string {
-	return normalizeValueSet(strings.Split(raw, ","))
+	return normalizeValueSet(labels.Parse(raw))
 }
 
 // spawnIdentityChanged reports whether any spawn-identity field (docs/22 §5.2)

@@ -2,7 +2,6 @@ package orchestrator
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/noosxe/runnero/internal/config"
 	"github.com/noosxe/runnero/internal/db"
+	"github.com/noosxe/runnero/internal/labels"
 	"github.com/noosxe/runnero/internal/logging"
 	"github.com/noosxe/runnero/internal/provider"
 	"github.com/noosxe/runnero/internal/server"
@@ -2365,6 +2365,7 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 	c.ghostSweep(ctx, gitProv, p, listings)
 	// Retry deferred recycles first, so the classification below sees what
 	// they removed and what the provider vetoed as busy.
+	c.markOutdatedRunners(ctx, p)
 	c.retryPendingRecycles(ctx, p)
 
 	tracked := c.reconciler.TrackedPoolRunners(p.ID)
@@ -2694,8 +2695,14 @@ func (c *PoolController) spawnSingleRunner(ctx context.Context, p db.RunnerPool,
 		}
 	}
 
+	// What the runner is marked with must be what it is started with, so it
+	// comes from the same p.
+	targets, targetsErr := c.listPoolTargets(ctx, p)
+	definition := ""
+	if targetsErr == nil {
+		definition = p.Definition(targets)
+	}
 	if targetURL == "" {
-		targets := c.loadPoolTargets(ctx, p)
 		if len(targets) == 0 {
 			return fmt.Errorf("pool %q has no targets", p.Name)
 		}
@@ -2736,6 +2743,7 @@ func (c *PoolController) spawnSingleRunner(ctx context.Context, p db.RunnerPool,
 		Image:       p.RunnerImage,
 		AllowDocker: p.AllowDocker,
 		Env:         env,
+		Definition:  definition,
 	}
 	if p.CpuLimit.Valid {
 		config.CPULimit = p.CpuLimit.String
@@ -2764,14 +2772,15 @@ func (c *PoolController) spawnSingleRunner(ctx context.Context, p db.RunnerPool,
 	}
 
 	c.reconciler.TrackRunner(RunnerStatus{
-		ID:        id,
-		Name:      containerName,
-		PoolName:  p.Name,
-		PoolID:    p.ID,
-		State:     "running",
-		SpawnedAt: time.Now().UTC(),
-		OnDemand:  onDemand,
-		TargetURL: targetURL,
+		ID:         id,
+		Name:       containerName,
+		PoolName:   p.Name,
+		PoolID:     p.ID,
+		State:      "running",
+		SpawnedAt:  time.Now().UTC(),
+		OnDemand:   onDemand,
+		TargetURL:  targetURL,
+		Definition: definition,
 	})
 
 	if onDemand {
@@ -3139,14 +3148,7 @@ func (c *PoolController) drainQueue(ctx context.Context) {
 }
 
 func formatLabels(raw string) string {
-	if raw == "" {
-		return "self-hosted,linux"
-	}
-	var arr []string
-	if err := json.Unmarshal([]byte(raw), &arr); err == nil && len(arr) > 0 {
-		return strings.Join(arr, ",")
-	}
-	return raw
+	return labels.Join(provider.ParsePoolLabels(raw))
 }
 
 // drainEntry records a pool being gracefully drained: the deleted pool's
@@ -3529,6 +3531,30 @@ func (c *PoolController) recycleIdleRunner(ctx context.Context, poolID int64, r 
 	return true
 }
 
+// markOutdatedRunners marks for recycling the idle runners started with another
+// definition of the pool: an import changes the database without telling the
+// supervisor, which may not even have been running. The caller holds
+// provisionMu.
+func (c *PoolController) markOutdatedRunners(ctx context.Context, p db.RunnerPool) {
+	targets, err := c.listPoolTargets(ctx, p)
+	if err != nil {
+		c.logger.Warn("could not check runners for an older pool definition", "pool", p.Name, "pool_id", p.ID, "err", err)
+		return
+	}
+	definition := p.Definition(targets)
+	marked := 0
+	for _, r := range c.reconciler.TrackedPoolRunners(p.ID) {
+		if r.State != "running" || r.IsBusy || !r.RecyclePendingSince.IsZero() || !db.DefinitionOutdated(r.Definition, definition) {
+			continue
+		}
+		c.reconciler.update(r.ID, func(s *RunnerStatus) { s.RecyclePendingSince = c.now() })
+		marked++
+	}
+	if marked > 0 {
+		c.logger.Info("replacing idle runners started with an older pool definition", "pool", p.Name, "pool_id", p.ID, "runners", marked)
+	}
+}
+
 // retryPendingRecycles retries the pool's deferred recycles. Only marked
 // runners are touched, never ones spawned since. The caller holds provisionMu.
 func (c *PoolController) retryPendingRecycles(ctx context.Context, p db.RunnerPool) {
@@ -3546,7 +3572,7 @@ func (c *PoolController) retryPendingRecycles(ctx context.Context, p db.RunnerPo
 		}
 	}
 	if recycled > 0 {
-		c.logger.Info("recycled previously deferred idle runners", "pool", p.Name, "pool_id", p.ID, "recycled", recycled)
+		c.logger.Info("recycled idle runners that were waiting for it", "pool", p.Name, "pool_id", p.ID, "recycled", recycled)
 	}
 }
 
