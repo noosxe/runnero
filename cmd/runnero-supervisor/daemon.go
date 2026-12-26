@@ -499,8 +499,16 @@ func checkAndImportSeed(ctx context.Context, database *db.DB) error {
 		return fmt.Errorf("parsing seed file %q: %w", seedPath, err)
 	}
 
-	if err := database.ImportSeedConfig(ctx, seedCfg, db.ImportModeMerge); err != nil {
+	report, err := database.ImportSeedConfig(ctx, seedCfg, db.ImportModeMerge, nil)
+	if err != nil {
 		return fmt.Errorf("importing seed config from %q: %w", seedPath, err)
+	}
+	if seedCfg.Empty() {
+		logger.Warn("seed file declares nothing; it is read again on the next boot", "path", seedPath)
+		return nil
+	}
+	if len(report.MissingCredentials) > 0 {
+		logger.Warn("seeded auth profiles have no credential; add it in the web UI", "profiles", report.MissingCredentials)
 	}
 
 	logger.Info("seed configuration imported successfully on first boot", "path", seedPath)

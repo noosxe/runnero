@@ -1,0 +1,81 @@
+version: "1.0"
+global:
+    total_allowed_runners: 20
+    total_idle_warm_pool: 5
+    shutdown_timeout_seconds: 300
+    job_retention_days: 30
+auth_profiles:
+    example-app:
+        auth_method: github_app
+        app_id: 12345
+        private_key_path: ${REDACTED}
+    example-forgejo:
+        auth_method: forgejo_token
+        forgejo_token_env_var: SUPERVISOR_EXAMPLE-FORGEJO_TOKEN
+    example-gitea:
+        auth_method: gitea_token
+        gitea_token_env_var: SUPERVISOR_EXAMPLE-GITEA_TOKEN
+    example-pat:
+        auth_method: pat
+        token_env_var: SUPERVISOR_EXAMPLE-PAT_TOKEN
+pools:
+    - name: forgejo
+      provider: forgejo
+      repository_url: https://forgejo.example.com/example-org/project
+      scope: repo
+      auth_profile: example-forgejo
+      min_idle_runners: 1
+      max_concurrency: 5
+      labels:
+        - linux
+      runner_image: ghcr.io/example/runner:latest
+      allow_docker: true
+      max_runner_lifetime_seconds: 7200
+      pids_limit: 4096
+    - name: gitea
+      provider: gitea
+      repository_url: https://gitea.example.com/example-org/project
+      scope: repo
+      auth_profile: example-gitea
+      min_idle_runners: 1
+      max_concurrency: 5
+      labels:
+        - linux
+      runner_image: ghcr.io/example/runner:latest
+      allow_docker: true
+      max_runner_lifetime_seconds: 7200
+      pids_limit: 4096
+    - name: web
+      provider: github
+      repository_url: https://github.com/example-org/api
+      scope: repo
+      auth_profile: example-pat
+      min_idle_runners: 1
+      max_concurrency: 5
+      labels:
+        - linux
+        - x64
+      runner_image: ghcr.io/example/runner:latest
+      allow_docker: false
+      max_runner_lifetime_seconds: 7200
+      cpu_limit: "2.0"
+      memory_limit: 4g
+      memory_swap_limit: 4g
+      pids_limit: 4096
+      renovate:
+        enabled: true
+        cron_schedule: 0 2 * * *
+        image: renovate/renovate:latest
+    - name: zeros
+      provider: github
+      repository_url: https://github.com/example-org
+      scope: org
+      auth_profile: example-app
+      min_idle_runners: 0
+      max_concurrency: 0
+      labels:
+        - linux
+      runner_image: ghcr.io/example/runner:latest
+      allow_docker: false
+      max_runner_lifetime_seconds: 0
+      pids_limit: 0

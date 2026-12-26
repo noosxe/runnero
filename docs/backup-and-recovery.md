@@ -2,7 +2,7 @@
 
 The AIO Supervisor persists its critical state (encrypted credentials, runner pool topologies, job history, and application settings) in an embedded SQLite database. This document defines the automated snapshot architecture, retention mechanisms, on-demand backup CLI, and the step-by-step disaster recovery procedure per [Open Question #21](open-questions.md#21-backup--disaster-recovery).
 
-A YAML export (`supervisor export`) is not a backup: it holds no secrets and no history, and is meant for seeding and versioning configuration. Restore from the SQLite snapshots described here ([docs/02 §4](02-architecture-design.md#4-configuration--database-sync) lists what an import loses).
+A YAML export (`supervisor export`) is not a backup: it holds no secrets and no history, and is meant for seeding and versioning configuration. Restore from the SQLite snapshots described here ([docs/02 §4](02-architecture-design.md#what-an-export-covers) lists what an export covers).
 
 ---
 

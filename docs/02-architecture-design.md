@@ -229,8 +229,8 @@ A runner pool can target **multiple repositories** OR **multiple organizations**
 >
 > - **First boot** (empty DB): If a seed file is mounted at one of the seed paths, it is imported into the database as seed data. The YAML file is not re-read on subsequent boots.
 > - **Running system**: All configuration changes flow through the Web UI → Database. The YAML file is ignored at runtime.
-> - **Export**: Administrators can export the current database state as sanitized YAML for GitOps versioning via the CLI. It holds no secrets; restoring uses the SQLite snapshots ([backup and recovery](backup-and-recovery.md)).
-> - **Re-import**: An explicit CLI command (`supervisor import --config config.yml`) can merge or overwrite database state from YAML. This is a destructive operation requiring confirmation.
+> - **Export**: Administrators can export the current configuration as sanitized YAML for GitOps versioning via the CLI ([what it covers](#what-an-export-covers)). It holds no secrets and no history; restoring uses the SQLite snapshots ([backup and recovery](backup-and-recovery.md)).
+> - **Re-import**: An explicit CLI command (`supervisor import --config config.yml`) can merge or overwrite database state from YAML. It requires confirmation.
 
 ### Settings file and seed file
 
@@ -244,6 +244,11 @@ The two are separate files with different schemas:
   4. `/config.yaml`
 
 The settings file is never imported as a seed. If `--config` points at one of the seed paths, the file is read as settings only and the seed lookup skips it.
+
+The first boot is strict about the file it reads:
+
+- An unknown key stops the boot, naming the key and its line, and nothing is imported. An install that has booted before never reads the seed file again, so it is not affected.
+- A file with nothing to import (empty, or only comments) does not mark the database as seeded: the next boot reads it again. With no seed file at all, the database is marked and a file added later is not read.
 
 ### Schema Definition
 ```yaml
@@ -268,7 +273,10 @@ auth_profiles:
 pools:
   - name: "frontend-repo-runners"
     provider: github
-    repository_url: "https://github.com/my-org/frontend-project"
+    target_urls: # repositories, or organizations with scope: org
+      - "https://github.com/my-org/frontend-project"
+      - "https://github.com/my-org/frontend-docs"
+    scope: repo
     auth_profile: "my_github_app"
     min_idle_runners: 2
     max_concurrency: 5
@@ -280,6 +288,8 @@ pools:
     memory_limit: "4g"
     memory_swap_limit: "4g" # RUN-147: total mem+swap; equal to memory_limit = no extra swap (omit to get the Docker default of 2x)
     pids_limit: 4096 # RUN-148: max processes per runner container (fork-bomb bound); 0 = unlimited
+    poll_fallback: false # docs/24: poll for queued jobs (no webhooks)
+    poll_interval_seconds: 30 # 15-3600, or 0 to poll on every audit cycle
     renovate:
       enabled: true
       cron_schedule: "0 2 * * *" # Run at 2 AM daily
@@ -287,7 +297,7 @@ pools:
 
   - name: "gitea-project-runners"
     provider: gitea
-    repository_url: "https://gitea.example.com/my-org/gitea-project"
+    target_urls: ["https://gitea.example.com/my-org/gitea-project"]
     auth_profile: "my_gitea_token"
     min_idle_runners: 1
     max_concurrency: 3
@@ -300,7 +310,7 @@ pools:
 
   - name: "forgejo-project-runners"
     provider: forgejo
-    repository_url: "https://code.forgejo.org/my-org/forgejo-project"
+    target_urls: ["https://code.forgejo.org/my-org/forgejo-project"]
     auth_profile: "my_forgejo_token"
     min_idle_runners: 1
     max_concurrency: 3
@@ -316,43 +326,80 @@ pools:
 
 `import` reads the file named by `--config` (`supervisor import --config seed.yml`). Without that flag it fails and changes nothing: `SUPERVISOR_CONFIG` names the settings file and is never imported in its place. On this subcommand the flag names the file to import wherever it stands, so `supervisor --config <file> import` means the same.
 
-`--mode overwrite` (the default) deletes all existing auth profiles and pools, then imports the file. Before opening the database, and even with `--yes`, it refuses:
+Pools and auth profiles are matched **by name** and updated in place, so their ids, job history, Renovate run history and name history stay. A renamed entry is a new one. The import is one transaction: on any error nothing changes.
 
-- the settings file itself, including through a symlink or a relative path;
-- a file that declares neither pools nor auth profiles. Unknown keys are ignored when parsing, so an unrelated YAML file would otherwise read as an empty configuration.
-
-A file with only one of the two sections is accepted. Because overwrite removes the existing auth profiles first, its pools must refer to profiles declared in the same file.
-
-`--mode merge` deletes nothing: it creates what is missing and updates what matches by name. An update writes every pool setting, so it is not lossless (below).
-
-#### What an import loses
-
-Overwrite replaces pools and auth profiles with new rows, so it also loses:
-
-- stored credentials the file does not supply. An export holds none. To supply them, add an inline `token:` or `private_key:` to the file, point `private_key_path` at a real key file, or set the `SUPERVISOR_<NAME>_TOKEN` variable the export names for the command;
-- job history and Renovate run history;
-- pool targets the file does not hold (an export holds each pool's first one).
-
-Merge keeps all three.
-
-In **both** modes, each pool in the file gets these values:
-
-| Pool setting | In the file | Result |
+| | `--mode overwrite` (default) | `--mode merge` |
 | :--- | :--- | :--- |
-| `min_idle_runners` | 0 or omitted | 1, so a scale-to-zero pool starts keeping a runner |
-| `max_concurrency` | 0 (unlimited) or omitted | 5 |
-| `max_runner_lifetime_seconds` | 0 or omitted | 7200 |
-| `poll_fallback` (docs/24) | not in the schema | off; Forgejo pools poll regardless |
-| `poll_interval_seconds` (docs/24) | not in the schema | 0: poll on every audit cycle |
-| `scope` | omitted | `repo` |
-| `allow_docker` | omitted | `false` |
-| `cpu_limit`, `memory_limit` | omitted | no limit |
-| `memory_swap_limit` | omitted | equal to `memory_limit`; none without one |
-| `pids_limit` | omitted | 4096 (an explicit 0 stays unlimited) |
+| In the file and the database | updated | updated |
+| In the file only | created | created |
+| In the database only | deleted, if the file has that section | kept |
 
-A `renovate` block without `image` gets `renovate/renovate:latest`, and without `cron_schedule` has none. A pool with no `renovate` block keeps its existing Renovate settings in merge mode and has none after an overwrite.
+A deleted pool takes its job history, Renovate run history and name history with it, and is tombstoned like a pool deleted in the web UI (docs/33). Overwrite treats each section on its own:
 
-The command prints this warning before an overwrite: in the confirmation prompt, or on stderr with `--yes`. To restore a database, use a snapshot, not an export.
+- A missing `pools:` or `auth_profiles:` section, or one with no value, leaves that section alone. A file with only pools is therefore enough to overwrite the pools.
+- An explicitly empty one (`pools: []`, `auth_profiles: {}`) deletes all of them.
+- A profile that a remaining pool uses cannot be deleted: the import fails and names the pools.
+
+Before changing anything, and even with `--yes`, the command refuses:
+
+- in overwrite mode, the settings file itself, including through a symlink or a relative path;
+- in overwrite mode, a file that declares neither pools nor auth profiles;
+- an unknown key at any level, naming the key and its line;
+- a file with more than one YAML document.
+
+Both modes ask for confirmation unless `--yes` is given. The prompt, or stderr with `--yes`, names the pools and auth profiles to be deleted, the targets kept although the file does not list them, the credentials to be dropped, the profiles left without one, and the pools whose running standbys keep the old definition. If the database changes while the prompt waits, so that any of this differs, nothing is imported.
+
+The import does not replace runners that are already running: an idle runner of a changed pool keeps its old image, labels, limits and target until it has run a job.
+
+#### Settings a file leaves out
+
+For an existing pool or auth profile, **a setting missing from the file keeps its current value**, in both modes. A `0`, `false` or `""` in the file is stored as written. A key with no value (`cpu_limit:`) counts as missing.
+
+A new pool must have `provider`, `auth_profile`, `labels`, `runner_image` and a target. A new profile must have `auth_method`, and `app_id` for `github_app`. Other settings of a new pool default as follows:
+
+| Pool setting | Default for a new pool |
+| :--- | :--- |
+| `scope` | `repo` |
+| `min_idle_runners` | 1 |
+| `max_concurrency` | 5 (0 is unlimited) |
+| `max_runner_lifetime_seconds` | 7200 |
+| `allow_docker` | `false` |
+| `cpu_limit`, `memory_limit` | no limit |
+| `memory_swap_limit` | equal to `memory_limit` (no extra swap); none without one |
+| `pids_limit` | 4096 (0 is unlimited) |
+| `poll_fallback` (docs/24) | `false`; Forgejo pools poll regardless |
+| `poll_interval_seconds` (docs/24) | 30 |
+| `renovate` | none. In a new block: `enabled: false`, no `cron_schedule`, `image: renovate/renovate:latest` |
+
+A value the import would newly set must be usable: counts must not be negative, `poll_interval_seconds` must be 0 or 15 to 3600, `runner_image` must not be empty, and a `memory_swap_limit` other than `-1` needs a `memory_limit` no larger than it.
+
+#### Targets
+
+`target_urls` is the pool's whole target set: targets not listed are removed, in both modes.
+
+Files written by `export` up to v1.0.0-rc.2 name only the pool's first target, as `repository_url`. That key still imports: it adds the target if the pool does not have it, keeps all others, and the command says which it kept. A pool takes one of the two keys, not both.
+
+#### Credentials
+
+An export holds no secrets. A file supplies them as an inline `token:` or `private_key:`, a `private_key_path` pointing at a real key file, or an environment variable it names; an export names `SUPERVISOR_<NAME>_TOKEN`. A supplied credential replaces the stored one. Otherwise the stored one stays, **unless it would now be sent somewhere else**:
+
+- the profile's `auth_method` changes; or
+- after the import, the profile's pools reach a combination of provider and server (scheme and host of a target URL) that they did not reach before. Every auth method is judged this way, because a Renovate run is given the credential with the target as its endpoint. A GitHub profile that no pool used is taken to belong to `https://github.com`; a Gitea or Forgejo one may gain its first pool.
+
+The credential is then dropped, and the command says which profiles need a new one. A change to the pools alone is enough for this, so a file without `auth_profiles` cannot point a stored token at another server. Importing into an empty database cannot bring credentials back, so the command lists every profile that needs one.
+
+#### What an export covers
+
+| Exported | Not exported |
+| :--- | :--- |
+| Global settings `total_allowed_runners`, `total_idle_warm_pool`, `shutdown_timeout_seconds`, `job_retention_days` | Credentials: private keys and tokens |
+| Auth profiles: name, `auth_method`, `app_id` | Admin users, sessions, passkeys and the audit log |
+| Pools: every setting, all targets, the Renovate block | Job history, Renovate run history, pool name history |
+| | Database ids and timestamps |
+
+The schema also accepts `global.check_interval_seconds` and `global.default_labels`; the database holds neither, so import ignores them and export does not write them.
+
+An export is therefore not a backup. To restore a database, use a snapshot ([backup and recovery](backup-and-recovery.md)).
 
 ---
 
