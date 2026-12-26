@@ -342,9 +342,11 @@ pool. Properties:
   keep the runner: none of the rules above applies, neither the deferral limit
   nor "deregistration can never succeed". It then ends with its one job, and
   `max_runner_lifetime_seconds` applies once the runner is known to be busy.
-  One that never gets a job stays until its container is removed or a UI edit
-  recycles the pool, and at `max_concurrency` it keeps a new runner from
-  starting. Runners without the label, started by an earlier version, and
+  One that never gets a job stays until its container is removed, and at
+  `max_concurrency` it keeps a new runner from starting. Check at the provider
+  or in the container that it runs no job first. A UI edit is no substitute: it
+  can stop a runner of unknown state in the middle of a job. Each kept runner
+  is logged once with its reason, and again when the reason changes. Runners without the label, started by an earlier version, and
   those of another supervisor instance are not judged.
 - **Best-effort.** Failures (deregistration, removal, deadline) are logged
   by the controller with the pool id and never surface to the finished RPC.

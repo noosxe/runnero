@@ -132,6 +132,7 @@ func (r *Reconciler) Audit(ctx context.Context) (AuditReport, error) {
 			s.DeregisterFailedAt = existing.DeregisterFailedAt
 			s.Outdated = existing.Outdated
 			s.ReplaceTriedAt = existing.ReplaceTriedAt
+			s.KeptReason = existing.KeptReason
 		} else {
 			// Container was discovered on host but not yet in memory -> adopted
 			// docs/23 §4.4.1: the host listing cannot report busy state, so every

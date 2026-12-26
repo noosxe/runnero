@@ -398,7 +398,7 @@ func TestMissingKeyFileErrorQuotesThePath(t *testing.T) {
 func TestPreviewLeftoversAreRemoved(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "supervisor.db")
-	leftover := filepath.Join(dir, ".preview-killed")
+	leftover := filepath.Join(dir, ".runnero-preview-killed")
 	left := func() bool {
 		_, err := os.Stat(leftover)
 		return err == nil
@@ -476,7 +476,7 @@ func TestOpenPreview(t *testing.T) {
 		importSeed(t, preview, parseSeed(t, `auth_profiles: {p: {auth_method: pat}}`), ImportModeMerge)
 		done()
 
-		left, err := filepath.Glob(filepath.Join(dir, "data", ".preview-*"))
+		left, err := filepath.Glob(filepath.Join(dir, "data", ".runnero-preview-*"))
 		if err != nil || len(left) != 0 {
 			t.Errorf("copies left behind: %v, %v", left, err)
 		}

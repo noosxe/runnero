@@ -3,7 +3,9 @@ package orchestrator_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -123,6 +125,26 @@ type replaceFixture struct {
 	mu      sync.Mutex
 	live    []orchestrator.RunnerStatus
 	spawned int
+
+	logs lockedBuffer
+}
+
+// lockedBuffer takes the log, which background work writes to as well.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func newReplaceFixture(t *testing.T, maxConcurrency int64) *replaceFixture {
@@ -191,6 +213,7 @@ func (f *replaceFixture) start() {
 	})
 	f.controller.SetClockForTest(func() time.Time { return f.clock })
 	f.controller.SetDeregisterBudgetForTest(50 * time.Millisecond)
+	f.controller.SetLoggerForTest(slog.New(slog.NewTextHandler(&f.logs, nil)))
 	if err := f.controller.Boot(context.Background()); err != nil {
 		f.t.Fatalf("Boot: %v", err)
 	}
@@ -363,5 +386,156 @@ func TestRevertedDefinitionMakesTheRunnerAStandbyAgain(t *testing.T) {
 	f.reconcile()
 	if !f.running("old") || f.spawnCount() != 0 {
 		t.Fatalf("old runner running = %v, spawned %d", f.running("old"), f.spawnCount())
+	}
+}
+
+// keptLines is the log of runners kept, at the default level.
+func (f *replaceFixture) keptLines() []string {
+	var out []string
+	for line := range strings.SplitSeq(f.logs.String(), "\n") {
+		if strings.Contains(line, "keeping a runner started with an older pool definition") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func (f *replaceFixture) tracked(id string) orchestrator.RunnerStatus {
+	f.t.Helper()
+	for _, r := range f.reconciler.TrackedPoolRunners(replacePoolID) {
+		if r.ID == id {
+			return r
+		}
+	}
+	f.t.Fatalf("runner %s is not tracked", id)
+	return orchestrator.RunnerStatus{}
+}
+
+// TestKeptRunnerIsLoggedOncePerReason: the log names the runner, the pool and
+// why, without what the provider answered.
+func TestKeptRunnerIsLoggedOncePerReason(t *testing.T) {
+	f := newReplaceFixture(t, 3)
+	f.newImage()
+	f.forge.status["repos/o/r"] = http.StatusForbidden
+	f.reconcile()
+	lines := f.keptLines()
+	if len(lines) != 1 {
+		t.Fatalf("lines = %q, want one", lines)
+	}
+	for _, want := range []string{"level=INFO", "name=runnero-p-old", "pool=p", `reason="asking the provider failed"`} {
+		if !strings.Contains(lines[0], want) {
+			t.Errorf("line %q lacks %s", lines[0], want)
+		}
+	}
+
+	delete(f.forge.status, "repos/o/r")
+	f.forge.setBusy("runnero-p-old")
+	f.reconcile()
+	lines = f.keptLines()
+	if len(lines) != 2 || !strings.Contains(lines[1], `reason="it is running a job"`) {
+		t.Fatalf("lines = %q, want a second one for the new reason", lines)
+	}
+}
+
+// TestOutdatedRunnerIsMarkedWithoutAProvider: at boot and on each cycle, also
+// when the pool's provider cannot be used.
+func TestOutdatedRunnerIsMarkedWithoutAProvider(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
+			f := newReplaceFixture(t, 3)
+			f.newImage()
+			delete(f.providers, 1)
+			if restart {
+				f.start()
+			} else {
+				f.reconcile()
+			}
+			if !f.tracked("old").Outdated {
+				t.Errorf("the runner is not marked outdated")
+			}
+			if lines := f.keptLines(); len(lines) != 1 || !strings.Contains(lines[0], "auth profile cannot be used") {
+				t.Errorf("lines = %q, want one naming the auth profile", lines)
+			}
+		})
+	}
+}
+
+// TestReplenishDoesNotCountAnOutdatedRunner: when another runner takes a job
+// before a cycle has seen the change, a new standby is started.
+func TestReplenishDoesNotCountAnOutdatedRunner(t *testing.T) {
+	f := newReplaceFixture(t, 3)
+	other := f.live[0]
+	other.ID, other.Name = "other", "runnero-p-other"
+	f.live = append(f.live, other)
+	f.forge.register("repos/o/r", other.Name)
+	// Busy, so that the boot does not drain it as a second standby.
+	f.forge.setBusy(other.Name)
+	f.start()
+	if !f.running("old") || !f.running("other") || f.spawnCount() != 0 {
+		t.Fatalf("after boot: spawned %d, runners %v", f.spawnCount(), f.live)
+	}
+	f.newImage()
+
+	if err := f.controller.HandleWorkflowJob(context.Background(), "github", &webhook.WorkflowJobEvent{
+		Action:      "in_progress",
+		Repository:  webhook.RepositoryPayload{FullName: "o/r", HTMLURL: "https://github.com/o/r"},
+		WorkflowJob: webhook.WorkflowJobPayload{ID: 1, RunnerName: other.Name, Labels: []string{"self-hosted"}},
+	}); err != nil {
+		t.Fatalf("HandleWorkflowJob: %v", err)
+	}
+	f.controller.WaitForBackgroundForTest()
+	if f.spawnCount() != 1 {
+		t.Errorf("spawned %d runners, want a standby", f.spawnCount())
+	}
+}
+
+// TestAuditKeepsWhatIsKnownOfAnOutdatedRunner: the container does not say it.
+func TestAuditKeepsWhatIsKnownOfAnOutdatedRunner(t *testing.T) {
+	f := newReplaceFixture(t, 3)
+	f.newImage()
+	f.forge.status["repos/o/r"] = http.StatusForbidden
+	f.reconcile()
+	before := f.tracked("old")
+	if !before.Outdated || before.ReplaceTriedAt.IsZero() || before.KeptReason == "" {
+		t.Fatalf("before the audit: %+v", before)
+	}
+	if _, err := f.reconciler.Audit(context.Background()); err != nil {
+		t.Fatalf("Audit: %v", err)
+	}
+	after := f.tracked("old")
+	if after.Outdated != before.Outdated || !after.ReplaceTriedAt.Equal(before.ReplaceTriedAt) || after.KeptReason != before.KeptReason {
+		t.Errorf("after the audit: %+v", after)
+	}
+}
+
+// countingIdle counts how often it is asked to remove an idle runner, and never
+// shows one to be idle.
+type countingIdle struct {
+	*github.Client
+	asked int
+}
+
+func (c *countingIdle) DeregisterIdleRunner(context.Context, provider.RegistrationScope, string, string) error {
+	c.asked++
+	return errors.New("not now")
+}
+
+// TestReplacingIsRetriedAfterAMinute, not on every cycle.
+func TestReplacingIsRetriedAfterAMinute(t *testing.T) {
+	f := newReplaceFixture(t, 3)
+	counting := &countingIdle{Client: f.providers[1].(*github.Client)}
+	f.providers[1] = counting
+	f.newImage()
+	for _, step := range []struct {
+		after time.Duration
+		asked int
+	}{{0, 1}, {59 * time.Second, 1}, {time.Second, 2}, {time.Second, 2}} {
+		f.clock = f.clock.Add(step.after)
+		if err := f.controller.Reconcile(context.Background()); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if counting.asked != step.asked {
+			t.Fatalf("asked %d times, want %d", counting.asked, step.asked)
+		}
 	}
 }

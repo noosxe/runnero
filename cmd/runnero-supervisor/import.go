@@ -103,7 +103,7 @@ history, so it is not a backup: use the backup command for that.`,
 				// An interrupt ends the preview instead of the process, so that
 				// no copy of the database stays behind.
 				interruptible, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-				planned, pending, err := planImport(interruptible, options, seedCfg, parsedMode)
+				planned, pending, err := previewImport(interruptible, options, seedCfg, parsedMode)
 				interrupted := interruptible.Err() != nil
 				stop()
 				if interrupted {
@@ -168,6 +168,9 @@ history, so it is not a backup: use the backup command for that.`,
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "skip interactive confirmation prompt")
 	return cmd
 }
+
+// previewImport is planImport, which a test interrupts.
+var previewImport = planImport
 
 // planImport finds what an import would do, and refuses a bad file, without
 // creating, migrating or writing the database: the import runs and is rolled
