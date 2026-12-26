@@ -350,8 +350,8 @@ func TestImportConfirmationPrompt(t *testing.T) {
 				t.Errorf("error = %v, want a cancellation", err)
 			}
 			for _, text := range []string{
-				"Pools to delete, with their job, Renovate run and name history: keep-pool",
-				"Auth profiles to delete, with their credentials: keep-prof",
+				`Pools to delete, with their job, Renovate run and name history: "keep-pool"`,
+				`Auth profiles to delete, with their credentials: "keep-prof"`,
 				exportIsNoBackup,
 			} {
 				if got := strings.Contains(out, text); got != (mode == "overwrite") {

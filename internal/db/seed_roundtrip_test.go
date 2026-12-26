@@ -55,7 +55,7 @@ INSERT INTO auth_profiles (id, name, auth_method, app_id, private_key_encrypted,
 INSERT INTO runner_pools (id, name, provider, scope, auth_profile_id, min_idle_runners, max_concurrency, labels,
   runner_image, allow_docker, max_runner_lifetime_seconds, cpu_limit, memory_limit, memory_swap_limit, pids_limit,
   poll_fallback, poll_interval_seconds, created_at, updated_at) VALUES
-  (21, 'full', 'forgejo', 'org', 12, 3, 9, '["a","b"]', 'example.com/runner:1', 1, 600, '2.5', '4g', '6g', 128,
+  (21, 'full', 'forgejo', 'org', 12, 3, 9, 'a,b', 'example.com/runner:1', 1, 600, '2.5', '4g', '6g', 128,
    1, 120, '2020-01-01 00:00:00', '2020-01-01 00:00:00'),
   (22, 'zeros', 'github', 'repo', 11, 0, 0, '["a"]', 'example.com/runner:1', 0, 0, NULL, NULL, NULL, 0,
    0, 0, '2020-01-01 00:00:00', '2020-01-01 00:00:00'),
@@ -149,13 +149,18 @@ func everything(t *testing.T, database *DB) []string {
 }
 
 // configured is every covered column, naming pools and profiles rather than
-// their ids, which differ between databases.
+// their ids, which differ between databases, and reading labels in either
+// stored form.
 func configured(t *testing.T, database *DB) []string {
 	t.Helper()
 	list := func(table string, skip ...string) string {
 		var cols []string
 		for _, c := range seedColumns[table].covered {
 			if !slices.Contains(skip, c) {
+				if c == "labels" {
+					cols = append(cols, `replace(replace(replace(t.labels, '[', ''), ']', ''), '"', '') AS labels`)
+					continue
+				}
 				cols = append(cols, "t."+c)
 			}
 		}

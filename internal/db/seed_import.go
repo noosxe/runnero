@@ -1,9 +1,9 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -13,6 +13,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/noosxe/runnero/internal/labels"
 	"github.com/noosxe/runnero/internal/limits"
 )
 
@@ -22,8 +23,10 @@ const (
 	seedDefaultMaxConc      = 5
 	seedDefaultLifetime     = 7200
 	seedDefaultPollInterval = 30
-	seedDefaultRenovate     = "renovate/renovate:latest"
 )
+
+// DefaultRenovateImage is the image of a Renovate configuration that names none.
+const DefaultRenovateImage = "renovate/renovate:latest"
 
 // ImportReport names what an import does beyond writing what the file says.
 type ImportReport struct {
@@ -42,8 +45,10 @@ type ImportReport struct {
 	// auth method needs.
 	MissingCredentials []string
 	// ChangedPools lists the existing pools whose runners would now start
-	// differently. Runners already started are not replaced.
+	// differently. The supervisor replaces their idle runners.
 	ChangedPools []string
+	// Plan is everything the import writes.
+	Plan ImportPlan
 }
 
 // destination is what a profile's credential is used against: a provider and
@@ -96,12 +101,9 @@ func profileDestinations(ctx context.Context, q *Queries) (map[int64]map[destina
 // reachesNewDestination reports whether a credential with the auth method,
 // used against before, would be sent somewhere else in after. A GitHub profile
 // no pool uses is meant for github.com. For another one nothing says where its
-// token belongs, as when a pool is first attached to it in the web UI.
+// token belongs, so any server it gains is new.
 func reachesNewDestination(method string, before, after map[destination]bool) bool {
-	if len(before) == 0 {
-		if method != "pat" && method != "github_app" {
-			return false
-		}
+	if len(before) == 0 && (method == "pat" || method == "github_app") {
 		before = map[destination]bool{{"github", "https://github.com"}: true}
 	}
 	for d := range after {
@@ -112,15 +114,28 @@ func reachesNewDestination(method string, before, after map[destination]bool) bo
 	return false
 }
 
+// servers returns the destinations in a stable order.
+func servers(set map[destination]bool) []Server {
+	var out []Server
+	for d := range set {
+		out = append(out, Server{Provider: d.provider, URL: d.origin})
+	}
+	slices.SortFunc(out, func(a, b Server) int {
+		return cmp.Or(cmp.Compare(a.Provider, b.Provider), cmp.Compare(a.URL, b.URL))
+	})
+	return out
+}
+
 // seedImport is one import inside its transaction.
 type seedImport struct {
 	q         *Queries
 	encryptor *Encryptor
 	cfg       *SeedConfig
 	report    ImportReport
-	// suppliedKey and suppliedToken hold the profiles the file or the
-	// environment gave that credential for.
-	suppliedKey, suppliedToken map[int64]bool
+	// supplied holds what the file or the environment gave for each profile,
+	// and moved the profiles that now use a credential somewhere else.
+	supplied map[string]credentials
+	moved    map[string]bool
 }
 
 // ImportSeedConfig imports cfg into the database in one transaction: on any
@@ -145,14 +160,38 @@ func (d *DB) ImportSeedConfig(ctx context.Context, cfg *SeedConfig, mode ImportM
 	defer func() { _ = tx.Rollback() }()
 
 	im := &seedImport{
-		q:             d.WithTx(tx),
-		encryptor:     d.encryptor,
-		cfg:           cfg,
-		suppliedKey:   make(map[int64]bool),
-		suppliedToken: make(map[int64]bool),
+		q:         d.WithTx(tx),
+		encryptor: d.encryptor,
+		cfg:       cfg,
+		supplied:  make(map[string]credentials),
+		moved:     make(map[string]bool),
 	}
-	if err := im.run(ctx, mode); err != nil {
+	before, err := takeSnapshot(ctx, tx)
+	if err != nil {
 		return ImportReport{}, err
+	}
+	destinationsBefore, err := profileDestinations(ctx, im.q)
+	if err != nil {
+		return ImportReport{}, err
+	}
+	definitionsBefore, err := poolDefinitions(ctx, im.q)
+	if err != nil {
+		return ImportReport{}, err
+	}
+	if err := im.run(ctx, mode, destinationsBefore); err != nil {
+		return ImportReport{}, err
+	}
+	if err := im.plan(ctx, tx, before, destinationsBefore); err != nil {
+		return ImportReport{}, err
+	}
+	definitionsAfter, err := poolDefinitions(ctx, im.q)
+	if err != nil {
+		return ImportReport{}, err
+	}
+	for _, name := range slices.Sorted(maps.Keys(definitionsAfter)) {
+		if old, existed := definitionsBefore[name]; existed && old != definitionsAfter[name] {
+			im.report.ChangedPools = append(im.report.ChangedPools, name)
+		}
 	}
 	// A file with nothing in it is no seed: the first boot still waits for one.
 	if !cfg.Empty() {
@@ -171,14 +210,87 @@ func (d *DB) ImportSeedConfig(ctx context.Context, cfg *SeedConfig, mode ImportM
 	return im.report, nil
 }
 
-func (im *seedImport) run(ctx context.Context, mode ImportMode) error {
-	profilesBefore, err := im.q.ListAuthProfiles(ctx)
+// plan records what the import wrote.
+func (im *seedImport) plan(ctx context.Context, tx *sql.Tx, before snapshot, destinationsBefore map[int64]map[destination]bool) error {
+	after, err := takeSnapshot(ctx, tx)
+	if err != nil {
+		return err
+	}
+	destinationsAfter, err := profileDestinations(ctx, im.q)
+	if err != nil {
+		return err
+	}
+	plan := &im.report.Plan
+
+	for _, entry := range entries(before.pools, after.pools) {
+		if !entry.Created() && !entry.Deleted() && len(entry.Changes()) == 0 {
+			continue
+		}
+		plan.Pools = append(plan.Pools, entry)
+	}
+
+	ids := make(map[string]int64)
+	profiles, err := im.q.ListAuthProfiles(ctx)
 	if err != nil {
 		return fmt.Errorf("listing auth profiles: %w", err)
 	}
-	destinationsBefore, err := profileDestinations(ctx, im.q)
+	for _, p := range profiles {
+		ids[p.Name] = p.ID
+	}
+	for _, entry := range entries(before.profiles, after.profiles) {
+		profile := ProfilePlan{
+			Entry:       entry,
+			Credentials: credentialChanges(before.secrets[entry.Name], after.secrets[entry.Name]),
+			KeySource:   im.supplied[entry.Name].keySource,
+			TokenSource: im.supplied[entry.Name].tokenSource,
+			Moved:       im.moved[entry.Name],
+		}
+		// A new profile has no destinations before, and a deleted one none after.
+		if id, ok := ids[entry.Name]; ok {
+			if !entry.Created() {
+				profile.FormerServers = servers(destinationsBefore[id])
+			}
+			profile.Servers = servers(destinationsAfter[id])
+		}
+		_, listed := im.cfg.AuthProfiles[entry.Name]
+		if listed || entry.Deleted() || profile.Moved || len(entry.Changes()) > 0 {
+			plan.Profiles = append(plan.Profiles, profile)
+		}
+	}
+
+	for _, setting := range after.settings {
+		if old := lookup(before.settings, setting.Name); old != setting.Value {
+			plan.Settings = append(plan.Settings, Change{Name: setting.Name, Old: old, New: setting.Value})
+		}
+	}
+	return nil
+}
+
+// poolDefinitions returns, by pool, what its runners are started with.
+func poolDefinitions(ctx context.Context, q *Queries) (map[string]string, error) {
+	pools, err := q.ListRunnerPools(ctx)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("listing pools: %w", err)
+	}
+	found := make(map[string]string, len(pools))
+	for _, p := range pools {
+		targets, err := q.ListPoolTargetsByPoolId(ctx, p.ID)
+		if err != nil {
+			return nil, fmt.Errorf("listing targets of pool %q: %w", p.Name, err)
+		}
+		urls := make([]string, len(targets))
+		for i, t := range targets {
+			urls[i] = t.TargetUrl
+		}
+		found[p.Name] = p.Definition(urls)
+	}
+	return found, nil
+}
+
+func (im *seedImport) run(ctx context.Context, mode ImportMode, destinationsBefore map[int64]map[destination]bool) error {
+	profilesBefore, err := im.q.ListAuthProfiles(ctx)
+	if err != nil {
+		return fmt.Errorf("listing auth profiles: %w", err)
 	}
 
 	if err := im.globals(ctx); err != nil {
@@ -272,7 +384,7 @@ func (im *seedImport) deleteUnlistedPools(ctx context.Context) error {
 }
 
 func (im *seedImport) profile(ctx context.Context, name string, seed SeedAuthProfile) error {
-	privateKey, token, err := resolveCredentials(seed)
+	supplied, err := resolveCredentials(seed)
 	if err != nil {
 		return fmt.Errorf("auth_profile %q: resolving credentials: %w", name, err)
 	}
@@ -323,17 +435,17 @@ func (im *seedImport) profile(ctx context.Context, name string, seed SeedAuthPro
 		*column = encrypted
 		return nil
 	}
-	if err := store(&next.PrivateKeyEncrypted, privateKey); err != nil {
+	if err := store(&next.PrivateKeyEncrypted, supplied.privateKey); err != nil {
 		return err
 	}
-	if err := store(&next.TokenEncrypted, token); err != nil {
+	if err := store(&next.TokenEncrypted, supplied.token); err != nil {
 		return err
 	}
 
-	id := existing.ID
+	im.supplied[name] = supplied
 	switch {
 	case isNew:
-		created, err := im.q.CreateAuthProfile(ctx, CreateAuthProfileParams{
+		_, err := im.q.CreateAuthProfile(ctx, CreateAuthProfileParams{
 			Name:                name,
 			AuthMethod:          next.AuthMethod,
 			AppID:               next.AppID,
@@ -343,15 +455,12 @@ func (im *seedImport) profile(ctx context.Context, name string, seed SeedAuthPro
 		if err != nil {
 			return fmt.Errorf("creating auth profile %q: %w", name, err)
 		}
-		id = created.ID
 	case next.AuthMethod != existing.AuthMethod || next.AppID != existing.AppID ||
 		next.PrivateKeyEncrypted != existing.PrivateKeyEncrypted || next.TokenEncrypted != existing.TokenEncrypted:
 		if _, err := im.q.UpdateAuthProfile(ctx, next); err != nil {
 			return fmt.Errorf("updating auth profile %q: %w", name, err)
 		}
 	}
-	im.suppliedKey[id] = privateKey != ""
-	im.suppliedToken[id] = token != ""
 	return nil
 }
 
@@ -367,14 +476,16 @@ func (im *seedImport) dropMovedCredentials(ctx context.Context, before AuthProfi
 		return nil
 	}
 
+	im.moved[current.Name] = true
+	supplied := im.supplied[current.Name]
 	dropped := false
-	if current.PrivateKeyEncrypted.String != "" && !im.suppliedKey[current.ID] {
+	if current.PrivateKeyEncrypted.String != "" && supplied.privateKey == "" {
 		current.PrivateKeyEncrypted, dropped = sql.NullString{}, true
 	}
-	if current.TokenEncrypted.String != "" && !im.suppliedToken[current.ID] {
+	if current.TokenEncrypted.String != "" && supplied.token == "" {
 		current.TokenEncrypted, dropped = sql.NullString{}, true
 	}
-	if im.suppliedKey[current.ID] || im.suppliedToken[current.ID] {
+	if supplied.privateKey != "" || supplied.token != "" {
 		im.report.RedirectedCredentials = append(im.report.RedirectedCredentials, current.Name)
 	}
 	if !dropped {
@@ -517,19 +628,9 @@ func (im *seedImport) pool(ctx context.Context, seed SeedPool) error {
 	if seed.PidsLimit != nil {
 		next.PidsLimit = sql.NullInt64{Int64: *seed.PidsLimit, Valid: true}
 	}
-	if seed.Labels != nil {
-		// Labels that are already stored keep their exact encoding.
-		var current []string
-		if json.Unmarshal([]byte(next.Labels), &current) != nil {
-			current = []string{next.Labels}
-		}
-		if !slices.Equal(current, seed.Labels) {
-			encoded, err := json.Marshal(seed.Labels)
-			if err != nil {
-				return fmt.Errorf("pool %q: serializing labels: %w", seed.Name, err)
-			}
-			next.Labels = string(encoded)
-		}
+	// Labels that are already stored keep their exact encoding.
+	if wanted := labels.Split(seed.Labels...); wanted != nil && !slices.Equal(labels.Parse(next.Labels), wanted) {
+		next.Labels = labels.Join(wanted)
 	}
 	if seed.AuthProfile != nil {
 		profile, err := im.q.GetAuthProfileByName(ctx, *seed.AuthProfile)
@@ -575,21 +676,10 @@ func (im *seedImport) pool(ctx context.Context, seed SeedPool) error {
 		}
 	}
 
-	targetsChanged, err := im.targets(ctx, next.ID, seed)
-	if err != nil {
+	if err := im.targets(ctx, next.ID, seed); err != nil {
 		return err
 	}
-	if !isNew && (targetsChanged || runnerDefinition(next) != runnerDefinition(before)) {
-		im.report.ChangedPools = append(im.report.ChangedPools, seed.Name)
-	}
 	return im.renovate(ctx, next.ID, seed)
-}
-
-// runnerDefinition keeps the settings a runner is started with (docs/22 §5.2).
-func runnerDefinition(p UpdateRunnerPoolParams) UpdateRunnerPoolParams {
-	p.MinIdleRunners, p.MaxConcurrency, p.MaxRunnerLifetimeSeconds = 0, 0, 0
-	p.PollFallback, p.PollIntervalSeconds = false, 0
-	return p
 }
 
 // checkPool rejects values an import would set that no pool can run with.
@@ -634,11 +724,11 @@ func checkPool(before, next UpdateRunnerPoolParams, isNew bool) error {
 	return nil
 }
 
-// targets writes the pool's targets and reports whether the set changed.
-func (im *seedImport) targets(ctx context.Context, poolID int64, seed SeedPool) (changed bool, err error) {
+// targets writes the pool's targets.
+func (im *seedImport) targets(ctx context.Context, poolID int64, seed SeedPool) error {
 	current, err := im.q.ListPoolTargetsByPoolId(ctx, poolID)
 	if err != nil {
-		return false, fmt.Errorf("listing targets of pool %q: %w", seed.Name, err)
+		return fmt.Errorf("listing targets of pool %q: %w", seed.Name, err)
 	}
 	have := make(map[string]bool, len(current))
 	for _, t := range current {
@@ -649,7 +739,7 @@ func (im *seedImport) targets(ctx context.Context, poolID int64, seed SeedPool) 
 	if wanted == nil {
 		// An older file names the first target only: keep the others.
 		if seed.RepositoryURL == nil || *seed.RepositoryURL == "" {
-			return false, nil
+			return nil
 		}
 		wanted = []string{*seed.RepositoryURL}
 		for _, t := range current {
@@ -664,9 +754,8 @@ func (im *seedImport) targets(ctx context.Context, poolID int64, seed SeedPool) 
 		for _, t := range current {
 			if !slices.Contains(wanted, t.TargetUrl) {
 				if err := im.q.DeletePoolTarget(ctx, DeletePoolTargetParams{PoolID: poolID, TargetUrl: t.TargetUrl}); err != nil {
-					return false, fmt.Errorf("removing a target of pool %q: %w", seed.Name, err)
+					return fmt.Errorf("removing a target of pool %q: %w", seed.Name, err)
 				}
-				changed = true
 			}
 		}
 	}
@@ -676,11 +765,10 @@ func (im *seedImport) targets(ctx context.Context, poolID int64, seed SeedPool) 
 		}
 		have[target] = true
 		if _, err := im.q.AddPoolTarget(ctx, AddPoolTargetParams{PoolID: poolID, TargetUrl: target}); err != nil {
-			return false, fmt.Errorf("adding pool target for pool %q: %w", seed.Name, err)
+			return fmt.Errorf("adding pool target for pool %q: %w", seed.Name, err)
 		}
-		changed = true
 	}
-	return changed, nil
+	return nil
 }
 
 func (im *seedImport) renovate(ctx context.Context, poolID int64, seed SeedPool) error {
@@ -693,7 +781,7 @@ func (im *seedImport) renovate(ctx context.Context, poolID int64, seed SeedPool)
 		return fmt.Errorf("checking renovate config for pool %q: %w", seed.Name, err)
 	}
 	if isNew {
-		existing = RenovateConfig{Image: seedDefaultRenovate}
+		existing = RenovateConfig{Image: DefaultRenovateImage}
 	}
 
 	next := UpdateRenovateConfigParams{
@@ -706,7 +794,7 @@ func (im *seedImport) renovate(ctx context.Context, poolID int64, seed SeedPool)
 	overlayText(&next.CronSchedule, seed.Renovate.CronSchedule)
 	overlay(&next.Image, seed.Renovate.Image)
 	if next.Image == "" && existing.Image != "" {
-		next.Image = seedDefaultRenovate
+		next.Image = DefaultRenovateImage
 	}
 
 	switch {

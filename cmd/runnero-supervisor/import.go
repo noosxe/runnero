@@ -2,12 +2,11 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"reflect"
-	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -44,8 +43,10 @@ file leaves out keeps its value; a 0 or false in the file is stored as written.
 An unknown key fails the import. Overwrite mode (the default) also deletes the
 pools and auth profiles that a section of the file does not list, and refuses
 the settings file and a file that declares neither pools nor auth profiles.
-Both modes say what they will delete or drop, and require confirmation unless
---yes is supplied.
+Before asking for confirmation, both modes show everything they will write,
+delete or drop, and which images and pools get a credential or access to the
+host. --yes skips the question and means the file was checked: the same plan
+goes to stderr, and the import goes ahead.
 
 A stored credential is dropped when its profile's auth method changes, or its
 pools reach another provider or server. A YAML export holds no secrets and no
@@ -85,38 +86,31 @@ history, so it is not a backup: use the backup command for that.`,
 				return fmt.Errorf("deriving database encryption key: %w", err)
 			}
 
-			database, err := db.Open(db.Options{
-				Path:          cfg.DBPath,
-				EncryptionKey: derivedKeys.DBEncryptionKey,
-			})
-			if err != nil {
-				return fmt.Errorf("opening database: %w", err)
-			}
-			defer func() { _ = database.Close() }()
+			options := db.Options{Path: cfg.DBPath, EncryptionKey: derivedKeys.DBEncryptionKey}
 
 			var approve func(db.ImportReport) error
 			if yes {
-				// No prompt to carry the warning; stderr keeps stdout as scripts expect it.
+				// --yes says the file was checked: the plan is only reported,
+				// on stderr so that stdout stays as scripts expect it.
 				approve = func(report db.ImportReport) error {
-					if notes := importNotes(report, parsedMode); notes != "" {
-						_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "WARNING:\n%s", notes)
-					}
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "WARNING:\n%s", importNotes(report, parsedMode))
 					return nil
 				}
 			} else {
-				// A rolled back run of the import finds what to say, and
-				// refuses a bad file, before the question is asked.
-				var planned db.ImportReport
-				if _, err := database.ImportSeedConfig(cmd.Context(), seedCfg, parsedMode, func(report db.ImportReport) error {
-					planned = report
-					return errPlanned
-				}); !errors.Is(err, errPlanned) {
-					return fmt.Errorf("importing seed config: %w", err)
+				planned, pending, err := planImport(cmd.Context(), options, seedCfg, parsedMode)
+				if err != nil {
+					return err
 				}
 
-				action := fmt.Sprintf("merge %s into the existing database configuration", configPath)
+				action := fmt.Sprintf("merge %s into the existing database configuration", quoteName(configPath))
 				if parsedMode == db.ImportModeOverwrite {
-					action = "overwrite the pool configuration with that in " + configPath
+					action = "overwrite the pool configuration with that in " + quoteName(configPath)
+				}
+				switch pending {
+				case db.PendingCreate:
+					action += fmt.Sprintf(".\nThere is no database at %s yet: it will be created", quoteName(cfg.DBPath))
+				case db.PendingMigration:
+					action += fmt.Sprintf(".\nThe database at %s has an older schema: it will be migrated first", quoteName(cfg.DBPath))
 				}
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "WARNING: This will %s.\n%sAre you sure? [y/N]: ", action, importNotes(planned, parsedMode))
 				reader := bufio.NewReader(cmd.InOrStdin())
@@ -135,6 +129,12 @@ history, so it is not a backup: use the backup command for that.`,
 					return nil
 				}
 			}
+
+			database, err := db.Open(options)
+			if err != nil {
+				return fmt.Errorf("opening database: %w", err)
+			}
+			defer func() { _ = database.Close() }()
 
 			if _, err := database.ImportSeedConfig(cmd.Context(), seedCfg, parsedMode, approve); err != nil {
 				return fmt.Errorf("importing seed config: %w", err)
@@ -158,36 +158,24 @@ history, so it is not a backup: use the backup command for that.`,
 	return cmd
 }
 
-// importNotes lists, a line each, what an import does beyond writing what the
-// file says. Overwrite mode always has something to say.
-func importNotes(report db.ImportReport, mode db.ImportMode) string {
-	var b strings.Builder
-	line := func(format string, names []string) {
-		if len(names) > 0 {
-			_, _ = fmt.Fprintf(&b, format+"\n", strings.Join(names, ", "))
-		}
+// planImport finds what an import would do, and refuses a bad file, without
+// creating, migrating or writing the database: the import runs and is rolled
+// back.
+func planImport(ctx context.Context, options db.Options, seed *db.SeedConfig, mode db.ImportMode) (db.ImportReport, db.Pending, error) {
+	preview, pending, closePreview, err := db.OpenPreview(ctx, options)
+	if err != nil {
+		return db.ImportReport{}, pending, fmt.Errorf("opening database: %w", err)
 	}
-	overwrite := mode == db.ImportModeOverwrite
-	if overwrite && len(report.DeletedPools) == 0 && len(report.DeletedProfiles) == 0 {
-		b.WriteString("No pool or auth profile will be deleted.\n")
+	defer closePreview()
+
+	var planned db.ImportReport
+	if _, err := preview.ImportSeedConfig(ctx, seed, mode, func(report db.ImportReport) error {
+		planned = report
+		return errPlanned
+	}); !errors.Is(err, errPlanned) {
+		return db.ImportReport{}, pending, fmt.Errorf("importing seed config: %w", err)
 	}
-	line("Pools to delete, with their job, Renovate run and name history: %s", report.DeletedPools)
-	line("Auth profiles to delete, with their credentials: %s", report.DeletedProfiles)
-	for _, pool := range slices.Sorted(maps.Keys(report.KeptTargets)) {
-		line("Pool "+strings.ReplaceAll(pool, "%", "%%")+" keeps targets the file does not list: %s (list every target in target_urls to remove any)",
-			report.KeptTargets[pool])
-	}
-	line("Stored credentials to drop, as their profile now reaches another provider or server, "+
-		"or uses another auth method: %s", report.DroppedCredentials)
-	line("Credentials from the file or environment now go to another provider or server, "+
-		"or use another auth method: %s", report.RedirectedCredentials)
-	line("Auth profiles left without a credential: %s (add it in the web UI, or import with it "+
-		"supplied, such as in SUPERVISOR_<NAME>_TOKEN)", report.MissingCredentials)
-	line("Runners already started keep the old definition until each has run a job, in pools: %s", report.ChangedPools)
-	if overwrite {
-		b.WriteString(exportIsNoBackup + "\n")
-	}
-	return b.String()
+	return planned, pending, nil
 }
 
 // isSettingsFile reports whether path names the settings file the daemon is

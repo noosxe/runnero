@@ -68,8 +68,8 @@ pools:
 		[]string{"value=0"})
 }
 
-// TestImportReportsChangedPools: runners already started are not replaced, so
-// the import says which pools now start them differently.
+// TestImportReportsChangedPools: the import says which pools now start their
+// runners differently, as the supervisor replaces their idle ones.
 func TestImportReportsChangedPools(t *testing.T) {
 	database := newSeedTestDB(t, roundTripFixture)
 	report := importSeed(t, database, parseSeed(t, `
@@ -79,7 +79,7 @@ pools:
   - {name: legacy, target_urls: ["https://github.com/example-org/moved"]}
   - {name: added, provider: github, repository_url: "https://github.com/o/r", auth_profile: app, labels: [l], runner_image: i}
 `), ImportModeOverwrite)
-	if want := []string{"zeros", "legacy"}; !slices.Equal(report.ChangedPools, want) {
+	if want := []string{"legacy", "zeros"}; !slices.Equal(report.ChangedPools, want) {
 		t.Errorf("ChangedPools = %v, want %v", report.ChangedPools, want)
 	}
 }
@@ -312,7 +312,11 @@ pools:
 		{name: "unused github profile gets a pool elsewhere", content: `pools: [{name: more, provider: gitea, repository_url: "https://elsewhere.example.com/o/x", auth_profile: spare, ` + added + `]`,
 			profile: "spare", wantDropped: true},
 		{name: "unused gitea profile gets its first pool", content: `pools: [{name: more, provider: gitea, repository_url: "https://gitea.example.com/o/x", auth_profile: spare-gt, ` + added + `]`,
-			profile: "spare-gt", wantToken: "fake-spare-gt"},
+			profile: "spare-gt", wantDropped: true},
+		{name: "unused gitea profile gets its first pool and a token", content: "auth_profiles: {spare-gt: {token: fake-new}}\n" + `pools: [{name: more, provider: gitea, repository_url: "https://gitea.example.com/o/x", auth_profile: spare-gt, ` + added + `]`,
+			profile: "spare-gt", wantToken: "fake-new", wantRedirected: true},
+		// Removing the pools first does not make the token follow a second import.
+		{name: "unused github profile keeps its token without pools", content: `auth_profiles: {spare: {}}`, profile: "spare", wantToken: "fake-spare"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -341,6 +345,20 @@ pools:
 			}
 		})
 	}
+
+	t.Run("pools removed, then added on another server", func(t *testing.T) {
+		database := newSeedTestDB(t)
+		importSeed(t, database, parseSeed(t, initial), ImportModeOverwrite)
+		importSeed(t, database, parseSeed(t, `pools: []`), ImportModeOverwrite)
+		report := importSeed(t, database, parseSeed(t, `pools: [{name: tea, provider: gitea, repository_url: "https://elsewhere.example.com/o/r", auth_profile: gt, labels: [l], runner_image: i}]`), ImportModeMerge)
+		profile, err := database.GetDecryptedAuthProfileByName(context.Background(), "gt")
+		if err != nil {
+			t.Fatalf("reading profile: %v", err)
+		}
+		if profile.Token != "" || !slices.Contains(report.DroppedCredentials, "gt") {
+			t.Errorf("token = %q, DroppedCredentials = %v; want it dropped", profile.Token, report.DroppedCredentials)
+		}
+	})
 
 	t.Run("private key on another server", func(t *testing.T) {
 		database := newSeedTestDB(t)
