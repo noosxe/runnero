@@ -166,6 +166,9 @@ func (d *DB) ImportSeedConfig(ctx context.Context, cfg *SeedConfig, mode ImportM
 		supplied:  make(map[string]credentials),
 		moved:     make(map[string]bool),
 	}
+	if err := im.checkStoredReferences(ctx); err != nil {
+		return ImportReport{}, err
+	}
 	before, err := takeSnapshot(ctx, tx)
 	if err != nil {
 		return ImportReport{}, err
@@ -208,6 +211,25 @@ func (d *DB) ImportSeedConfig(ctx context.Context, cfg *SeedConfig, mode ImportM
 		return ImportReport{}, fmt.Errorf("committing import transaction: %w", err)
 	}
 	return im.report, nil
+}
+
+// checkStoredReferences is checkReferences with the profiles of the database,
+// which the file alone does not show.
+func (im *seedImport) checkStoredReferences(ctx context.Context) error {
+	stored, err := im.q.ListAuthProfiles(ctx)
+	if err != nil {
+		return fmt.Errorf("listing auth profiles: %w", err)
+	}
+	profiles := slices.Collect(maps.Keys(im.cfg.AuthProfiles))
+	for _, p := range stored {
+		profiles = append(profiles, p.Name)
+	}
+	for _, name := range slices.Sorted(maps.Keys(im.cfg.AuthProfiles)) {
+		if err := checkReferences(name, im.cfg.AuthProfiles[name], profiles); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // plan records what the import wrote.

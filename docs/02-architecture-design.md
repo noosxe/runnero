@@ -263,12 +263,12 @@ auth_profiles:
     auth_method: github_app
     app_id: 123456
     private_key_path: "/run/secrets/gh_app_key.pem"
-  my_gitea_token:
+  my_gitea:
     auth_method: gitea_token
-    gitea_token_env_var: "SUPERVISOR_GITEA_TOKEN"
-  my_forgejo_token:
+    gitea_token_env_var: "SUPERVISOR_MY_GITEA_TOKEN"
+  my_forgejo:
     auth_method: forgejo_token
-    forgejo_token_env_var: "SUPERVISOR_FORGEJO_TOKEN"
+    forgejo_token_env_var: "SUPERVISOR_MY_FORGEJO_TOKEN"
 
 pools:
   - name: "frontend-repo-runners"
@@ -298,7 +298,7 @@ pools:
   - name: "gitea-project-runners"
     provider: gitea
     target_urls: ["https://gitea.example.com/my-org/gitea-project"]
-    auth_profile: "my_gitea_token"
+    auth_profile: "my_gitea"
     min_idle_runners: 1
     max_concurrency: 3
     labels: ["backend"]
@@ -311,7 +311,7 @@ pools:
   - name: "forgejo-project-runners"
     provider: forgejo
     target_urls: ["https://code.forgejo.org/my-org/forgejo-project"]
-    auth_profile: "my_forgejo_token"
+    auth_profile: "my_forgejo"
     min_idle_runners: 1
     max_concurrency: 3
     labels: ["backend", "forgejo"]
@@ -402,9 +402,9 @@ Files written by `export` up to v1.0.0-rc.2 name only the pool's first target, a
 
 #### Credentials
 
-An export holds no secrets. A file supplies them as an inline `token:` or `private_key:`, a `private_key_path` pointing at a real key file, or an environment variable it names; an export names `SUPERVISOR_<NAME>_TOKEN`. A supplied credential replaces the stored one.
+An export holds no secrets. A file supplies them as an inline `token:` or `private_key:`, a `private_key_path` pointing at a real key file, or an environment variable it names; an export names `SUPERVISOR_<NAME>_TOKEN`, except for profiles whose names would share that variable, such as `ci` and `CI`. A supplied credential replaces the stored one.
 
-A file cannot name the supervisor's own secrets, which would send them to the server it names: of the `SUPERVISOR_` variables, a profile may only use its own `SUPERVISOR_<NAME>_TOKEN`, and a `private_key_path` must hold a PEM private key. This applies to the first boot too, which logs the variables and key files it used. Other variables of the supervisor's environment can be named; the plan shows each with the server it is sent to. Otherwise the stored one stays, **unless it would now be sent somewhere else**:
+A file cannot name the supervisor's own settings and secrets, which would send them to the server it names: of the `SUPERVISOR_` variables, only a `SUPERVISOR_<X>_TOKEN` one can supply a token, and not the `SUPERVISOR_<NAME>_TOKEN` of another profile in the file or the database. A `private_key_path` must hold a PEM private key. This applies to the first boot too, which logs the variables and key files it used. Other variables of the supervisor's environment can be named; the plan shows each with the server it is sent to. Otherwise the stored one stays, **unless it would now be sent somewhere else**:
 
 - the profile's `auth_method` changes; or
 - after the import, the profile's pools reach a combination of provider and server (scheme and host of a target URL) that they did not reach before. Every auth method is judged this way, because a Renovate run is given the credential with the target as its endpoint. A GitHub profile that no pool used is taken to belong to `https://github.com`. Nothing says where the token of an unused Gitea or Forgejo profile belongs, so any server it gains through an import is new: supply the token again with the file, or add it in the web UI afterwards.
