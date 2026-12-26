@@ -121,12 +121,17 @@ func (r *Reconciler) Audit(ctx context.Context) (AuditReport, error) {
 			if s.Definition == "" {
 				s.Definition = existing.Definition
 			}
+			if s.Scope == "" {
+				s.Scope = existing.Scope
+			}
 			if !s.OnDemand && existing.OnDemand {
 				s.OnDemand = existing.OnDemand
 			}
 			// Supervisor-only state the host listing never reports.
 			s.RecyclePendingSince = existing.RecyclePendingSince
 			s.DeregisterFailedAt = existing.DeregisterFailedAt
+			s.Outdated = existing.Outdated
+			s.ReplaceTriedAt = existing.ReplaceTriedAt
 		} else {
 			// Container was discovered on host but not yet in memory -> adopted
 			// docs/23 §4.4.1: the host listing cannot report busy state, so every

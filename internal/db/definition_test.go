@@ -74,3 +74,21 @@ func TestPoolDefinition(t *testing.T) {
 		}
 	}
 }
+
+// TestPoolDefinitionIsPinned: runners carry the definition of the version that
+// started them. If this value changes, every idle runner is replaced on an
+// upgrade, so definitionVersion has to change with it.
+func TestPoolDefinitionIsPinned(t *testing.T) {
+	pool := RunnerPool{
+		Provider: "github", Scope: "repo", AuthProfileID: 3, Labels: "self-hosted,linux",
+		RunnerImage: "example.com/runner:1", AllowDocker: true,
+		CpuLimit:        sql.NullString{String: "2", Valid: true},
+		MemoryLimit:     sql.NullString{String: "4g", Valid: true},
+		MemorySwapLimit: sql.NullString{String: "6g", Valid: true},
+		PidsLimit:       sql.NullInt64{Int64: 512, Valid: true},
+	}
+	targets := []string{"https://github.com/o/b", "https://github.com/o/a"}
+	if got, want := pool.Definition(targets), "1:0dac95fac0b96bba87a6edef0f04d1c5"; got != want {
+		t.Errorf("Definition = %q, want %q", got, want)
+	}
+}

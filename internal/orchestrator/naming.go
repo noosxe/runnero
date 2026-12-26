@@ -28,6 +28,10 @@ const (
 	// LabelDefinition identifies the pool definition a runner was started
 	// with, so that idle runners of an older one are replaced (docs/22 §5.2).
 	LabelDefinition = "com.runnero.definition"
+
+	// LabelScope is the scope a runner was registered in, which is where it has
+	// to be deregistered even after its pool's scope changed.
+	LabelScope = "com.runnero.scope"
 	// Task types
 	TaskTypeRunner = "runner"
 	TaskTypeJob    = "task"
