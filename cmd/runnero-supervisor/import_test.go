@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/noosxe/runnero/internal/db"
 )
@@ -498,4 +502,55 @@ func TestImportConfigBeforeSubcommand(t *testing.T) {
 		}
 		f.assertContents(t, []string{"keep-pool"}, []string{"keep-prof"})
 	})
+}
+
+// Ctrl-C or SIGTERM during the preview ends it, not the process.
+func TestImportInterruptedDuringPreview(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			f := newImportFixture(t)
+			seed := f.file(t, "next.yml", importProfiles("next-prof")+importPools("next-pool", "next-prof"))
+			t.Cleanup(func() { previewImport = planImport })
+			previewImport = func(ctx context.Context, options db.Options, cfg *db.SeedConfig, mode db.ImportMode) (db.ImportReport, db.Pending, error) {
+				// Unhandled, the signal would end the test run.
+				if err := syscall.Kill(os.Getpid(), sig); err != nil {
+					t.Fatalf("Kill: %v", err)
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(10 * time.Second):
+					t.Error("the signal did not end the preview")
+				}
+				return planImport(ctx, options, cfg, mode)
+			}
+
+			out, err := runImport(t, "y\n", "import", "--config", seed)
+			if err == nil || err.Error() != "import interrupted: nothing was changed" {
+				t.Fatalf("error = %v\n%s", err, out)
+			}
+			f.assertContents(t, []string{"keep-pool"}, []string{"keep-prof"})
+		})
+	}
+}
+
+// An import removes what a killed preview left, also with --yes, which has none.
+func TestImportRemovesPreviewLeftovers(t *testing.T) {
+	f := newImportFixture(t)
+	leftover := filepath.Join(f.dir, ".runnero-preview-killed")
+	other := filepath.Join(f.dir, ".preview-of-something-else")
+	for _, dir := range []string{leftover, other} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed := f.file(t, "next.yml", importProfiles("next-prof")+importPools("next-pool", "next-prof"))
+	if out, err := runImport(t, "", "import", "--config", seed, "--yes"); err != nil {
+		t.Fatalf("import: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(leftover); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the leftover is still there: %v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("another directory was removed: %v", err)
+	}
 }

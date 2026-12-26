@@ -1919,12 +1919,14 @@ func (c *PoolController) validateAndProvisionPool(ctx context.Context, p db.Runn
 	if err != nil {
 		code, msg := ClassifyReconcileError(err)
 		c.setPoolError(p.Name, p.ID, code, msg)
+		c.noteKeptWithoutProvider(p)
 		return fmt.Errorf("resolving provider for pool %q: %w", p.Name, err)
 	}
 
 	if err := gitProv.ValidateCredentials(ctx); err != nil {
 		code, msg := ClassifyReconcileError(err)
 		c.setPoolError(p.Name, p.ID, code, msg)
+		c.noteKeptWithoutProvider(p)
 		return fmt.Errorf("validating provider credentials for pool %q: %w", p.Name, err)
 	}
 
@@ -2339,6 +2341,7 @@ func (c *PoolController) reconcilePool(ctx context.Context, p db.RunnerPool) err
 	if err != nil {
 		code, msg := ClassifyReconcileError(err)
 		c.setPoolError(p.Name, p.ID, code, msg)
+		c.noteKeptWithoutProvider(p)
 		return fmt.Errorf("resolving provider: %w", err)
 	}
 	return c.reconcilePoolWithProvider(ctx, p, gitProv)
@@ -3562,7 +3565,12 @@ func (c *PoolController) markOutdatedRunners(ctx context.Context, p db.RunnerPoo
 		if outdated == r.Outdated {
 			continue
 		}
-		c.reconciler.update(r.ID, func(s *RunnerStatus) { s.Outdated = outdated })
+		c.reconciler.update(r.ID, func(s *RunnerStatus) {
+			s.Outdated = outdated
+			if !outdated {
+				s.KeptReason = ""
+			}
+		})
 		if outdated {
 			marked++
 		}
@@ -3578,17 +3586,22 @@ func (c *PoolController) markOutdatedRunners(ctx context.Context, p db.RunnerPoo
 // supervisor knows about its state may be older than the change that made it
 // outdated. So there is no deferral limit here. The caller holds provisionMu.
 func (c *PoolController) replaceOutdatedRunners(ctx context.Context, gitProv provider.GitProvider, p db.RunnerPool) {
-	dereg, ok := gitProv.(provider.IdleRunnerDeregistrar)
-	if !ok {
-		return
-	}
+	dereg, canShowIdle := gitProv.(provider.IdleRunnerDeregistrar)
 	now := c.now()
 	var due []RunnerStatus
 	for _, r := range c.reconciler.TrackedPoolRunners(p.ID) {
-		// A pending recycle is a UI edit's to finish. A runner whose name or
-		// target is unknown cannot be asked about.
-		if r.State == "running" && r.Outdated && !r.IsBusy && r.RecyclePendingSince.IsZero() &&
-			r.Name != "" && r.TargetURL != "" && now.Sub(r.ReplaceTriedAt) >= deregisterRetryInterval {
+		// A pending recycle is a UI edit's to finish.
+		if r.State != "running" || !r.Outdated || !r.RecyclePendingSince.IsZero() {
+			continue
+		}
+		switch {
+		case r.IsBusy:
+			c.noteKept(p, r, keptBusy)
+		case !canShowIdle:
+			c.noteKept(p, r, "its provider cannot show that a runner is idle")
+		case r.Name == "" || r.TargetURL == "":
+			c.noteKept(p, r, "its name or target is unknown")
+		case now.Sub(r.ReplaceTriedAt) >= deregisterRetryInterval:
 			due = append(due, r)
 		}
 	}
@@ -3617,10 +3630,11 @@ func (c *PoolController) replaceOutdatedRunners(ctx context.Context, gitProv pro
 		log := c.logger.With("pool", p.Name, "pool_id", p.ID, "runner", r.ID, "name", r.Name, "target", r.TargetURL)
 		switch {
 		case errors.Is(err, provider.ErrRunnerBusy):
-			log.Info("outdated runner is running a job, keeping it until the job ends")
+			c.noteKept(p, r, keptBusy)
 			c.reconciler.MarkRunnerBusy(r.ID, true)
 			c.recordJobTransition(ctx, p, r.Name, true)
 		case err != nil:
+			c.noteKept(p, r, keptReason(err))
 			log.Debug("provider did not show the outdated runner to be idle, keeping it", "err", err)
 			c.reconciler.update(r.ID, func(s *RunnerStatus) { s.ReplaceTriedAt = c.now() })
 		default:
@@ -3638,6 +3652,55 @@ func (c *PoolController) replaceOutdatedRunners(ctx context.Context, gitProv pro
 	}
 	if replaced > 0 {
 		c.logger.Info("replaced idle runners started with an older pool definition", "pool", p.Name, "pool_id", p.ID, "runners", replaced)
+	}
+}
+
+const keptBusy = "it is running a job"
+
+// keptReason says why the provider did not show a runner to be idle. It holds
+// nothing the provider sent, which could be anything.
+func keptReason(err error) string {
+	switch {
+	case errors.Is(err, provider.ErrRunnerNotRegistered):
+		return "the provider lists no runner of this name"
+	case errors.Is(err, provider.ErrDeregistrationImpossible):
+		return "the provider cannot delete its registration with this pool's credential"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "the provider did not answer in time"
+	default:
+		return "asking the provider failed"
+	}
+}
+
+// noteKept logs why an outdated runner is still there, when it is first kept
+// and again only when the reason changes.
+func (c *PoolController) noteKept(p db.RunnerPool, r RunnerStatus, reason string) {
+	changed := false
+	c.reconciler.update(r.ID, func(s *RunnerStatus) {
+		changed = s.KeptReason != reason
+		s.KeptReason = reason
+	})
+	if changed {
+		c.logger.Info("keeping a runner started with an older pool definition",
+			"pool", p.Name, "pool_id", p.ID, "runner", r.ID, "name", r.Name, "reason", reason)
+	}
+}
+
+// noteKeptWithoutProvider covers the pool's outdated runners when its provider
+// cannot be used, so that none of them is asked about.
+func (c *PoolController) noteKeptWithoutProvider(p db.RunnerPool) {
+	if c.reconciler == nil {
+		return
+	}
+	for _, r := range c.reconciler.TrackedPoolRunners(p.ID) {
+		if r.State != "running" || !r.Outdated || !r.RecyclePendingSince.IsZero() {
+			continue
+		}
+		reason := "its pool's auth profile cannot be used (see the pool's status)"
+		if r.IsBusy {
+			reason = keptBusy
+		}
+		c.noteKept(p, r, reason)
 	}
 }
 

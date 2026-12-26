@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"log/slog"
 	"time"
 
 	"github.com/noosxe/runnero/internal/db"
@@ -63,6 +64,9 @@ func (c *PoolController) PurgeQueueForPoolForTest(poolID int64) {
 // SetClockForTest replaces the clock behind deregistration holds and recycle
 // deferral limits.
 func (c *PoolController) SetClockForTest(now func() time.Time) { c.now = now }
+
+// SetLoggerForTest replaces the controller's logger.
+func (c *PoolController) SetLoggerForTest(logger *slog.Logger) { c.logger = logger }
 
 // SetDeregisterBudgetForTest shortens the per-cycle deregistration budget.
 func (c *PoolController) SetDeregisterBudgetForTest(d time.Duration) { c.deregisterBudget = d }

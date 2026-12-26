@@ -47,7 +47,7 @@ func RemovePreviewLeftovers(path string) {
 }
 
 // previewPrefix starts the name of every directory that holds a copy.
-const previewPrefix = ".preview-"
+const previewPrefix = ".runnero-preview-"
 
 // claimPreviews marks dir as holding a running preview until the returned
 // function is called. Every preview shares a lock on the directory, so whoever

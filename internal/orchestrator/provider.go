@@ -99,6 +99,9 @@ type RunnerStatus struct {
 	// ReplaceTriedAt is the last attempt at replacing an outdated runner that
 	// the provider did not allow.
 	ReplaceTriedAt time.Time `json:"replace_tried_at,omitempty"`
+	// KeptReason is the last logged reason why the outdated runner is still
+	// there.
+	KeptReason string `json:"kept_reason,omitempty"`
 }
 
 // available reports whether the runner can serve new demand.
