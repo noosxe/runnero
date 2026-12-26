@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -14,8 +14,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/noosxe/runnero/internal/labels"
 )
 
 const (
@@ -115,7 +118,7 @@ func ParseSeedConfig(data []byte) (*SeedConfig, error) {
 	dec.KnownFields(true)
 	// io.EOF: a file with nothing but comments, or nothing at all.
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("parsing YAML config: %s", unknownFieldPattern.ReplaceAllString(err.Error(), `unknown key "$1"`))
+		return nil, fmt.Errorf("parsing YAML config: %s", describeYAMLError(err))
 	}
 	// Only the first document is read, so a later one must be empty.
 	for {
@@ -136,7 +139,24 @@ func ParseSeedConfig(data []byte) (*SeedConfig, error) {
 
 // unknownFieldPattern matches the decoder's wording for an unknown key, which
 // names a Go type.
-var unknownFieldPattern = regexp.MustCompile(`field (.+) not found in type \S+`)
+var unknownFieldPattern = regexp.MustCompile(`(?s)field (.*?) not found in type db\.\w+`)
+
+// describeYAMLError rewords the decoder's error and escapes what it quotes from
+// the file.
+func describeYAMLError(err error) string {
+	message := unknownFieldPattern.ReplaceAllStringFunc(err.Error(), func(found string) string {
+		return "unknown key " + strconv.Quote(unknownFieldPattern.FindStringSubmatch(found)[1])
+	})
+	var b strings.Builder
+	for _, r := range message {
+		if r == '\n' || unicode.IsPrint(r) {
+			b.WriteRune(r)
+		} else {
+			b.WriteString(strings.Trim(strconv.QuoteRune(r), "'"))
+		}
+	}
+	return b.String()
+}
 
 // ToYAML serializes the SeedConfig to YAML bytes.
 func (s *SeedConfig) ToYAML() ([]byte, error) {
@@ -161,8 +181,14 @@ func (s *SeedConfig) Validate() error {
 		if strings.TrimSpace(name) == "" {
 			return errors.New("auth_profile name must not be empty")
 		}
+		if !printable(name) {
+			return fmt.Errorf("auth_profile %q: the name must not hold control characters", name)
+		}
 		if !slices.Contains(validAuthMethods, prof.AuthMethod) {
 			return fmt.Errorf("auth_profile %q: invalid auth_method %q (allowed: github_app, gitea_token, forgejo_token, pat)", name, prof.AuthMethod)
+		}
+		if err := checkReferences(name, prof); err != nil {
+			return err
 		}
 	}
 
@@ -170,6 +196,9 @@ func (s *SeedConfig) Validate() error {
 	for i, pool := range s.Pools {
 		if strings.TrimSpace(pool.Name) == "" {
 			return fmt.Errorf("pool[%d]: name must not be empty", i)
+		}
+		if !printable(pool.Name) {
+			return fmt.Errorf("pool %q: the name must not hold control characters", pool.Name)
 		}
 		if poolNames[pool.Name] {
 			return fmt.Errorf("duplicate pool name %q", pool.Name)
@@ -195,8 +224,36 @@ func (s *SeedConfig) Validate() error {
 				}
 			}
 		}
-		if pool.Labels != nil && len(pool.Labels) == 0 {
+		if pool.Labels != nil && len(labels.Split(pool.Labels...)) == 0 {
 			return fmt.Errorf("pool %q: labels must not be empty", pool.Name)
+		}
+	}
+	return nil
+}
+
+// printable reports whether a name can be shown as it is. A control or format
+// character in it could rewrite what the import command prints.
+func printable(name string) bool {
+	return !strings.ContainsFunc(name, func(r rune) bool { return !unicode.IsPrint(r) })
+}
+
+// TokenEnvVar is the variable export names for a profile's token, and the only
+// SUPERVISOR_ variable a seed may take that profile's token from.
+func TokenEnvVar(profile string) string {
+	return "SUPERVISOR_" + strings.ToUpper(profile) + "_TOKEN"
+}
+
+// checkReferences keeps a seed from naming the supervisor's own secrets as a
+// credential, which would then be sent to the server the seed names.
+func checkReferences(name string, prof SeedAuthProfile) error {
+	for _, ref := range []struct{ key, variable string }{
+		{"gitea_token_env_var", prof.GiteaTokenEnvVar},
+		{"forgejo_token_env_var", prof.ForgejoTokenEnvVar},
+		{"token_env_var", prof.TokenEnvVar},
+	} {
+		if strings.HasPrefix(strings.ToUpper(ref.variable), "SUPERVISOR_") && ref.variable != TokenEnvVar(name) {
+			return fmt.Errorf("auth_profile %q: %s must not name %q: of the SUPERVISOR_ variables only %q can supply the token of this profile",
+				name, ref.key, ref.variable, TokenEnvVar(name))
 		}
 	}
 	return nil
@@ -277,7 +334,7 @@ func (d *DB) ExportSanitizedConfig(ctx context.Context) (*SeedConfig, error) {
 			sanitized.PrivateKeyPath = SanitizedRedactedPlaceholder
 		}
 		if p.TokenEncrypted.Valid && p.TokenEncrypted.String != "" {
-			envVar := fmt.Sprintf("SUPERVISOR_%s_TOKEN", strings.ToUpper(p.Name))
+			envVar := TokenEnvVar(p.Name)
 			switch p.AuthMethod {
 			case "gitea_token":
 				sanitized.GiteaTokenEnvVar = envVar
@@ -298,10 +355,6 @@ func (d *DB) ExportSanitizedConfig(ctx context.Context) (*SeedConfig, error) {
 	}
 
 	for _, p := range pools {
-		var labels []string
-		if err := json.Unmarshal([]byte(p.Labels), &labels); err != nil {
-			labels = []string{p.Labels}
-		}
 		targets, err := d.ListPoolTargetsByPoolId(ctx, p.ID)
 		if err != nil {
 			return nil, fmt.Errorf("listing targets of pool %q: %w", p.Name, err)
@@ -320,7 +373,7 @@ func (d *DB) ExportSanitizedConfig(ctx context.Context) (*SeedConfig, error) {
 			AuthProfile:              &authProfile,
 			MinIdleRunners:           &p.MinIdleRunners,
 			MaxConcurrency:           &p.MaxConcurrency,
-			Labels:                   labels,
+			Labels:                   labels.Parse(p.Labels),
 			RunnerImage:              &p.RunnerImage,
 			AllowDocker:              &p.AllowDocker,
 			MaxRunnerLifetimeSeconds: &p.MaxRunnerLifetimeSeconds,
@@ -354,30 +407,44 @@ func (d *DB) ExportSanitizedConfig(ctx context.Context) (*SeedConfig, error) {
 	return cfg, nil
 }
 
+// credentials are what a seed profile supplies, and where each came from: ""
+// if it supplies none.
+type credentials struct {
+	privateKey, keySource string
+	token, tokenSource    string
+}
+
 // resolveCredentials extracts plaintext credentials from either inline values,
 // file paths, or environment variable references specified in the seed profile.
-func resolveCredentials(prof SeedAuthProfile) (privateKey, token string, err error) {
-	// Private key resolution
+func resolveCredentials(prof SeedAuthProfile) (credentials, error) {
+	var c credentials
 	if prof.PrivateKey != "" && prof.PrivateKey != SanitizedRedactedPlaceholder {
-		privateKey = prof.PrivateKey
+		c.privateKey, c.keySource = prof.PrivateKey, "the file"
 	} else if prof.PrivateKeyPath != "" && prof.PrivateKeyPath != SanitizedRedactedPlaceholder {
 		content, err := os.ReadFile(filepath.Clean(prof.PrivateKeyPath))
 		if err != nil {
-			return "", "", fmt.Errorf("reading private_key_path %q: %w", prof.PrivateKeyPath, err)
+			return credentials{}, fmt.Errorf("reading private_key_path %q: %w", prof.PrivateKeyPath, err)
 		}
-		privateKey = string(content)
+		// Anything else on disk could be one of the supervisor's secrets.
+		if block, _ := pem.Decode(content); !bytes.HasPrefix(bytes.TrimSpace(content), []byte("-----BEGIN")) ||
+			block == nil || !strings.HasSuffix(block.Type, "PRIVATE KEY") {
+			return credentials{}, fmt.Errorf("private_key_path %q does not hold a PEM private key", prof.PrivateKeyPath)
+		}
+		c.privateKey, c.keySource = string(content), fmt.Sprintf("the key file %q", prof.PrivateKeyPath)
 	}
 
-	// Token resolution
 	if prof.Token != "" && prof.Token != SanitizedRedactedPlaceholder {
-		token = prof.Token
-	} else if prof.GiteaTokenEnvVar != "" {
-		token = os.Getenv(prof.GiteaTokenEnvVar)
-	} else if prof.ForgejoTokenEnvVar != "" {
-		token = os.Getenv(prof.ForgejoTokenEnvVar)
-	} else if prof.TokenEnvVar != "" {
-		token = os.Getenv(prof.TokenEnvVar)
+		c.token, c.tokenSource = prof.Token, "the file"
+		return c, nil
 	}
-
-	return privateKey, token, nil
+	for _, variable := range []string{prof.GiteaTokenEnvVar, prof.ForgejoTokenEnvVar, prof.TokenEnvVar} {
+		if variable == "" {
+			continue
+		}
+		if c.token = os.Getenv(variable); c.token != "" {
+			c.tokenSource = fmt.Sprintf("the environment variable %q", variable)
+		}
+		break
+	}
+	return c, nil
 }

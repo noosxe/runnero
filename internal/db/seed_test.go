@@ -336,7 +336,7 @@ pools:
 func TestPrivateKeyFileResolution(t *testing.T) {
 	dir := t.TempDir()
 	keyFile := filepath.Join(dir, "key.pem")
-	keyContent := "-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----"
+	keyContent := "-----BEGIN RSA PRIVATE KEY-----\nZmFrZSBrZXk=\n-----END RSA PRIVATE KEY-----"
 	if err := os.WriteFile(keyFile, []byte(keyContent), 0o600); err != nil {
 		t.Fatalf("writing key file: %v", err)
 	}
@@ -346,11 +346,27 @@ func TestPrivateKeyFileResolution(t *testing.T) {
 		PrivateKeyPath: keyFile,
 	}
 
-	privKey, _, err := resolveCredentials(prof)
+	resolved, err := resolveCredentials(prof)
 	if err != nil {
 		t.Fatalf("resolveCredentials failed: %v", err)
 	}
-	if privKey != keyContent {
-		t.Fatalf("resolved key mismatch: got %q, want %q", privKey, keyContent)
+	if resolved.privateKey != keyContent {
+		t.Fatalf("resolved key mismatch: got %q, want %q", resolved.privateKey, keyContent)
+	}
+
+	// Any other file, which could be one of the supervisor's secrets, is
+	// refused, and its content is not repeated.
+	for _, content := range []string{
+		"fake-master-secret",
+		"-----BEGIN fake-master-secret",
+		"-----BEGIN CERTIFICATE-----\nZmFrZSBrZXk=\n-----END CERTIFICATE-----",
+		"fake-master-secret\n" + keyContent,
+	} {
+		if err := os.WriteFile(keyFile, []byte(content), 0o600); err != nil {
+			t.Fatalf("writing key file: %v", err)
+		}
+		if _, err := resolveCredentials(prof); err == nil || strings.Contains(err.Error(), "fake-master-secret") {
+			t.Errorf("a file that is no private key (%q): %v", content, err)
+		}
 	}
 }
