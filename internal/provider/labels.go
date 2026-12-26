@@ -1,8 +1,9 @@
 package provider
 
 import (
-	"encoding/json"
 	"strings"
+
+	"github.com/noosxe/runnero/internal/labels"
 )
 
 // LabelsMatch checks whether a runner pool configured with poolLabelsRaw provides
@@ -35,27 +36,11 @@ func LabelsMatch(poolLabelsRaw string, requiredLabels []string) bool {
 	return true
 }
 
-// ParsePoolLabels parses the pool's stored label contract: a JSON array when
-// valid, otherwise a comma-separated list. Empty input falls back to the
-// default runner labels.
+// ParsePoolLabels parses the pool's stored labels (labels.Parse). A pool that
+// stores none has the default runner labels.
 func ParsePoolLabels(raw string) []string {
-	if raw == "" {
-		return []string{"self-hosted", "linux"}
+	if parsed := labels.Parse(raw); len(parsed) > 0 {
+		return parsed
 	}
-	var arr []string
-	if err := json.Unmarshal([]byte(raw), &arr); err == nil && len(arr) > 0 {
-		return arr
-	}
-	parts := strings.Split(raw, ",")
-	res := make([]string, 0, len(parts))
-	for _, p := range parts {
-		trimmed := strings.TrimSpace(p)
-		if trimmed != "" {
-			res = append(res, trimmed)
-		}
-	}
-	if len(res) == 0 {
-		return []string{"self-hosted", "linux"}
-	}
-	return res
+	return []string{"self-hosted", "linux"}
 }

@@ -118,6 +118,9 @@ func (r *Reconciler) Audit(ctx context.Context) (AuditReport, error) {
 			if s.BusySince.IsZero() && !existing.BusySince.IsZero() {
 				s.BusySince = existing.BusySince
 			}
+			if s.Definition == "" {
+				s.Definition = existing.Definition
+			}
 			if !s.OnDemand && existing.OnDemand {
 				s.OnDemand = existing.OnDemand
 			}

@@ -45,6 +45,8 @@ type RunnerConfig struct {
 	PoolID       int64  `json:"pool_id,omitempty"`
 	DockerHostID string `json:"docker_host_id,omitempty"` // Groundwork for multi-host Docker (OQ #22)
 	Network      string `json:"network,omitempty"`        // Managed bridge network name (defaults to DefaultNetworkName)
+	// Definition identifies what the runner is started with (db.RunnerPool.Definition).
+	Definition string `json:"definition,omitempty"`
 }
 
 // RunnerStatus represents the current state of a containerized runner.
@@ -83,6 +85,9 @@ type RunnerStatus struct {
 	// label (RUN-240, docs/33 §3.4); empty for containers spawned before the
 	// label existed or by a supervisor without a configured instance id.
 	Owner string `json:"owner,omitempty"`
+	// Definition is the pool definition the runner was started with, from the
+	// com.runnero.definition label; empty for one started before it existed.
+	Definition string `json:"definition,omitempty"`
 }
 
 // available reports whether the runner can serve new demand.

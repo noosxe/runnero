@@ -434,6 +434,42 @@ func TestDockerClient_OwnerLabel(t *testing.T) {
 	}
 }
 
+// TestDockerClient_DefinitionLabel: a runner carries the pool definition it
+// was started with, and only its own supervisor judges it by it.
+func TestDockerClient_DefinitionLabel(t *testing.T) {
+	ctx := context.Background()
+	var labels map[string]string
+	mockAPI := &mockDockerAPI{
+		containerCreateFn: func(ctx context.Context, options client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
+			labels = options.Config.Labels
+			return client.ContainerCreateResult{ID: "c-def"}, nil
+		},
+		containerStartFn: func(ctx context.Context, id string, options client.ContainerStartOptions) (client.ContainerStartResult, error) {
+			return client.ContainerStartResult{}, nil
+		},
+		containerListFn: func(ctx context.Context, options client.ContainerListOptions) (client.ContainerListResult, error) {
+			return client.ContainerListResult{Items: []container.Summary{{ID: "c-def", State: "running", Labels: labels}}}, nil
+		},
+	}
+	cli, err := docker.NewClient(ctx, docker.WithAPIClient(mockAPI), docker.WithOwnerInstance("this-instance"))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if _, err := cli.SpawnRunner(ctx, orchestrator.RunnerConfig{PoolName: "p", Definition: "1:abc"}); err != nil {
+		t.Fatalf("SpawnRunner: %v", err)
+	}
+	for owner, want := range map[string]string{"this-instance": "1:abc", "another-instance": ""} {
+		labels[orchestrator.LabelOwner] = owner
+		statuses, err := cli.AuditRunners(ctx)
+		if err != nil || len(statuses) != 1 {
+			t.Fatalf("AuditRunners = %v, %v", statuses, err)
+		}
+		if got := statuses[0].Definition; got != want {
+			t.Errorf("owner %s: definition = %q, want %q", owner, got, want)
+		}
+	}
+}
+
 func TestDockerClient_SpawnFailureCleanup(t *testing.T) {
 	ctx := context.Background()
 

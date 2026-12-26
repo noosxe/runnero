@@ -326,6 +326,13 @@ pool. Properties:
   overdue runner although the provider could not be asked (so no busy veto is
   possible). A supervisor restart forgets the
   mark.
+- **Changes made outside the server (RUN-345).** `supervisor import` writes
+  the database without telling the running supervisor, which may not be
+  running at all. Each runner is therefore labelled at spawn with a hash of
+  the spawn identity (`com.runnero.definition`), and each reconcile of a pool
+  marks its idle runners with another hash as pending recycle, so that the
+  retry above replaces them. Runners without the label, started by an earlier
+  version, and those of another supervisor instance are not judged.
 - **Best-effort.** Failures (deregistration, removal, deadline) are logged
   by the controller with the pool id and never surface to the finished RPC.
 - **Observable.** While a pass sweeps, the pool's diagnostics carry

@@ -306,6 +306,9 @@ func (c *Client) spawn(ctx context.Context, config orchestrator.RunnerConfig, ta
 	if c.ownerInstance != "" {
 		labels[orchestrator.LabelOwner] = c.ownerInstance
 	}
+	if config.Definition != "" {
+		labels[orchestrator.LabelDefinition] = config.Definition
+	}
 
 	env := config.Env
 	if len(env) == 0 {
@@ -634,16 +637,24 @@ func (c *Client) AuditRunners(ctx context.Context) ([]orchestrator.RunnerStatus,
 			}
 		}
 
+		// Another supervisor's pool may carry the same id: its runners are not
+		// judged by this one's definitions.
+		definition := ""
+		if cnt.Labels[orchestrator.LabelOwner] == c.ownerInstance {
+			definition = cnt.Labels[orchestrator.LabelDefinition]
+		}
+
 		statuses = append(statuses, orchestrator.RunnerStatus{
-			ID:        cnt.ID,
-			Name:      name,
-			PoolName:  poolName,
-			PoolID:    poolID,
-			State:     string(cnt.State),
-			IPAddress: ipAddress,
-			SpawnedAt: spawnedAt,
-			TargetURL: cnt.Labels[orchestrator.LabelTargetURL],
-			Owner:     cnt.Labels[orchestrator.LabelOwner],
+			ID:         cnt.ID,
+			Name:       name,
+			PoolName:   poolName,
+			PoolID:     poolID,
+			State:      string(cnt.State),
+			IPAddress:  ipAddress,
+			SpawnedAt:  spawnedAt,
+			TargetURL:  cnt.Labels[orchestrator.LabelTargetURL],
+			Owner:      cnt.Labels[orchestrator.LabelOwner],
+			Definition: definition,
 		})
 	}
 

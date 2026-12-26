@@ -24,6 +24,10 @@ const (
 	// (RUN-240, docs/33 §3.4). Informational forensics metadata only - never
 	// an authorization check (docs/33 §5).
 	LabelOwner = "com.runnero.owner"
+
+	// LabelDefinition identifies the pool definition a runner was started
+	// with, so that idle runners of an older one are replaced (docs/22 §5.2).
+	LabelDefinition = "com.runnero.definition"
 	// Task types
 	TaskTypeRunner = "runner"
 	TaskTypeJob    = "task"
