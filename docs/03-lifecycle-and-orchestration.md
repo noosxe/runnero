@@ -205,14 +205,14 @@ Forgejo does not support `workflow_job` webhooks. For Forgejo pools, the existin
 
 **Demand-directed placement & startup grace (RUN-151, RUN-156):** polling computes the deficit **per target** — `max(0, queued_target − idle_target)` — instead of pool-wide, so queued demand on one repo is neither masked by idle runners registered elsewhere nor served by round-robin misplacement: deficit spawns are directed at the target holding the queued jobs (falls back to round-robin only for plain min-idle replenishment with no demand signal). On the drain side, fixed-idle pools (`min_idle > 0`) now spare on-demand runners during the same startup grace period the scale-to-zero branch uses (RUN-71): a reconcile tick landing between a demand spawn and the runner's first job pickup no longer deregisters it as "excess idle". Stale on-demand runners past the grace period, and all standby runners, drain as before.
 
-**Provider busy-veto on idle drains (RUN-182):** idle drain decisions are only as good as the local busy classification, which can be stale: a job can start between two syncs, and a webhook can be missed. (Runners adopted after a restart are not assumed idle at all; scale-down leaves them alone until their state is known, docs/19 §2.6.) So the provider gets the final word: every idle-drain deregistration is checked, and a `422 "currently running a job"` refusal — surfaced by the GitHub provider as `provider.ErrRunnerBusy` — **vetoes the termination**. The vetoed runner is kept alive and locally re-marked busy (with a job-history transition row, docs/21), so classification converges on the next sync and the runner finishes its job; remaining excess is drained from other, non-vetoed candidates. Shutdown, pool-deletion, manual-termination and hung-runner paths are exempt — those are destructive by contract and terminate whatever deregistration does.
+**Provider busy-veto on idle drains (RUN-182):** idle drain decisions are only as good as the local busy classification, which can be stale: a job can start between two syncs, and a webhook can be missed. (Runners adopted after a restart are not assumed idle at all; scale-down leaves them alone until their state is known, docs/19 §2.6.) So the provider gets the final word: every idle-drain deregistration is checked, and a `422 "currently running a job"` refusal — surfaced by the GitHub provider as `provider.ErrRunnerBusy` — **vetoes the termination**. The vetoed runner is kept alive and locally re-marked busy (with a job-history transition row, docs/21), so classification converges on the next sync and the runner finishes its job; remaining excess is drained from other, non-vetoed candidates. Pool-deletion, manual-termination and hung-runner paths are exempt — those are destructive by contract and terminate whatever deregistration does. A drain shutdown waits for a vetoed runner like for any busy one, up to its timeout (§7).
 
 **Failed or skipped deregistration (RUN-323):** the veto only works if the provider answers, so a discretionary idle removal (excess idle, scale-to-zero, max-concurrency prune, idle recycle) goes ahead only when the registration is confirmed gone or deregistration can never succeed. Every skip and failure is logged at WARN with the reason, the runner and the pool:
 
-| Outcome | Discretionary idle removal | Removal that must complete (shutdown, pool deletion) |
+| Outcome | Discretionary idle removal | Removal that must complete (drain shutdown, pool deletion) |
 |---|---|---|
 | Registration deleted, or already absent | Terminated | Terminated |
-| Busy veto | **Kept** and re-marked busy | Terminated |
+| Busy veto | **Kept** and re-marked busy | Pool deletion: terminated. Drain shutdown: **waited for** like a busy runner, terminated at the timeout (§7) |
 | Never asked: loading pools, resolving the provider (auth profile) or listing pool targets failed | **Kept**, retried later | Terminated, `dereg_error` recorded |
 | Call failed and may work later: 5xx, timeout, cancellation, rate limit, `401`, `403`, any other status | **Kept**, retried later | Terminated, `dereg_error` recorded |
 | Call can never succeed (`provider.ErrDeregistrationImpossible`) | Terminated, `dereg_error` recorded | Terminated, `dereg_error` recorded |
@@ -430,6 +430,15 @@ as a busy one. The shutdown looks into its container when the wait starts and
 at every poll, and stops it early once that shows no job. The provider refusing
 to delete its registration keeps it waiting. When every such runner is shown
 idle and nothing else is running, the shutdown ends without waiting.
+
+**Idle runners that just got a job.** A runner believed idle may have picked up
+a job since its state was last synced. The provider then refuses to delete its
+registration as busy (RUN-182): the runner is marked busy and waited for like
+the others, under the same timeout, even if its container does not show the job
+yet. Any other deregistration error leaves a runner known to be idle to be
+stopped at once. The timeout, a cancelled shutdown and the final
+force-terminate pass stop it whatever the provider says, and a runner that a
+hard pool deletion could not stop is not waited for.
 
 **Deleted pools.** A pool drain still running (docs/25 §4.2) is given time to
 finish, so a hard delete stops its busy runners instead of waiting for their
