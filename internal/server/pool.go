@@ -834,6 +834,8 @@ func (s *PoolService) WatchPools(ctx context.Context, req *connect.Request[super
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-streamStopping(ctx):
+			return nil
 		case <-ticker.C:
 			if err := sendSnapshot(); err != nil {
 				return err
@@ -955,6 +957,8 @@ func (s *PoolService) WatchRunners(ctx context.Context, req *connect.Request[sup
 	for {
 		select {
 		case <-ctx.Done():
+			return nil
+		case <-streamStopping(ctx):
 			return nil
 		case <-ticker.C:
 			if err := sendSnapshot(); err != nil {

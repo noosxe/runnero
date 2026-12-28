@@ -673,7 +673,7 @@ The supervisor writes one log record for every ConnectRPC request (any path unde
 | `client_gone` | Warn | A unary call whose client left before the response was complete. With `code=ok` the action **was performed**, but the browser never saw the answer. |
 | `slow` | Warn | A successful unary call that took 5 seconds or more. Streams are never slow. |
 | `client_closed` | Debug | A stream the client ended (tab closed, navigation, lost or timed-out connection). |
-| `server_shutdown` | Debug | A stream that ended while the supervisor was shutting down. |
+| `server_shutdown` | Debug | A stream that ended while the supervisor was shutting down, which ends every open stream (docs/03 §7). |
 | `aborted` | Warn | The handler panicked; `net/http` reports the panic separately. |
 
 One refusal is routine and stays at Debug: `AuthService/GetSession` without a session cookie, which is how the web UI asks whether it is signed in. A `GetSession` that sends a cookie the server rejects is a Warn like any other.

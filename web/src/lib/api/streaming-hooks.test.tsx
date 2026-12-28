@@ -85,6 +85,32 @@ describe("streaming-hooks", () => {
       expect((capturedSignal as AbortSignal | null)?.aborted).toBe(true);
     });
 
+    // A supervisor shutting down ends its streams cleanly (docs/03 §7): the
+    // hook shows it is reconnecting and picks the stream up after the restart.
+    it("reconnects after a stream ends cleanly", async () => {
+      let attempt = 0;
+      let serverBack = false;
+      async function* mockStream(_signal: AbortSignal) {
+        attempt++;
+        if (attempt > 1 && !serverBack) throw new Error("connection refused");
+        yield `msg${attempt}`;
+        if (serverBack) await new Promise(() => {});
+      }
+      const onData = vi.fn();
+      const { result, unmount } = renderHook(() =>
+        useStreamSubscription((signal) => mockStream(signal), onData, {
+          initialBackoffMs: 10,
+          maxBackoffMs: 20,
+        }),
+      );
+
+      await waitFor(() => expect(result.current.isReconnecting).toBe(true));
+      serverBack = true;
+      await waitFor(() => expect(result.current.isConnected).toBe(true));
+      expect(onData).toHaveBeenCalledTimes(2);
+      unmount();
+    });
+
     it("transitions to reconnecting on error", async () => {
       async function* errorStream(_signal: AbortSignal) {
         yield "pre-error";

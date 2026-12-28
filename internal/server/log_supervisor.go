@@ -438,7 +438,7 @@ func parseBootLogLine(raw []byte) *supervisorv1.LogChunk {
 }
 
 // followBootFile polls a (current) boot file for appended records and
-// streams them until the client cancels, the file stops growing because the
+// streams them until the client cancels, the server stops, the file stops growing because the
 // boot rotated past it, or the file disappears (retention sweep / rename).
 func followBootFile(ctx context.Context, path string, offset int64, stream *connect.ServerStream[supervisorv1.LogChunk]) error {
 	ticker := time.NewTicker(bootFollowPollInterval)
@@ -447,6 +447,8 @@ func followBootFile(ctx context.Context, path string, offset int64, stream *conn
 	for {
 		select {
 		case <-ctx.Done():
+			return nil
+		case <-streamStopping(ctx):
 			return nil
 		case <-ticker.C:
 		}
