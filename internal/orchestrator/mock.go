@@ -157,7 +157,7 @@ func (m *MockContainerProvider) RunnerHasJob(ctx context.Context, containerID st
 	if fn != nil {
 		return fn(ctx, containerID)
 	}
-	return false, errors.New("mock container shows no runner agent")
+	return false, errors.New("mock engine cannot tell")
 }
 
 // Close delegates to CloseFn or returns nil.

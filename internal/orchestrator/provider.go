@@ -75,6 +75,21 @@ type RunnerStatus struct {
 	// doing (docs/19 §2.6): IsBusy false does not mean that it is idle, and
 	// nothing may stop it as idle. MarkRunnerBusy clears it.
 	StateUnknown bool `json:"state_unknown,omitempty"`
+	// IdleByContainer says that the container alone showed the runner to be
+	// idle. It counts as idle, but a stop of it still needs another look or
+	// the provider deleting its registration. MarkRunnerBusy clears it.
+	IdleByContainer bool `json:"idle_by_container,omitempty"`
+	// JobStartedAt is when the job row found open at adoption started. A job
+	// seen on the runner is that one, so its clock starts then.
+	JobStartedAt time.Time `json:"job_started_at,omitempty"`
+	// AdoptedAt is when this supervisor found the container already there. A
+	// runner of unknown state is held to the lifetime limit from then on.
+	AdoptedAt time.Time `json:"adopted_at,omitempty"`
+	// DeadlineRetryAt is when a runner of unknown state that is past its
+	// deadline is looked at again.
+	DeadlineRetryAt time.Time `json:"deadline_retry_at,omitempty"`
+	// Task marks a one-off task container, as Renovate's, which is no runner.
+	Task bool `json:"task,omitempty"`
 	// UnknownWarned says that keeping it in a deleted pool was logged.
 	UnknownWarned bool `json:"unknown_warned,omitempty"`
 	OnDemand      bool `json:"on_demand,omitempty"`
@@ -121,6 +136,13 @@ func (r RunnerStatus) standby() bool {
 	return !r.IsBusy && r.RecyclePendingSince.IsZero() && !r.Outdated
 }
 
+// unconfirmed reports whether neither the provider nor this supervisor's own
+// spawn says what the runner is doing: nothing stops it as idle without a
+// confirmed deregistration or a look into its container (docs/19 §2.6).
+func (r RunnerStatus) unconfirmed() bool {
+	return r.StateUnknown || r.IdleByContainer
+}
+
 // knownIdle reports whether something showed that the runner has no job.
 func (r RunnerStatus) knownIdle() bool {
 	return !r.IsBusy && !r.StateUnknown
@@ -139,6 +161,10 @@ var ErrLogsUnavailable = errors.New("container logs unavailable: already removed
 // ErrCodeImagePullFailed regardless of the registry's message wording
 // (docs/02 §3.1).
 var ErrImagePullFailed = errors.New("image pull failed")
+
+// ErrNoRunnerAgent: a container's processes were read and none of them is a
+// runner agent.
+var ErrNoRunnerAgent = errors.New("the container shows no runner agent")
 
 // JobProbe is optionally implemented by ContainerProviders that can look into
 // a runner container for a job, without asking the Git provider.

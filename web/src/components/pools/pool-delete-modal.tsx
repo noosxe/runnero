@@ -126,7 +126,8 @@ export function PoolDeleteModal({
                 {busyCount} busy runner{busyCount === 1 ? "" : "s"} finish
                 {busyCount === 1 ? "es" : ""} the current job before teardown. Hung jobs are
                 force-terminated after {backstopLabel}.
-                {unknownCount > 0 && " Runners in an unknown state are kept while they have a job."}
+                {unknownCount > 0 &&
+                  " Runners in an unknown state are stopped once they show no job, or that long after the restart that found them."}
               </span>
             </span>
           </label>

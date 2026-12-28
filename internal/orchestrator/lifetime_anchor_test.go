@@ -9,13 +9,10 @@ import (
 	"github.com/noosxe/runnero/internal/provider"
 )
 
-// TestLifetimeAnchor_AdoptionSeedsSpawnAnchor verifies docs/23 §4.4.1: a
-// running container adopted by the reconciler (boot/restart) gets its busy
-// anchor seeded with SpawnedAt — the host listing cannot report busy state, so
-// the conservative seed keeps an already-mid-job runner at exactly the
-// pre-docs/23 spawn+lifetime bound. A Docker-style re-listing that carries no
-// BusySince must not clobber the known anchor (docs/23 §4.2 merge rule).
-func TestLifetimeAnchor_AdoptionSeedsSpawnAnchor(t *testing.T) {
+// TestLifetimeAnchor_AdoptionSeedsNoAnchor verifies docs/23 §4.4.1: adoption
+// says nothing about a job, so it seeds no busy anchor. A job's clock starts
+// when it is first seen, and a re-listing keeps it (docs/23 §4.2 merge rule).
+func TestLifetimeAnchor_AdoptionSeedsNoAnchor(t *testing.T) {
 	spawned := time.Now().UTC().Add(-3 * time.Hour)
 	hostListing := []orchestrator.RunnerStatus{
 		{
@@ -48,21 +45,22 @@ func TestLifetimeAnchor_AdoptionSeedsSpawnAnchor(t *testing.T) {
 	if len(report.Adopted) != 1 {
 		t.Fatalf("expected 1 adopted runner, got %+v", report.Adopted)
 	}
-	if !report.Adopted[0].BusySince.Equal(spawned) {
-		t.Fatalf("adopted running container must get BusySince=SpawnedAt, got %v want %v",
-			report.Adopted[0].BusySince, spawned)
+	if !report.Adopted[0].BusySince.IsZero() {
+		t.Fatalf("adopted container must get no busy anchor, got %v", report.Adopted[0].BusySince)
+	}
+	adoptedAt := report.Adopted[0].AdoptedAt
+	if adoptedAt.IsZero() {
+		t.Fatal("adopted container has no adoption time")
 	}
 
-	// Busy flip after adoption: set-once keeps the seeded spawn anchor
-	// (docs/23 §4.2) — the runner was likely mid-job before the restart.
 	reconciler.MarkRunnerBusy("runnero-adopted-1", true)
 	tracked := reconciler.TrackedPoolRunners(300)
 	if len(tracked) != 1 || !tracked[0].IsBusy {
 		t.Fatalf("expected adopted runner busy after flip, got %+v", tracked)
 	}
-	if !tracked[0].BusySince.Equal(spawned) {
-		t.Fatalf("set-once anchor must keep the adoption seed, got %v want %v",
-			tracked[0].BusySince, spawned)
+	anchor := tracked[0].BusySince
+	if anchor.Before(adoptedAt) {
+		t.Fatalf("job first seen after adoption must be anchored then, got %v, adopted %v", anchor, adoptedAt)
 	}
 
 	// Re-audit with a BusySince-less listing: the merge must preserve the
@@ -74,9 +72,9 @@ func TestLifetimeAnchor_AdoptionSeedsSpawnAnchor(t *testing.T) {
 	if len(tracked) != 1 {
 		t.Fatalf("expected 1 tracked runner after re-audit, got %+v", tracked)
 	}
-	if !tracked[0].BusySince.Equal(spawned) {
-		t.Fatalf("re-audit must preserve the busy anchor, got %v want %v",
-			tracked[0].BusySince, spawned)
+	if !tracked[0].BusySince.Equal(anchor) || !tracked[0].AdoptedAt.Equal(adoptedAt) {
+		t.Fatalf("re-audit must preserve both times, got %v and %v, want %v and %v",
+			tracked[0].BusySince, tracked[0].AdoptedAt, anchor, adoptedAt)
 	}
 }
 

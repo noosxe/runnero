@@ -65,7 +65,7 @@ type Fake struct {
 
 	mu            sync.Mutex
 	containers    []Container
-	processes     []string // command lines served by /containers/{id}/top
+	processes     []string // process names served by /containers/{id}/top
 	requests      []Request
 	eventsStreams int // in-flight /events handlers (RUN-160 leak assertions)
 }
@@ -119,12 +119,12 @@ func (f *Fake) SetContainers(containers []Container) {
 	f.containers = containers
 }
 
-// SetProcesses replaces the command lines that /containers/{id}/top reports, for
+// SetProcesses replaces the process names that /containers/{id}/top reports, for
 // whichever container is asked about.
-func (f *Fake) SetProcesses(commands ...string) {
+func (f *Fake) SetProcesses(names ...string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.processes = commands
+	f.processes = names
 }
 
 // Requests returns a copy of every request the fake has received so far.
@@ -200,10 +200,10 @@ func (f *Fake) handleTop(w http.ResponseWriter) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	processes := make([][]string, 0, len(f.processes))
-	for i, command := range f.processes {
-		processes = append(processes, []string{strconv.Itoa(i + 1), command})
+	for i, name := range f.processes {
+		processes = append(processes, []string{strconv.Itoa(i + 1), name})
 	}
-	writeJSON(w, map[string]any{"Titles": []string{"PID", "CMD"}, "Processes": processes})
+	writeJSON(w, map[string]any{"Titles": []string{"PID", "COMMAND"}, "Processes": processes})
 }
 
 // handleEvents blocks until the client disconnects — daemon shutdown cancels

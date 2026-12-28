@@ -212,19 +212,32 @@ func TestRestart_NothingIsDrainedWithoutForgeListing(t *testing.T) {
 }
 
 // TestRestart_AdoptedRunnerKeepsLifetimeLimit verifies the lifetime kill
-// switch still covers adopted runners: adoption anchors BusySince at spawn
-// (docs/23 §4.4.1), so a job that started before the restart is still
-// bounded by max_runner_lifetime_seconds.
+// switch still covers adopted runners: a job that started before the restart is
+// bounded by max_runner_lifetime_seconds, counted from when it is first seen
+// (docs/23 §4.4.1), not from the spawn.
 func TestRestart_AdoptedRunnerKeepsLifetimeLimit(t *testing.T) {
 	h := newRestartHarness(t)
 	h.pool.MaxRunnerLifetimeSeconds = 60 // containers were spawned 10 minutes ago
 	h.repo.pools = []db.RunnerPool{h.pool}
 
-	ctrl, _ := h.lifetime(nil)
+	ctrl, rec := h.lifetime(nil)
 	if err := ctrl.Reconcile(context.Background()); err != nil {
 		t.Fatalf("Reconcile failed: %v", err)
 	}
-	if !slices.Contains(h.terminatedIDs(), "cnt-runnero-restart-pool-busy") {
+	if got := h.terminatedIDs(); slices.Contains(got, adoptedBusy) {
+		t.Fatalf("job got less than the whole limit after the restart, terminated = %v", got)
+	}
+
+	r, ok := trackedByID(rec, h.pool.ID, adoptedBusy)
+	if !ok || !r.IsBusy {
+		t.Fatalf("busy runner not seen as busy: %+v", r)
+	}
+	r.BusySince = r.BusySince.Add(-2 * time.Minute)
+	rec.TrackRunner(r)
+	if err := ctrl.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile failed: %v", err)
+	}
+	if !slices.Contains(h.terminatedIDs(), adoptedBusy) {
 		t.Errorf("adopted busy runner past its lifetime was not terminated, terminated = %v", h.terminatedIDs())
 	}
 }

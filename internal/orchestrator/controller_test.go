@@ -701,6 +701,10 @@ type mockJobRecorder struct {
 	webhookCompleted []webhookCompletedCall
 
 	failWebhook error
+
+	// openStarts holds, by runner name, when the open job row of a runner
+	// started.
+	openStarts map[string]time.Time
 }
 
 type webhookQueuedCall struct {
@@ -1943,7 +1947,11 @@ func (m *mockJobRecorder) CloseInterruptedOpenJobs(ctx context.Context, complete
 	return n, nil
 }
 
-func (m *mockJobRecorder) CloseStaleOpenJobs(ctx context.Context, poolID int64, cutoff, completedAt time.Time) (int64, error) {
+func (m *mockJobRecorder) OpenJobStartedAt(ctx context.Context, poolID int64, runnerName string) (time.Time, error) {
+	return m.openStarts[runnerName], nil
+}
+
+func (m *mockJobRecorder) CloseStaleOpenJobs(ctx context.Context, poolID int64, cutoff, completedAt time.Time, keep []string) (int64, error) {
 	return 0, nil
 }
 

@@ -330,8 +330,12 @@ pool. Properties:
   nothing has shown to be idle or busy (docs/19 §2.6) is recycled only once
   the provider has deleted its registration, which GitHub refuses while a job
   runs. A missing registration, an error, or a provider without this call keeps
-  it as pending recycle, past the 10 minutes above too. While any such runner
-  is in a pass, the intent says *"Recycling N runner(s)"*.
+  it as pending recycle, past the 10 minutes above too, and it is asked about
+  only as often as any held removal. While any such runner is in a pass, the
+  intent says *"Recycling N runner(s)"*. Its deadline (docs/19 §2.6) still
+  applies: it stops the runner, or shows it busy or idle, or, in a pool without
+  a limit, can leave it unknown. One shown idle is recycled like any idle
+  runner.
 - **Changes made outside the server (RUN-345).** `supervisor import` writes
   the database without telling the running supervisor, which may not be
   running at all. Each runner is therefore labelled at spawn with a hash of
@@ -346,11 +350,12 @@ pool. Properties:
   for a runner that is running a job. A refusal, a registration that is not
   found, any other error, and a provider without this call (Gitea, Forgejo)
   keep the runner: none of the rules above applies, neither the deferral limit
-  nor "deregistration can never succeed". It then ends with its one job, and
-  `max_runner_lifetime_seconds` applies once the runner is known to be busy.
-  One that never gets a job stays until its container is removed, and at
-  `max_concurrency` it keeps a new runner from starting. Check at the provider
-  or in the container that it runs no job before removing it by hand. A UI edit
+  nor "deregistration can never succeed". It then ends with its one job, by the
+  lifetime limit on a busy runner, or at the deadline of a runner of unknown
+  state where that stops it (docs/19 §2.6). Otherwise one that never gets a job
+  stays until its container is removed, and at `max_concurrency` it keeps a new runner from starting. Check at the
+  provider or in the container that it runs no job before removing it by hand.
+  A UI edit
   is no substitute: it leaves a runner of unknown state on the same condition as
   here, and can stop one that the supervisor last saw idle and can no longer
   follow. Each kept runner

@@ -29,7 +29,6 @@ type Querier interface {
 	// Webhook 'completed' close keyed by the external job id; adopts the runner
 	// name when the closed row predates assignment (docs/21 section 5.5).
 	CloseOpenWebhookJobByID(ctx context.Context, arg CloseOpenWebhookJobByIDParams) (int64, error)
-	CloseStaleOpenJobsSince(ctx context.Context, arg CloseStaleOpenJobsSinceParams) (int64, error)
 	CompleteRenovateRun(ctx context.Context, arg CompleteRenovateRunParams) (RenovateRun, error)
 	CompleteRenovateRunByContainerID(ctx context.Context, arg CompleteRenovateRunByContainerIDParams) (RenovateRun, error)
 	CountAdminRoleUsers(ctx context.Context) (int64, error)
@@ -103,6 +102,7 @@ type Querier interface {
 	GetLatestJobRetentionPathByRunnerName(ctx context.Context, runnerName string) (sql.NullString, error)
 	GetLatestRenovateRunByPoolId(ctx context.Context, poolID int64) (RenovateRun, error)
 	GetOpenJobRow(ctx context.Context, arg GetOpenJobRowParams) (int64, error)
+	GetOpenJobStart(ctx context.Context, arg GetOpenJobStartParams) (sql.NullTime, error)
 	GetOpenWebhookJobByID(ctx context.Context, jobID sql.NullInt64) (GetOpenWebhookJobByIDRow, error)
 	GetPoolByTargetUrl(ctx context.Context, targetUrl string) (RunnerPool, error)
 	GetRenovateConfigByPoolId(ctx context.Context, poolID int64) (RenovateConfig, error)
@@ -156,6 +156,7 @@ type Querier interface {
 	ListRenovateRunsByPoolId(ctx context.Context, arg ListRenovateRunsByPoolIdParams) ([]RenovateRun, error)
 	ListRunnerPools(ctx context.Context) ([]RunnerPool, error)
 	ListSessionsByUserId(ctx context.Context, userID int64) ([]Session, error)
+	ListStaleOpenJobRows(ctx context.Context, arg ListStaleOpenJobRowsParams) ([]ListStaleOpenJobRowsRow, error)
 	ListWebauthnCredentialsByUserId(ctx context.Context, userID int64) ([]WebauthnCredential, error)
 	OpenJobLifecycleRow(ctx context.Context, arg OpenJobLifecycleRowParams) (JobHistory, error)
 	PoolTombstoneExists(ctx context.Context, poolID int64) (bool, error)

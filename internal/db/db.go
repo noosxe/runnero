@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -236,6 +237,19 @@ func (d *DB) OpenTransitionJob(ctx context.Context, poolID int64, runnerName str
 	return nil
 }
 
+// OpenJobStartedAt returns when the runner's open job_history row started, or
+// the zero time when no row is open or it has no start.
+func (d *DB) OpenJobStartedAt(ctx context.Context, poolID int64, runnerName string) (time.Time, error) {
+	started, err := d.GetOpenJobStart(ctx, GetOpenJobStartParams{PoolID: poolID, RunnerName: runnerName})
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, fmt.Errorf("reading the open job row: %w", err)
+	}
+	return started.Time, nil
+}
+
 // CloseTransitionJob closes a runner's open job_history row with the given
 // terminal status (docs/21 §5.2). A non-zero jobID enriches the row with the
 // forge's external job id (docs/21 §5.3); zero leaves any existing value
@@ -349,18 +363,32 @@ func (d *DB) CloseInterruptedOpenJobs(ctx context.Context, completedAt time.Time
 }
 
 // CloseStaleOpenJobs force-closes open job_history rows for a pool whose
-// started_at predates the cutoff as 'interrupted' (docs/21 §5.4 belt-and-braces).
+// started_at predates the cutoff as 'interrupted' (docs/21 §5.4 belt-and-braces),
+// except the rows of the runners named in keep, which are still tracked.
 // Returns the number of rows closed.
-func (d *DB) CloseStaleOpenJobs(ctx context.Context, poolID int64, cutoff, completedAt time.Time) (int64, error) {
-	rows, err := d.CloseStaleOpenJobsSince(ctx, CloseStaleOpenJobsSinceParams{
-		CompletedAt: sql.NullTime{Time: completedAt.UTC(), Valid: true},
-		StartedAt:   sql.NullTime{Time: cutoff.UTC(), Valid: true},
-		PoolID:      poolID,
+func (d *DB) CloseStaleOpenJobs(ctx context.Context, poolID int64, cutoff, completedAt time.Time, keep []string) (int64, error) {
+	rows, err := d.ListStaleOpenJobRows(ctx, ListStaleOpenJobRowsParams{
+		StartedAt: sql.NullTime{Time: cutoff.UTC(), Valid: true},
+		PoolID:    poolID,
 	})
 	if err != nil {
-		return 0, fmt.Errorf("closing stale job rows: %w", err)
+		return 0, fmt.Errorf("listing stale job rows: %w", err)
 	}
-	return rows, nil
+	var closed int64
+	for _, row := range rows {
+		if slices.Contains(keep, row.RunnerName) {
+			continue
+		}
+		n, err := d.CloseJobRowInterrupted(ctx, CloseJobRowInterruptedParams{
+			CompletedAt: sql.NullTime{Time: completedAt.UTC(), Valid: true},
+			ID:          row.ID,
+		})
+		if err != nil {
+			return closed, fmt.Errorf("closing stale job row %d: %w", row.ID, err)
+		}
+		closed += n
+	}
+	return closed, nil
 }
 
 // WebhookJobMeta carries forge-provided job identity for webhook-enriched

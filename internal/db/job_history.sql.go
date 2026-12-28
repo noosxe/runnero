@@ -219,30 +219,6 @@ func (q *Queries) CloseOpenWebhookJobByID(ctx context.Context, arg CloseOpenWebh
 	return result.RowsAffected()
 }
 
-const closeStaleOpenJobsSince = `-- name: CloseStaleOpenJobsSince :execrows
-UPDATE job_history
-SET completed_at = ?,
-    status = 'interrupted'
-WHERE completed_at IS NULL
-  AND started_at IS NOT NULL
-  AND started_at < ?
-  AND pool_id = ?
-`
-
-type CloseStaleOpenJobsSinceParams struct {
-	CompletedAt sql.NullTime `json:"completed_at"`
-	StartedAt   sql.NullTime `json:"started_at"`
-	PoolID      int64        `json:"pool_id"`
-}
-
-func (q *Queries) CloseStaleOpenJobsSince(ctx context.Context, arg CloseStaleOpenJobsSinceParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, closeStaleOpenJobsSince, arg.CompletedAt, arg.StartedAt, arg.PoolID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
 const countJobHistory = `-- name: CountJobHistory :one
 SELECT COUNT(*) FROM job_history
 `
@@ -592,6 +568,24 @@ func (q *Queries) GetOpenJobRow(ctx context.Context, arg GetOpenJobRowParams) (i
 	return id, err
 }
 
+const getOpenJobStart = `-- name: GetOpenJobStart :one
+SELECT started_at FROM job_history
+WHERE pool_id = ? AND runner_name = ? AND completed_at IS NULL
+LIMIT 1
+`
+
+type GetOpenJobStartParams struct {
+	PoolID     int64  `json:"pool_id"`
+	RunnerName string `json:"runner_name"`
+}
+
+func (q *Queries) GetOpenJobStart(ctx context.Context, arg GetOpenJobStartParams) (sql.NullTime, error) {
+	row := q.db.QueryRowContext(ctx, getOpenJobStart, arg.PoolID, arg.RunnerName)
+	var started_at sql.NullTime
+	err := row.Scan(&started_at)
+	return started_at, err
+}
+
 const getOpenWebhookJobByID = `-- name: GetOpenWebhookJobByID :one
 SELECT id, runner_name, queued_at FROM job_history
 WHERE job_id = ? AND completed_at IS NULL
@@ -820,6 +814,47 @@ func (q *Queries) ListOpenJobRows(ctx context.Context) ([]ListOpenJobRowsRow, er
 	for rows.Next() {
 		var i ListOpenJobRowsRow
 		if err := rows.Scan(&i.ID, &i.PoolID, &i.RunnerName); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listStaleOpenJobRows = `-- name: ListStaleOpenJobRows :many
+SELECT id, runner_name FROM job_history
+WHERE completed_at IS NULL
+  AND started_at IS NOT NULL
+  AND started_at < ?
+  AND pool_id = ?
+`
+
+type ListStaleOpenJobRowsParams struct {
+	StartedAt sql.NullTime `json:"started_at"`
+	PoolID    int64        `json:"pool_id"`
+}
+
+type ListStaleOpenJobRowsRow struct {
+	ID         int64  `json:"id"`
+	RunnerName string `json:"runner_name"`
+}
+
+func (q *Queries) ListStaleOpenJobRows(ctx context.Context, arg ListStaleOpenJobRowsParams) ([]ListStaleOpenJobRowsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listStaleOpenJobRows, arg.StartedAt, arg.PoolID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListStaleOpenJobRowsRow{}
+	for rows.Next() {
+		var i ListStaleOpenJobRowsRow
+		if err := rows.Scan(&i.ID, &i.RunnerName); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

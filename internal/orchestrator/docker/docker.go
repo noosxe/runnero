@@ -660,6 +660,7 @@ func (c *Client) AuditRunners(ctx context.Context) ([]orchestrator.RunnerStatus,
 			Owner:      cnt.Labels[orchestrator.LabelOwner],
 			Definition: definition,
 			Scope:      cnt.Labels[orchestrator.LabelScope],
+			Task:       cnt.Labels[orchestrator.LabelTaskType] == orchestrator.TaskTypeJob,
 		})
 	}
 

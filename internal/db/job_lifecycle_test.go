@@ -253,7 +253,11 @@ func TestCloseStaleOpenJobs(t *testing.T) {
 		t.Fatalf("open other-pool failed: %v", err)
 	}
 
-	closed, err := database.CloseStaleOpenJobs(ctx, poolID, now.Add(-2*time.Hour), now)
+	if err := database.OpenTransitionJob(ctx, poolID, "runnero-tracked", now.Add(-3*time.Hour)); err != nil {
+		t.Fatalf("open tracked failed: %v", err)
+	}
+
+	closed, err := database.CloseStaleOpenJobs(ctx, poolID, now.Add(-2*time.Hour), now, []string{"runnero-tracked"})
 	if err != nil || closed != 1 {
 		t.Fatalf("CloseStaleOpenJobs = %d (err=%v), want 1", closed, err)
 	}
@@ -918,4 +922,33 @@ func TestRecordWebhookReviewRegressions(t *testing.T) {
 			t.Fatalf("metadata overwritten: %+v", h)
 		}
 	})
+}
+
+// A restarted supervisor reads when a running job started from its open row.
+func TestOpenJobStartedAt(t *testing.T) {
+	database, poolID, cleanup := newJobLifecycleDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	started := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Second)
+
+	got, err := database.OpenJobStartedAt(ctx, poolID, "runnero-a-1")
+	if err != nil || !got.IsZero() {
+		t.Fatalf("no row: started = %v, err = %v", got, err)
+	}
+
+	if err := database.OpenTransitionJob(ctx, poolID, "runnero-a-1", started); err != nil {
+		t.Fatalf("OpenTransitionJob: %v", err)
+	}
+	got, err = database.OpenJobStartedAt(ctx, poolID, "runnero-a-1")
+	if err != nil || !got.Equal(started) {
+		t.Fatalf("open row: started = %v, err = %v, want %v", got, err, started)
+	}
+
+	if err := database.CloseTransitionJob(ctx, poolID, "runnero-a-1", "completed", 0, "", time.Now()); err != nil {
+		t.Fatalf("CloseTransitionJob: %v", err)
+	}
+	got, err = database.OpenJobStartedAt(ctx, poolID, "runnero-a-1")
+	if err != nil || !got.IsZero() {
+		t.Fatalf("closed row: started = %v, err = %v", got, err)
+	}
 }

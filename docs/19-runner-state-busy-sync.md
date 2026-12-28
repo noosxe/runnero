@@ -170,7 +170,7 @@ runner is therefore neither idle nor busy until something shows which
 | A `workflow_job` webhook names the runner | Busy (`in_progress`) or idle (`completed`) |
 | The provider deletes the registration on request (`IdleRunnerDeregistrar`; GitHub refuses while a job runs) | Idle, and it takes no further job |
 | The provider refuses the deletion because a job runs | Busy |
-| The container's processes (`JobProbe`, below) | A job: busy. An agent waiting for one: that one stop may go ahead |
+| The container's processes (`JobProbe`, below) | A job: busy. An agent waiting for one: that one stop may go ahead; at the runner's deadline it counts as idle where the provider cannot answer (below) |
 | The container exits | Reaped as usual |
 
 **What does not:** a failed or timed-out provider call, a runner listed as
@@ -178,15 +178,20 @@ offline or not listed at all, and elapsed time. A `404` proves nothing either.
 For an ephemeral runner a missing registration can mean that its job finished
 and GitHub removed it, that it has not registered yet, that someone else or
 GitHub's stale-runner cleanup removed it, or that the repository or
-organization is hidden from the credential.
+organization is hidden from the credential. The deadline below ends some
+runners whose state nothing shows; it says nothing about what they were doing.
+
+A one-off task container (Renovate, docs/03 §5) is not a runner. It is never
+registered, so it has no state to learn.
 
 **The container check.** The GitHub agent listens for jobs in a
 `Runner.Listener` process and runs each job in a `Runner.Worker` process, which
 the runner image's entrypoint also uses to tell the two apart (docs/18 §3.9).
-The Docker provider reads the container's process list (the engine's `top`
-endpoint, no `exec`). A worker means a job. A listener without a worker means
-none. Neither, as while the agent starts, or with a Gitea or Forgejo agent or
-another image, says nothing.
+The Docker provider reads the names of the container's processes (the engine's
+`top` endpoint with `ps -eo pid,comm`, no `exec`). It never asks for command
+lines: they have no size limit, and a job's may hold secrets. A worker means a
+job. A listener without a worker means none. Neither, as while the agent starts,
+or with a Gitea or Forgejo agent or another image, says nothing.
 
 A job can reach a runner between a check and the stop. The check therefore
 runs again right before the stop, after the log capture, unless the provider
@@ -204,7 +209,8 @@ by any stop (docs/18 §3.9).
 | Hard pool deletion | Terminated, as asked |
 | Config-change recycle (docs/22 §6.2) | Stopped only once the provider has deleted its registration. No deferral limit applies |
 | Scale-down (excess idle, scale-to-zero, `max_concurrency`) | Never a candidate |
-| `max_runner_lifetime_seconds` | Applies once it is known to be busy |
+| `max_runner_lifetime_seconds` (6h without one) | The deadline: looked into first, see **When it lasts** |
+| Deleted-pool backstop (docs/25 §4.4) | Stops whatever is still running in the pool |
 | Manual termination | Terminated, as asked |
 
 **Pool sizing.** An unknown runner takes a `max_concurrency` slot like any
@@ -220,9 +226,62 @@ container's state, not `idle`. It is counted neither as idle nor as busy, the
 pool's intent says how many runners' state is not known yet, and the
 delete-pool dialog counts them and preselects a graceful drain.
 
-**When it lasts.** Gitea and Forgejo have no runner listing, no
-conditional deregistration and no process the check knows, so there an adopted
-runner stays unknown until a webhook names it or it exits.
+**When it lasts.** A job can kill the agent and leave its container running, and
+a runner can be one that the provider never lists again. An unknown runner in a
+live pool therefore has a deadline: the pool's `max_runner_lifetime_seconds`
+after its adoption, or 6 hours (`DefaultDrainBackstop`) in a pool without a
+limit. At the deadline its container is looked into. A worker: it is busy, and
+the limit runs from then, or from the start of its open job-history row
+(docs/23 §4.4.1). Otherwise the provider is asked to delete the registration
+(`IdleRunnerDeregistrar`), also for a runner that shows a waiting agent (a
+listener without a worker): a job can kill the agent and leave a process of that
+name behind.
+
+| Answer | Outcome |
+| :--- | :--- |
+| Refused, a job runs | Busy; the limit runs as above |
+| Deleted, or not registered | Stopped |
+| Any other error, or a provider that cannot delete conditionally, for a waiting agent | Kept in both kinds of pool, counted as idle by its container, and looked into again 10 minutes later |
+| The same, with no recognisable agent or a container that cannot be read | With a limit: stopped, as the limit is a hard one. Without: kept as unknown, logged once, and looked into again 10 minutes later |
+
+So a provider that cannot be asked at all, as with a revoked credential, does
+not cost a pool its waiting runners. It can still cost a pool with a limit a
+runner whose container cannot be read, or shows no recognisable agent, at its
+deadline: that one is stopped, even in the middle of a job. A runner once kept
+as idle by its container stays so while the provider cannot answer, also if a
+later look cannot read the container. A stop that fails after the registration
+was deleted is tried again as a pending recycle, and a runner that exits during
+the check is left to the reap.
+
+These checks run in the background, so a hung engine or provider does not hold
+up reconciliation.
+
+Some runners keep their slot until someone removes them:
+
+- In any pool: one where a job killed the agent and left a process named
+  `Runner.Listener`, while the provider cannot answer. It counts as idle.
+- In a pool without a limit: also one with a process named `Runner.Worker`,
+  faked or left behind, and one with an agent the check does not recognise
+  while the provider cannot answer.
+
+Gitea and Forgejo runners have no listing, no conditional deregistration and no
+process the check knows. So one that no webhook names stays unknown; in a pool
+with a limit it is replaced at the deadline, busy or not. The exception is a
+container where a job or the image runs a process with a name the check does
+know. With `Runner.Listener` the runner is kept as idle and looked into again,
+as the provider cannot delete conditionally. With `Runner.Worker` it is taken
+as busy, and the limit runs from then.
+
+**Idle by its container alone.** The agent may take a job right after the look,
+and the provider has not backed the state. So until the provider lists the
+runner or a webhook names it, a scale-down, recycle, pool drain or drain
+shutdown stops it only once the provider has deleted its registration or
+another look shows no job. One of these looks that cannot read the container
+makes it unknown again. The deleted-pool backstop and the stops that were asked for
+(hard pool deletion, manual termination, the force pass of a drain shutdown) do
+not look.
+
+A restart adopts the runner anew, so the time until its deadline starts again.
 
 ## 3. Security Review
 
