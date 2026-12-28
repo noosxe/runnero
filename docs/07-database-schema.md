@@ -350,3 +350,18 @@ CREATE TABLE pool_name_history (
 DROP TABLE pool_name_history;
 -- +goose StatementEnd
 ```
+
+## `015_drop_unread_shutdown_timeout.sql`
+
+Removes the `graceful_shutdown_timeout` row. The Settings page saved the drain
+timeout under that key, which nothing reads, and wrote it, default included,
+on every save. The value is not copied to `shutdown_timeout_seconds`, the key
+the daemon reads: it could replace a timeout chosen in onboarding with a
+default nobody picked. The Down migration restores nothing.
+
+```sql
+-- +goose Up
+-- +goose StatementBegin
+DELETE FROM app_settings WHERE key = 'graceful_shutdown_timeout';
+-- +goose StatementEnd
+```

@@ -121,7 +121,7 @@ export function SettingsPage({ tab }: { tab: SettingsTab }) {
     // v1.33: form.reset(values) does not propagate new values — set per field.
     form.setFieldValue("totalAllowedRunners", map.get("total_allowed_runners") ?? "20");
     form.setFieldValue("totalIdleWarmPool", map.get("total_idle_warm_pool") ?? "5");
-    form.setFieldValue("gracefulShutdownTimeout", map.get("graceful_shutdown_timeout") ?? "300");
+    form.setFieldValue("gracefulShutdownTimeout", map.get("shutdown_timeout_seconds") ?? "300");
     form.setFieldValue("jobRetentionDays", map.get("job_retention_days") ?? "30");
     // eslint-disable-next-line react-hooks/exhaustive-deps -- form API is stable
   }, [settings]);
@@ -158,24 +158,27 @@ export function SettingsPage({ tab }: { tab: SettingsTab }) {
     if (Object.keys(fieldErrors).length > 0) {
       return;
     }
+    // The daemon reads these as plain decimals, and would use its default for
+    // "600.0" or "6e2", which the number inputs let through.
+    const decimal = (raw: string) => String(Number(raw.trim()));
     setIsSaving(true);
     try {
       await Promise.all([
         setSettingMutation.mutateAsync({
           key: "total_allowed_runners",
-          value: formValues.totalAllowedRunners.trim(),
+          value: decimal(formValues.totalAllowedRunners),
         }),
         setSettingMutation.mutateAsync({
           key: "total_idle_warm_pool",
-          value: formValues.totalIdleWarmPool.trim(),
+          value: decimal(formValues.totalIdleWarmPool),
         }),
         setSettingMutation.mutateAsync({
-          key: "graceful_shutdown_timeout",
-          value: formValues.gracefulShutdownTimeout.trim(),
+          key: "shutdown_timeout_seconds",
+          value: decimal(formValues.gracefulShutdownTimeout),
         }),
         setSettingMutation.mutateAsync({
           key: "job_retention_days",
-          value: formValues.jobRetentionDays.trim(),
+          value: decimal(formValues.jobRetentionDays),
         }),
       ]);
       toast.add({
@@ -381,13 +384,13 @@ export function SettingsPage({ tab }: { tab: SettingsTab }) {
                     {(field) => (
                       <field.TextField
                         label="Graceful Drain Timeout"
-                        id="graceful_shutdown_timeout"
+                        id="shutdown_timeout_seconds"
                         type="number"
                         min={30}
                         max={3600}
                         suffix="seconds"
                         inputClassName="w-full rounded-xl bg-transparent px-3 py-2 text-xs font-mono text-foreground focus:outline-hidden"
-                        description="Maximum time to await active workflow completion before SIGKILL."
+                        description="How long a drain shutdown waits for running jobs. The service manager's stop timeout must be at least 40 seconds longer."
                         onBlurExtra={runEvaluation}
                       />
                     )}

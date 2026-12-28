@@ -170,7 +170,25 @@ describe("OnboardingPage (Full 5 Steps)", () => {
     });
 
     // --- STEP 3: Safeguards Setup ---
+    // The drain timeout takes the range the Settings page does.
+    const timeoutInput = screen.getByLabelText("Graceful Shutdown Timeout (seconds)");
+    for (const value of ["", "0", "-5", "29", "3601", "30.5"]) {
+      fireEvent.change(timeoutInput, { target: { value } });
+      fireEvent.click(screen.getByRole("button", { name: /Next: Initial Pool/i }));
+      expect(
+        screen.getByText("Graceful Shutdown Timeout must be a whole number between 30 and 3600."),
+      ).toBeInTheDocument();
+    }
+    expect(mockSetAppSetting).not.toHaveBeenCalled();
+
+    fireEvent.change(timeoutInput, { target: { value: "6e2" } });
     fireEvent.click(screen.getByRole("button", { name: /Next: Initial Pool/i }));
+    await waitFor(() => {
+      expect(mockSetAppSetting).toHaveBeenCalledWith({
+        key: "shutdown_timeout_seconds",
+        value: "600",
+      });
+    });
 
     await waitFor(() => {
       expect(mockSetAppSetting).toHaveBeenCalled();

@@ -70,8 +70,8 @@ func TestUpgradeFromV8PopulatedSessions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Version after upgrade: %v", err)
 	}
-	if ver != 14 {
-		t.Fatalf("database version = %d, want 14", ver)
+	if ver != 15 {
+		t.Fatalf("database version = %d, want 15", ver)
 	}
 	// Backfills: existing rows keep their semantics under the new clocks.
 	rows := []struct {
