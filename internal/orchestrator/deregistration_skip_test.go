@@ -87,6 +87,7 @@ func newSkipHarness(t *testing.T, minIdle int64) *skipHarness {
 	for _, name := range []string{"a", "b"} {
 		h.fleet = append(h.fleet, orchestrator.RunnerStatus{
 			PoolID: skipPoolID, ID: "r-" + name, Name: "runnero-skip-" + name, PoolName: "skip-pool", State: "running",
+			TargetURL: "https://github.com/owner/repo", Scope: "repo",
 		})
 	}
 	h.now = time.Now()
@@ -230,6 +231,8 @@ func TestIdleRecycle_DeferredAndRetried(t *testing.T) {
 		break_ func(h *skipHarness)
 		fix    func(h *skipHarness)
 		warn   string
+		// untargeted runners record no target, so the pool's is looked up.
+		untargeted bool
 	}{
 		{
 			name:   "loading pools",
@@ -248,11 +251,18 @@ func TestIdleRecycle_DeferredAndRetried(t *testing.T) {
 			break_: func(h *skipHarness) { h.repo.terrs = map[int64]error{skipPoolID: context.Canceled} },
 			fix:    func(h *skipHarness) { h.repo.terrs = nil },
 			warn:   "listing pool targets failed",
+
+			untargeted: true,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newSkipHarness(t, 2)
+			if tc.untargeted {
+				for i := range h.fleet {
+					h.fleet[i].TargetURL = ""
+				}
+			}
 			ctx := context.Background()
 			h.bootSettled(t)
 

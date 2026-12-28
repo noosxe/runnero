@@ -240,7 +240,7 @@ name behind.
 | Answer | Outcome |
 | :--- | :--- |
 | Refused, a job runs | Busy; the limit runs as above |
-| Deleted, or not registered | Stopped |
+| Deleted, or not registered (where the runner's place of registration is a guess, §2.7: deleted only) | Stopped |
 | Any other error, or a provider that cannot delete conditionally, for a waiting agent | Kept in both kinds of pool, counted as idle by its container, and looked into again 10 minutes later |
 | The same, with no recognisable agent or a container that cannot be read | With a limit: stopped, as the limit is a hard one. Without: kept as unknown, logged once, and looked into again 10 minutes later |
 
@@ -282,6 +282,60 @@ makes it unknown again. The deleted-pool backstop and the stops that were asked 
 not look.
 
 A restart adopts the runner anew, so the time until its deadline starts again.
+
+### 2.7 A runner is asked about where it was registered
+
+A pool edit can change the scope and targets while runners registered under the
+old ones still run. Asked about in the wrong place, GitHub answers that it has no
+such runner, refuses, or the request cannot be made at all. None of that says
+anything about the runner. So every deregistration, on each path that makes one
+(recycle, replacement of outdated runners, scale-down, drain shutdown, deadline
+check), uses the scope and target URL recorded on the container
+(`com.runnero.scope`, `com.runnero.target-url`), not the pool's.
+
+A container without the scope label was started by an earlier version. Its
+target URL settles the place where the pool's scope is not global: `owner/repo`
+means repository scope, a lone owner organization scope. Such a runner is
+treated like one with the label.
+
+This takes a runner to be registered at the level its target URL shows. One
+registered at another level is not covered: an enterprise runner left by a pool
+that was edited away from global scope, whose URL names only an owner, or an
+imported pool of organization scope with an `owner/repo` target (the web UI
+refuses one). Whether GitHub accepts such a registration has not been verified.
+
+For every other container without the label the place stays a guess: the pool
+has global scope, the URL has an `/enterprises/` path or cannot be read as
+`owner` or `owner/repo`, or no target URL is recorded (the pool's first target
+is used). A deregistration that succeeds there still proves the runner idle. No
+other answer but a busy refusal shows anything:
+
+| Path | A missing registration or a failed call, at a guessed place |
+| :--- | :--- |
+| Recycle, scale-down | Runner kept, at the recycle's deferral limit too |
+| Drain shutdown (docs/03 §7) | The container is looked into: a job seen there is waited for, else the runner is stopped |
+| Deadline check (§2.6) | A missing registration is not taken as deleted: the rules for no answer apply |
+
+The price is that such a runner whose registration really is gone is not removed
+by scale-down or a recycle. It leaves when its container exits, at a drain
+shutdown, at its deadline if its state is unknown and that stops it, by the
+lifetime limit on a busy runner, or by hand.
+
+That includes an edit to global scope, from repository or organization scope.
+An idle runner without the label is then asked about at enterprise level and
+never found, so it is not replaced: it stays pending recycle, is no standby and
+holds a `max_concurrency` slot until it takes a job or is removed another way.
+
+A registration that the supervisor deleted itself is remembered. A runner whose
+stop then failed is not asked about again, by the replacement of outdated
+runners either (docs/22 §6.2), for which finding none would keep it. The memory
+does not survive a supervisor restart.
+
+Gitea and Forgejo have no deregistration and are not affected.
+
+The busy-state listing (§2.3) asks only about the pool's current scope and
+targets, so it no longer updates a runner registered elsewhere. A webhook, a
+refused deregistration and the container still do.
 
 ## 3. Security Review
 

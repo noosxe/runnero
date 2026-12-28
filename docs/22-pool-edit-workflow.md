@@ -293,7 +293,8 @@ type IdleRecycler interface {
 that runs **recycle passes**. Each pass calls `RecycleIdleRunners(poolID)` —
 iterate `TrackedPoolRunners(poolID)`, skip `IsBusy`, and for each idle runner
 run the same deregister → terminate → untrack sequence as `drainPool`,
-holding `provisionMu` for the sweep — then `Reconcile` to respawn the warm
+deregistering each runner where it was registered rather than where the edited
+pool registers runners (docs/19 §2.7), holding `provisionMu` for the sweep — then `Reconcile` to respawn the warm
 pool. Properties:
 
 - **Detached from the request.** Passes run on a controller-owned lifecycle
@@ -347,7 +348,9 @@ pool. Properties:
   targets or scope moved, the busy-state listing does not reach it), so it is
   stopped only when the provider has shown it to be idle, by deleting its
   registration in the scope and target it was started in. GitHub refuses that
-  for a runner that is running a job. A refusal, a registration that is not
+  for a runner that is running a job. (One whose registration the supervisor
+  has already deleted, before a stop that failed, is stopped without asking
+  again.) A refusal, a registration that is not
   found, any other error, and a provider without this call (Gitea, Forgejo)
   keep the runner: none of the rules above applies, neither the deferral limit
   nor "deregistration can never succeed". It then ends with its one job, by the
@@ -356,9 +359,15 @@ pool. Properties:
   stays until its container is removed, and at `max_concurrency` it keeps a new runner from starting. Check at the
   provider or in the container that it runs no job before removing it by hand.
   A UI edit
-  is no substitute: it leaves a runner of unknown state on the same condition as
-  here, and can stop one that the supervisor last saw idle and can no longer
-  follow. Each kept runner
+  is no substitute. It leaves a runner of unknown state on the same condition as
+  here, but one the supervisor last saw idle follows the recycle rules above: it
+  is stopped at once if the provider no longer lists it or can never delete it
+  (a `404` on the runners listing, or a GitHub App not installed for the
+  target), and after 10 minutes of other failures, such as `401` or `403`; only
+  a busy refusal, or a guessed place of registration (docs/19 §2.7), keeps it.
+  A changed auth profile is asked with the new credential, so a `404` or `403`
+  may only mean that it cannot see the runner, and a job the supervisor has not
+  seen is then cut off. Each kept runner
   is logged once with its reason, and again when the reason changes. Runners without the label, started by an earlier version, and
   those of another supervisor instance are not judged.
 - **Best-effort.** Failures (deregistration, removal, deadline) are logged

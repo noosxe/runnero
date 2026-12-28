@@ -30,7 +30,7 @@ com.runnero.spawned-at=<timestamp>
 com.runnero.target-url=<repository-url>   -- when known at spawn
 com.runnero.owner=<instance-uuid>        -- spawning supervisor (RUN-240, docs/33 §3.4)
 com.runnero.definition=<hash>            -- what the runner was started with (docs/22 §6.2)
-com.runnero.scope=<repo|org|global>      -- where the runner is registered (docs/22 §6.2)
+com.runnero.scope=<repo|org|global>      -- where the runner is registered and deregistered (docs/19 §2.7)
 ```
 
 The `com.runnero.owner` label carries the supervisor's persistent instance id
@@ -220,7 +220,12 @@ Forgejo does not support `workflow_job` webhooks. For Forgejo pools, the existin
 
 The GitHub provider treats as never able to succeed: a target URL or scope that cannot name a runners endpoint, an App that is not installed for the target (every installation lookup returns `404`), and a `404` on the runners listing (the repository or organization is gone, or hidden from the credential). `401` and `403` are not in the set: credentials, permissions, suspensions and rate limits can all be fixed later.
 
-The table is about runners known to be idle. A runner in an unknown state (docs/19 §2.6) is removed only if the provider has just deleted its registration; every other outcome keeps it, without the deferral limit below. One that its container alone showed to be idle follows the table, but is looked into again before the removal unless the provider has just deleted its registration. Removals that must complete treat both by their own rules.
+The table is about runners known to be idle. Each is asked about in the scope
+and target it was registered with, whatever its pool says now. Where that
+place is only a guess, as it can be for a container that does not record the
+scope, only a deletion and a busy veto count: discretionary removals keep the
+runner otherwise, and a drain shutdown looks into the container first
+(docs/19 §2.7). A runner in an unknown state (docs/19 §2.6) is removed only if the provider has just deleted its registration; every other outcome keeps it, without the deferral limit below. One that its container alone showed to be idle follows the table, but is looked into again before the removal unless the provider has just deleted its registration. Removals that must complete treat both by their own rules.
 
 A kept runner stays tracked, holds its capacity slot and can still take a job. What else it counts for depends on why it was to be removed:
 

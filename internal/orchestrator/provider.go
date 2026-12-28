@@ -120,6 +120,9 @@ type RunnerStatus struct {
 	// ReplaceTriedAt is the last attempt at replacing an outdated runner that
 	// the provider did not allow.
 	ReplaceTriedAt time.Time `json:"replace_tried_at,omitempty"`
+	// RegistrationDeleted says that the provider removed the registration when
+	// asked: the runner takes no job any more.
+	RegistrationDeleted bool `json:"registration_deleted,omitempty"`
 	// KeptReason is the last logged reason why the outdated runner is still
 	// there.
 	KeptReason string `json:"kept_reason,omitempty"`

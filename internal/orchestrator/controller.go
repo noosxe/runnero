@@ -1146,7 +1146,7 @@ func (c *PoolController) checkDeadline(ctx context.Context, h hungRunner) {
 	if !ok || current.State != "running" || (!current.unconfirmed() && deregErr != nil) {
 		return
 	}
-	gone := deregErr == nil || errors.Is(deregErr, provider.ErrRunnerNotRegistered)
+	gone := deregErr == nil || (errors.Is(deregErr, provider.ErrRunnerNotRegistered) && !errors.Is(deregErr, errGuessedRegistration))
 	if !gone && (waiting || !h.limited) {
 		if waiting {
 			c.reconciler.markIdleByContainer(r.ID)
@@ -1968,7 +1968,10 @@ func (c *PoolController) startStops(ctx context.Context, stops *shutdownStops, r
 		// have one. The force pass stops whatever either says, as does the
 		// shutdown of a runner a hard delete could not stop.
 		refused := errors.Is(deregErr, provider.ErrRunnerBusy)
-		if (refused || r.unconfirmed()) && kind != "force" && !c.couldNotStop(r.ID) {
+		// Nor does an error from where the runner was only guessed to be
+		// registered show it to be idle.
+		unanswered := errors.Is(deregErr, errGuessedRegistration)
+		if (refused || unanswered || r.unconfirmed()) && kind != "force" && !c.couldNotStop(r.ID) {
 			opts.stillIdle = func(ctx context.Context) bool {
 				if stops.over() {
 					return true
@@ -2028,6 +2031,12 @@ func (c *PoolController) forceTerminateRemaining(ctx context.Context, stops *shu
 // busy one (docs/19 §2.6). Whatever else happens is an error: a registration
 // that is missing or cannot be asked about says nothing about the runner.
 //
+// A runner is asked about where it was registered, not where its pool registers
+// runners now (docs/19 §2.7). Where that is only a guess, nil means a removed
+// registration too, and every error of the call but the busy veto is wrapped
+// with errGuessedRegistration. A registration removed here is remembered, so
+// that a stop which failed afterwards is not held back by finding none.
+//
 // Every skip and failure is logged at WARN. Callers decide whether an error
 // stops the termination (docs/03 §3b).
 func (c *PoolController) deregisterRunner(ctx context.Context, r RunnerStatus) error {
@@ -2045,6 +2054,9 @@ func (c *PoolController) deregisterRunner(ctx context.Context, r RunnerStatus) e
 		return nil
 	}
 
+	if r.RegistrationDeleted {
+		return nil
+	}
 	if c.providerResolver == nil {
 		return nothingToDo("no provider resolver configured")
 	}
@@ -2064,18 +2076,6 @@ func (c *PoolController) deregisterRunner(ctx context.Context, r RunnerStatus) e
 			if !ok {
 				return nothingToDo("provider does not support it")
 			}
-			deregister := dereg.DeregisterRunner
-			scope := p.Scope
-			if r.unconfirmed() {
-				idle, ok := gitProv.(provider.IdleRunnerDeregistrar)
-				if !ok {
-					return nothingToDo("provider cannot show that a runner is idle")
-				}
-				deregister = idle.DeregisterIdleRunner
-				if r.Scope != "" {
-					scope = r.Scope
-				}
-			}
 			runnerName := r.Name
 			if runnerName == "" {
 				runnerName = r.ID
@@ -2090,15 +2090,42 @@ func (c *PoolController) deregisterRunner(ctx context.Context, r RunnerStatus) e
 					targetURL = targets[0]
 				}
 			}
-			if err := deregister(ctx, provider.RegistrationScope(scope), targetURL, runnerName); err != nil {
+			scope, certain := registration(r, targetURL, p.Scope)
+			// The conditional call tells a deletion from finding nothing.
+			deregister, conditional := dereg.DeregisterRunner, false
+			if idle, ok := gitProv.(provider.IdleRunnerDeregistrar); ok {
+				deregister, conditional = idle.DeregisterIdleRunner, true
+			} else if r.unconfirmed() {
+				return nothingToDo("provider cannot show that a runner is idle")
+			}
+			err = deregister(ctx, scope, targetURL, runnerName)
+			// Where the place is certain and the runner is known, finding
+			// nothing leaves nothing to remove. It is not remembered: a runner
+			// that has only just started may still register.
+			nothingFound := certain && !r.unconfirmed() && errors.Is(err, provider.ErrRunnerNotRegistered)
+			if err != nil && !nothingFound {
 				log.Warn("failed to deregister runner via provider API", "target", targetURL, "err", err)
+				if !certain && !errors.Is(err, provider.ErrRunnerBusy) {
+					return fmt.Errorf("%w: %w", errGuessedRegistration, err)
+				}
 				return err
+			}
+			if conditional && !nothingFound {
+				c.noteRegistrationDeleted(r.ID)
 			}
 			c.logger.Info("successfully deregistered runner via provider API", "runner", runnerName, "target", targetURL)
 			return nil
 		}
 	}
 	return nothingToDo("pool not found")
+}
+
+// noteRegistrationDeleted records that the provider removed the runner's
+// registration on this supervisor's request.
+func (c *PoolController) noteRegistrationDeleted(containerID string) {
+	if c.reconciler != nil {
+		c.reconciler.update(containerID, func(s *RunnerStatus) { s.RegistrationDeleted = true })
+	}
 }
 
 // idleDereg is the verdict of deregisterIdleRunner.
@@ -2201,9 +2228,11 @@ func (c *PoolController) deregisterIdleRunner(ctx context.Context, r RunnerStatu
 	case errors.Is(err, provider.ErrRunnerBusy):
 		return idleDeregBusy, err
 	// For a runner in an unknown state only the provider removing the
-	// registration will do (docs/19 §2.6). These two say nothing about the other
+	// registration will do (docs/19 §2.6), and so it is for one whose place of
+	// registration is a guess (§2.7). These two say nothing about the other
 	// runners of the target, so they hold back this one alone.
-	case r.StateUnknown && (errors.Is(err, provider.ErrRunnerNotRegistered) || errors.Is(err, provider.ErrDeregistrationImpossible)):
+	case (r.StateUnknown || errors.Is(err, errGuessedRegistration)) &&
+		(errors.Is(err, provider.ErrRunnerNotRegistered) || errors.Is(err, provider.ErrDeregistrationImpossible)):
 		c.reconciler.update(r.ID, func(s *RunnerStatus) { s.DeregisterFailedAt = c.now() })
 		return idleDeregDeferred, err
 	case err == nil || errors.Is(err, provider.ErrDeregistrationImpossible):
@@ -2213,7 +2242,8 @@ func (c *PoolController) deregisterIdleRunner(ctx context.Context, r RunnerStatu
 		return idleDeregRemove, err
 	// An overdue runner is only given up on after a fair attempt: not one the
 	// rest of the cycle had left no time for, or the caller canceled.
-	case overdue && ctx.Err() == nil && (first || *remaining > 0):
+	// One asked at a guessed place has not had one.
+	case overdue && ctx.Err() == nil && (first || *remaining > 0) && !errors.Is(err, errGuessedRegistration):
 		return idleDeregRemove, err
 	// Cut off by what earlier calls left of the budget: that says nothing about
 	// this target. A call given at least half the budget is held like any
@@ -4161,18 +4191,21 @@ func (c *PoolController) replaceOutdatedRunners(ctx context.Context, gitProv pro
 	}
 	replaced := 0
 	for _, r := range due {
-		if *remaining <= 0 || ctx.Err() != nil {
-			break
+		// A registration deleted earlier, by a recycle or by this pass before
+		// a stop that failed, is not asked for again: finding none would keep a
+		// runner that can take no job.
+		var err error
+		if !r.RegistrationDeleted {
+			if *remaining <= 0 || ctx.Err() != nil {
+				continue
+			}
+			callCtx, cancel := context.WithTimeout(ctx, *remaining)
+			start := c.now()
+			scope, _ := registration(r, r.TargetURL, p.Scope) // only a deletion counts
+			err = dereg.DeregisterIdleRunner(callCtx, scope, r.TargetURL, r.Name)
+			*remaining -= c.now().Sub(start)
+			cancel()
 		}
-		scope := r.Scope
-		if scope == "" {
-			scope = p.Scope
-		}
-		callCtx, cancel := context.WithTimeout(ctx, *remaining)
-		start := c.now()
-		err := dereg.DeregisterIdleRunner(callCtx, provider.RegistrationScope(scope), r.TargetURL, r.Name)
-		*remaining -= c.now().Sub(start)
-		cancel()
 
 		log := c.logger.With("pool", p.Name, "pool_id", p.ID, "runner", r.ID, "name", r.Name, "target", r.TargetURL)
 		switch {
@@ -4186,14 +4219,13 @@ func (c *PoolController) replaceOutdatedRunners(ctx context.Context, gitProv pro
 			c.reconciler.update(r.ID, func(s *RunnerStatus) { s.ReplaceTriedAt = c.now() })
 		default:
 			// Without its registration it takes no job any more.
+			c.noteRegistrationDeleted(r.ID)
 			c.reconciler.MarkRunnerBusy(r.ID, false)
 			if _, err := c.terminateAndRecord(ctx, removalOpts{
 				poolID: p.ID, r: r, reason: RemovalReasonRecycle, untrack: true,
 			}); err != nil {
-				// Without its registration it takes no job any more, so the
-				// ordinary retry may stop it.
+				// The next audit adopts it again, and a later pass stops it.
 				log.Warn("failed terminating a deregistered outdated runner", "err", err)
-				c.reconciler.update(r.ID, func(s *RunnerStatus) { s.RecyclePendingSince = c.now() })
 				continue
 			}
 			replaced++

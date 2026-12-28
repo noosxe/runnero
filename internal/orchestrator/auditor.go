@@ -149,6 +149,7 @@ func (r *Reconciler) Audit(ctx context.Context) (AuditReport, error) {
 			s.Outdated = existing.Outdated
 			s.ReplaceTriedAt = existing.ReplaceTriedAt
 			s.KeptReason = existing.KeptReason
+			s.RegistrationDeleted = existing.RegistrationDeleted
 		} else {
 			// Container was discovered on host but not yet in memory -> adopted
 			// The listing does not show what the runner is doing either
