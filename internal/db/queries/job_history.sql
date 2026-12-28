@@ -111,6 +111,11 @@ SELECT id FROM job_history
 WHERE pool_id = ? AND runner_name = ? AND completed_at IS NULL
 LIMIT 1;
 
+-- name: GetOpenJobStart :one
+SELECT started_at FROM job_history
+WHERE pool_id = ? AND runner_name = ? AND completed_at IS NULL
+LIMIT 1;
+
 -- name: OpenJobLifecycleRow :one
 INSERT INTO job_history (
     pool_id,
@@ -143,10 +148,8 @@ SET completed_at = ?,
 WHERE id = ?
   AND completed_at IS NULL;
 
--- name: CloseStaleOpenJobsSince :execrows
-UPDATE job_history
-SET completed_at = ?,
-    status = 'interrupted'
+-- name: ListStaleOpenJobRows :many
+SELECT id, runner_name FROM job_history
 WHERE completed_at IS NULL
   AND started_at IS NOT NULL
   AND started_at < ?

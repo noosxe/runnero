@@ -70,9 +70,9 @@ All busy-state transitions already funnel through
 
 | Transition | `BusySince` |
 | :--- | :--- |
-| idle → busy (webhook or busy-sync) | set to `now` **only if currently zero** (set-once) |
+| idle → busy (webhook or busy-sync) | set **only if currently zero** (set-once): to `now`, or for an adopted runner to the start of its open job row (§4.4.1) |
 | busy → idle | **unchanged (sticky)** — see §4.4 |
-| adoption/boot sync of an already-busy runner | seed with `SpawnedAt` (conservative, §4.4.1) |
+| adoption/boot sync | none: the listing shows no job; the open job row's start is noted for later (§4.4.1) |
 | re-observation merging (`SyncState`) | preserve known `BusySince` over a zero listing value, same pattern as `SpawnedAt`/`IsBusy`/`OnDemand` today |
 | container exit / untrack | state dropped with the runner |
 
@@ -116,8 +116,8 @@ for _, r := range tracked {
   defensive assert, and the docs/21 §5.2 caveat about idle standbys recording
   nothing becomes moot (harmless to keep).
 - The docs/21 §5.4 belt-and-braces (`CloseStaleOpenJobs` at
-  `2 × max_runner_lifetime_seconds`) is untouched: it is already anchored to
-  the job row's `started_at`, not spawn.
+  `2 × max_runner_lifetime_seconds`) keeps its anchor: the job row's
+  `started_at`, not spawn. It leaves the rows of tracked runners alone (§4.4.1).
 - The timeout row's `started_at` currently passes `r.SpawnedAt`
   (`RecordJobTimeout(..., r.SpawnedAt, now)`); it now passes the same anchor
   used for the kill decision (`BusySince`, spawn fallback), so recorded job
@@ -136,29 +136,41 @@ non-busy runners), or it is a listing race (docs/19 §2.4). Resetting on
 re-flip would let a hung job outlive its limit by one flap cycle. Clearing on
 every unassignment would have the same effect via the next assignment.
 
-#### 4.4.1 Unknown anchor ⇒ spawn (never weaker than today)
+#### 4.4.1 Adopted runners
 
-Two paths produce a busy runner with no anchor, and both fall back to
-`SpawnedAt`:
+Adoption seeds no anchor: the container listing cannot show whether there is a
+job (docs/19 §2.6).
 
-1. **Adoption after restart / boot sync**: a runner already mid-job when this
-   supervisor lifetime first sees it gets `BusySince = SpawnedAt` seeded at
-   adoption. Its deadline is then exactly today's `spawn + L` — the restart
-   case cannot outlive the old semantics.
-2. **Defensive**: any busy runner with a zero anchor at check time falls back
-   to `SpawnedAt` with a warning (should be unreachable given rule 1 and the
-   transition rules; the guarantee must not depend on that belief).
+- While the runner's state is unknown, its deadline is `adoption + L`. At the
+  deadline it is looked into before anything is stopped (docs/19 §2.6): a job
+  found then starts the limit. Otherwise the provider is asked to delete the
+  registration, and a runner showing an agent that waits for a job is kept as an
+  idle one while the provider cannot answer.
+- A job seen is anchored where its open job-history row starts, if it has one:
+  the row carries the runner's name, which is unique per spawn, and a row older
+  than the container is not used. So a restart does not give that job a fresh
+  limit. Without a row it is anchored when first seen, and set-once keeps it
+  there.
+- The stale-row sweep (docs/21 §5.4) leaves the rows of tracked runners open, so
+  such a job ends as `timeout`, however old its row.
+- A runner shown idle has no anchor, and a row noted before is dropped, so its
+  next job gets the whole limit.
+- **Defensive**: a busy runner with no anchor at check time falls back to
+  `SpawnedAt` with a warning.
 
-One case counts from later: a job that the supervisor first sees in the
-container of an adopted runner of unknown state, before a stop (docs/19 §2.6).
-The runner may have waited hours for it, so a spawn-time anchor could end a job
-that has just started. This arises when a deleted pool is drained and in a drain
-shutdown, not in the lifetime check of a live pool.
+The limit of a job is therefore not a strict bound across restarts. The start
+of its row is read at adoption and applied once the runner is shown busy, so the
+deadline of an unknown runner
+counts from the latest adoption: restarts that come more often than `L`, while
+nothing shows the state, postpone it for as long as they go on. A job without a
+row (no webhook or provider listing recorded it, or its pool was deleted, which
+removes the rows) is counted from when it was seen, again after each restart.
 
 Consequence for continuously tracked runners: the deadline moves from
 `spawn + L` to `pickup + L`. Since `pickup ≥ spawn`, busy runners run **at
 least** as long as before — the force-terminate guarantee is preserved
-(hung jobs still die within `L` of pickup, or `L` of spawn worst-case), and
+(a hung job still dies within `L` of pickup while the supervisor keeps
+running; §4.4.1 has what a restart changes), and
 the small intentional extension (the idle prefix no longer eats into the
 job's budget) is the point of the change.
 
@@ -219,8 +231,8 @@ the paths in §4.7 — called out in the migration notes.
   stops the moment the supervisor updates; existing standby containers are
   simply no longer killed at `spawn + L` (nothing to migrate — the next
   natural recycle absorbs them).
-- **Supervisor restart mid-job**: adopted-busy runners keep exactly today's
-  `spawn + L` bound (§4.4.1).
+- **Supervisor restart mid-job**: an adopted runner's job is timed from its
+  open job row, else from when it is seen, never from its spawn (§4.4.1).
 - **Interim mitigation** (pre-ship, from RUN-122): affected pools should
   clear or raise `max_runner_lifetime_seconds` (e.g. `86400`) to stop the
   churn now; after this ships, revert to the intended value.
@@ -245,8 +257,10 @@ existing patterns from `controller_test.go` / `busy_sync_test.go`):
 
 1. Idle standby older than the limit is **not** terminated and keeps serving.
 2. Busy runner terminated once `now - BusySince` exceeds the limit.
-3. Busy runner terminated via spawn fallback when anchor is zero (adoption).
-4. Adoption of an already-busy runner seeds `BusySince = SpawnedAt`.
+3. Busy runner terminated via spawn fallback when anchor is zero.
+4. Adoption seeds no anchor; once the limit has passed since its adoption, a
+   runner of unknown state is looked into before anything stops it, and a job
+   seen later is timed from its open job row.
 5. Webhook `in_progress` sets the anchor; `completed` does not reset it
    (sticky across a flap: busy→idle→busy keeps the earliest anchor).
 6. Busy-sync late detection: anchor = observation time, deadline skews by the

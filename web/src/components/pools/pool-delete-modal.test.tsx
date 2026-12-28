@@ -66,6 +66,8 @@ describe("PoolDeleteModal", () => {
     renderModal({ busyCount: 0, idleCount: 0, unknownCount: 2 });
     expect(screen.getByRole("radio", { name: /drain/i })).toBeChecked();
     expect(screen.getAllByText(/2 unknown/).length).toBeGreaterThan(0);
+    // The time limit ends them too, so the dialog must not promise to keep them.
+    expect(screen.getByText(/that long after the restart that found them/)).toBeInTheDocument();
   });
 
   it("submits drain_graceful=true with the pool id in drain mode", async () => {

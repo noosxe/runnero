@@ -150,7 +150,10 @@ Open rows must not survive forever:
   whose engine listing failed: without the listing every surviving job would
   be misrecorded, and the next boot attempt runs it.
 - Belt-and-braces: a row open longer than `2 × max_runner_lifetime_seconds`
-  (pool-configured, when set) is force-closed as `interrupted` by the audit loop.
+  (pool-configured, when set) is force-closed as `interrupted` by the audit loop,
+  unless its runner is still tracked: a job that survived a restart can be that
+  old, and the runner's stop or reap closes its row. A row whose runner was
+  removed without closing it is swept once the runner is gone.
 
 ### 5.5 Webhook enrichment (fast path, optional)
 

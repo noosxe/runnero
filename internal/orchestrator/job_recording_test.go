@@ -273,6 +273,7 @@ func TestJobRecording_LifetimeKillBusyRunnerRecordsTimeout(t *testing.T) {
 		ID:        "c-runnero-old-busy",
 		Name:      "runnero-old-busy",
 		PoolName:  pool.Name,
+		PoolID:    pool.ID,
 		State:     "running",
 		IsBusy:    true,
 		SpawnedAt: time.Now().UTC().Add(-3 * time.Hour),

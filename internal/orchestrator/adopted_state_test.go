@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -321,12 +322,25 @@ func TestAdopted_UnknownRunnersKeepPoolSize(t *testing.T) {
 	}
 }
 
+// forgetting lists only the runners that are still registered.
+type forgetting struct{ *mockGitProvider }
+
+func (p forgetting) ListRunners(ctx context.Context, scope provider.RegistrationScope, targetURL string) ([]provider.RemoteRunnerStatus, error) {
+	listed, err := p.mockGitProvider.ListRunners(ctx, scope, targetURL)
+	p.deregMu.Lock()
+	defer p.deregMu.Unlock()
+	return slices.DeleteFunc(slices.Clone(listed), func(r provider.RemoteRunnerStatus) bool {
+		return slices.Contains(p.deregistered, r.Name)
+	}), err
+}
+
 // A runner whose stop fails after its registration was removed is still known
 // to be idle when the next audit lists it again, so the stop is retried.
 func TestAdopted_FailedStopIsRetried(t *testing.T) {
 	h := newRestartHarness(t)
 	h.pool.MinIdleRunners = 0
 	h.repo.pools = []db.RunnerPool{h.pool}
+	h.gitProv = forgetting{h.prov}
 	stop := h.engine.TerminateRunnerFn
 	failed := false
 	h.engine.TerminateRunnerFn = func(ctx context.Context, id string) error {
@@ -400,3 +414,238 @@ func TestAdopted_PoolEditReplacesRunnerTheProviderRemoves(t *testing.T) {
 }
 
 var _ orchestrator.JobProbe = (*orchestrator.MockContainerProvider)(nil)
+
+// age moves the adoption of a tracked runner into the past.
+func age(t *testing.T, rec *orchestrator.Reconciler, poolID int64, containerID string, by time.Duration) {
+	t.Helper()
+	for _, r := range rec.TrackedPoolRunners(poolID) {
+		if r.ID == containerID {
+			r.AdoptedAt = r.AdoptedAt.Add(-by)
+			rec.TrackRunner(r)
+			return
+		}
+	}
+	t.Fatalf("runner %s is not tracked", containerID)
+}
+
+func trackedByID(rec *orchestrator.Reconciler, poolID int64, containerID string) (orchestrator.RunnerStatus, bool) {
+	for _, r := range rec.TrackedPoolRunners(poolID) {
+		if r.ID == containerID {
+			return r, true
+		}
+	}
+	return orchestrator.RunnerStatus{}, false
+}
+
+// A container whose agent a job has killed stays up and is never listed again.
+// The pool's lifetime limit frees its slot, counted from the adoption.
+func TestAdopted_UnknownRunnerHasTheLifetimeLimit(t *testing.T) {
+	h := newRestartHarness(t) // spawned 10 minutes ago
+	h.pool.MaxRunnerLifetimeSeconds = 3600
+	h.repo.pools = []db.RunnerPool{h.pool}
+	h.prov.listErr = errors.New("503")
+	ctrl, rec := h.lifetime(nil)
+	ctx := context.Background()
+
+	age(t, rec, h.pool.ID, adoptedBusy, 59*time.Minute)
+	if err := ctrl.CheckHungRunners(ctx); err != nil {
+		t.Fatalf("CheckHungRunners: %v", err)
+	}
+	if got := h.terminatedIDs(); len(got) != 0 {
+		t.Fatalf("stopped before the limit was up: %v", got)
+	}
+
+	age(t, rec, h.pool.ID, adoptedBusy, 2*time.Minute)
+	if err := ctrl.CheckHungRunners(ctx); err != nil {
+		t.Fatalf("CheckHungRunners: %v", err)
+	}
+	if got := h.terminatedIDs(); !slices.Equal(got, []string{adoptedBusy}) {
+		t.Errorf("terminated = %v, want only %s", got, adoptedBusy)
+	}
+}
+
+func TestAdopted_UnknownRunnerOfDeletedPoolHasTheBackstop(t *testing.T) {
+	h := newRestartHarness(t)
+	h.prov.listErr = errors.New("503")
+	ctrl, rec := h.lifetime(nil)
+	ctx := context.Background()
+	h.deletePool()
+	ctrl.DrainPool(ctx, h.pool.ID, h.pool.Name, 0, true)
+
+	age(t, rec, h.pool.ID, adoptedBusy, orchestrator.DefaultDrainBackstop+time.Minute)
+	if err := ctrl.CheckHungRunners(ctx); err != nil {
+		t.Fatalf("CheckHungRunners: %v", err)
+	}
+	if got := h.terminatedIDs(); !slices.Equal(got, []string{adoptedBusy}) {
+		t.Errorf("terminated = %v, want only %s", got, adoptedBusy)
+	}
+}
+
+// A job seen later starts its clock when it is first seen, and only then.
+func TestAdopted_LaterJobStartsTheClockOnce(t *testing.T) {
+	h := newRestartHarness(t)
+	for id, r := range h.live {
+		r.SpawnedAt = time.Now().Add(-5 * time.Hour)
+		h.live[id] = r
+	}
+	h.pool.MaxRunnerLifetimeSeconds = 3600
+	h.repo.pools = []db.RunnerPool{h.pool}
+	h.prov.listErr = errors.New("503")
+	ctrl, rec := h.lifetime(nil)
+	ctx := context.Background()
+
+	age(t, rec, h.pool.ID, adoptedBusy, 50*time.Minute)
+	before := time.Now()
+	rec.MarkRunnerBusy(adoptedBusy, true)
+	first, _ := trackedByID(rec, h.pool.ID, adoptedBusy)
+	if first.BusySince.Before(before) {
+		t.Errorf("clock starts at %v, want when the job was seen", first.BusySince)
+	}
+	rec.MarkRunnerBusy(adoptedBusy, false)
+	rec.MarkRunnerBusy(adoptedBusy, true)
+	if again, _ := trackedByID(rec, h.pool.ID, adoptedBusy); !again.BusySince.Equal(first.BusySince) {
+		t.Errorf("further evidence moved the clock from %v to %v", first.BusySince, again.BusySince)
+	}
+	if err := ctrl.CheckHungRunners(ctx); err != nil {
+		t.Fatalf("CheckHungRunners: %v", err)
+	}
+	if got := h.terminatedIDs(); len(got) != 0 {
+		t.Errorf("stopped a job that was just seen: %v", got)
+	}
+}
+
+// A runner shown idle has not started its job, so the next one gets the whole
+// limit however old the container is.
+func TestAdopted_IdleRunnersNextJobGetsTheWholeLimit(t *testing.T) {
+	h := newRestartHarness(t)
+	for id, r := range h.live {
+		r.SpawnedAt = time.Now().Add(-5 * time.Hour)
+		h.live[id] = r
+	}
+	h.pool.MaxRunnerLifetimeSeconds = 3600
+	h.repo.pools = []db.RunnerPool{h.pool}
+	ctrl, rec := h.lifetime(nil)
+
+	rec.MarkRunnerBusy(adoptedIdle1, true)
+	if err := ctrl.CheckHungRunners(context.Background()); err != nil {
+		t.Fatalf("CheckHungRunners: %v", err)
+	}
+	if slices.Contains(h.terminatedIDs(), adoptedIdle1) {
+		t.Error("job ended at once by a limit counted from the spawn")
+	}
+}
+
+// The drain timeout can expire while a stop is still looking into the container.
+func TestAdopted_DrainTimeoutDuringTheLastLook(t *testing.T) {
+	h := newRestartHarness(t)
+	h.prov.listErr = errors.New("503")
+	var looks atomic.Int32
+	h.engine.RunnerHasJobFn = func(_ context.Context, id string) (bool, error) {
+		if id != adoptedIdle1 {
+			return true, nil
+		}
+		if looks.Add(1) == 1 {
+			return false, nil
+		}
+		time.Sleep(400 * time.Millisecond)
+		return true, nil
+	}
+	ctrl := h.drainLifetime(100 * time.Millisecond)
+
+	<-drainShutdown(t, ctrl)
+	if got := h.terminatedIDs(); !slices.Contains(got, adoptedIdle1) {
+		t.Errorf("runner outlived the drain timeout, terminated = %v", got)
+	}
+}
+
+// A hard delete whose drain could not stop a runner still wants it stopped.
+func TestAdopted_DrainShutdownStopsWhatAHardDeleteCouldNot(t *testing.T) {
+	h := newRestartHarness(t)
+	h.prov.listErr = errors.New("503")
+	h.hasJob(adoptedBusy)
+	var hung atomic.Bool
+	stop := h.engine.TerminateRunnerFn
+	h.engine.TerminateRunnerFn = func(ctx context.Context, id string) error {
+		if id == adoptedBusy && hung.CompareAndSwap(false, true) {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return stop(ctx, id)
+	}
+	ctrl := h.drainLifetime(time.Second)
+	ctrl.SetRemovalTimeoutForTest(50 * time.Millisecond)
+	h.deletePool()
+	ctrl.DrainPool(context.Background(), h.pool.ID, h.pool.Name, 0, false)
+	if slices.Contains(h.terminatedIDs(), adoptedBusy) {
+		t.Fatal("the first stop was meant to hang")
+	}
+
+	<-drainShutdown(t, ctrl)
+	if !slices.Contains(h.terminatedIDs(), adoptedBusy) {
+		t.Error("runner of a hard-deleted pool survived the drain shutdown")
+	}
+}
+
+// failingIdle counts the conditional deregistrations and fails them all.
+type failingIdle struct {
+	*mockGitProvider
+	calls *atomic.Int32
+}
+
+func (p failingIdle) DeregisterIdleRunner(context.Context, provider.RegistrationScope, string, string) error {
+	p.calls.Add(1)
+	return errors.New("502")
+}
+
+// An overdue recycle of a runner of unknown state removes nothing, so it must
+// not be asked about on every cycle: that would hold back its whole target.
+func TestAdopted_OverdueRecycleHonoursTheHold(t *testing.T) {
+	h := newRestartHarness(t)
+	h.prov.listErr = errors.New("503")
+	var calls atomic.Int32
+	h.gitProv = failingIdle{h.prov, &calls}
+	ctrl, _ := h.lifetime(nil)
+	now := time.Now()
+	ctrl.SetClockForTest(func() time.Time { return now })
+	ctx := context.Background()
+	if err := ctrl.RecycleIdleRunners(ctx, h.pool.ID); err != nil {
+		t.Fatalf("RecycleIdleRunners: %v", err)
+	}
+	now = now.Add(11 * time.Minute)
+	if err := ctrl.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	after := calls.Load()
+	for range 3 {
+		now = now.Add(time.Second)
+		if err := ctrl.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+	}
+	if got := calls.Load(); got != after {
+		t.Errorf("%d more calls within the hold", got-after)
+	}
+}
+
+// A task container is no runner: there is no state to learn about it.
+func TestAdopted_TaskContainersAreNotRunnersOfUnknownState(t *testing.T) {
+	h := newRestartHarness(t)
+	h.prov.listErr = errors.New("503")
+	h.live["task"] = orchestrator.RunnerStatus{
+		ID: "task", Name: "runnero-restart-pool-task", PoolID: h.pool.ID, PoolName: h.pool.Name,
+		State: "running", SpawnedAt: time.Now(), Task: true,
+	}
+	ctrl := h.drainLifetime(time.Second)
+	for _, r := range ctrl.PoolRunners(h.pool.ID) {
+		if r.ID == "task" && r.StateUnknown {
+			t.Error("task reported as a runner of unknown state")
+		}
+	}
+
+	done := drainShutdown(t, ctrl)
+	time.Sleep(300 * time.Millisecond)
+	if !slices.Contains(h.terminatedIDs(), "task") {
+		t.Error("task was waited for")
+	}
+	<-done
+}

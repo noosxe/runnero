@@ -68,6 +68,7 @@ func (c *PoolController) runScheduledReconcile() {
 // a goroutine bgWG counts may call it.
 func (c *PoolController) reconcileInBackground(ctx context.Context) error {
 	hung, err := c.reconcileCycle(ctx)
+	hung = c.startDeadlineChecks(hung)
 	if len(hung) > 0 {
 		c.bgWG.Add(1)
 		go func() {

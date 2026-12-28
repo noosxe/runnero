@@ -139,6 +139,10 @@ func (r *Reconciler) Audit(ctx context.Context) (AuditReport, error) {
 			}
 			// Supervisor-only state the host listing never reports.
 			s.StateUnknown = existing.StateUnknown
+			s.AdoptedAt = existing.AdoptedAt
+			s.DeadlineRetryAt = existing.DeadlineRetryAt
+			s.IdleByContainer = existing.IdleByContainer
+			s.JobStartedAt = existing.JobStartedAt
 			s.UnknownWarned = existing.UnknownWarned
 			s.RecyclePendingSince = existing.RecyclePendingSince
 			s.DeregisterFailedAt = existing.DeregisterFailedAt
@@ -147,16 +151,12 @@ func (r *Reconciler) Audit(ctx context.Context) (AuditReport, error) {
 			s.KeptReason = existing.KeptReason
 		} else {
 			// Container was discovered on host but not yet in memory -> adopted
-			// docs/23 §4.4.1: the host listing cannot report busy state, so every
-			// adopted running container gets the conservative spawn anchor. A runner
-			// already mid-job at adoption thus keeps exactly the pre-docs/23
-			// spawn+lifetime bound; set-once semantics then keep it there for the
-			// container's life.
-			if s.State == "running" && !s.SpawnedAt.IsZero() {
-				s.BusySince = s.SpawnedAt
-			}
-			// The listing does not show what the runner is doing either.
-			s.StateUnknown = true
+			// The listing does not show what the runner is doing either
+			// (docs/19 §2.6). Until something does, its lifetime limit counts
+			// from here; a job's clock starts when it is first seen (docs/23
+			// §4.4.1). A task container is no runner: there is nothing to learn.
+			s.StateUnknown = !s.Task
+			s.AdoptedAt = time.Now().UTC()
 			report.Adopted = append(report.Adopted, s)
 		}
 
@@ -315,14 +315,42 @@ func (r *Reconciler) MarkRunnerBusy(runnerNameOrID string, busy bool) {
 			if status.ID == runnerNameOrID || status.Name == runnerNameOrID {
 				status.IsBusy = busy
 				status.StateUnknown = false
-				if busy && status.BusySince.IsZero() {
-					status.BusySince = time.Now().UTC()
+				status.IdleByContainer = false
+				now := time.Now().UTC()
+				switch {
+				case !busy:
+					status.JobStartedAt = time.Time{} // that job is over
+				case !status.BusySince.IsZero():
+				case !status.JobStartedAt.IsZero() && status.JobStartedAt.Before(now):
+					status.BusySince = status.JobStartedAt
+				default:
+					status.BusySince = now
 				}
 				poolMap[id] = status
 				return
 			}
 		}
 	}
+}
+
+// markIdleByContainer records that the container of a runner of unknown state
+// showed it waiting for a job, so that a job row left open is not the current
+// job's. It does nothing once something else has said what the runner is doing.
+func (r *Reconciler) markIdleByContainer(containerID string) {
+	r.update(containerID, func(s *RunnerStatus) {
+		if s.StateUnknown {
+			s.StateUnknown, s.IsBusy, s.IdleByContainer = false, false, true
+			s.JobStartedAt = time.Time{}
+		}
+	})
+}
+
+// lookup returns the tracked runner with the given container id.
+func (r *Reconciler) lookup(poolID int64, containerID string) (RunnerStatus, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	status, ok := r.tracked[poolID][containerID]
+	return status, ok
 }
 
 // update applies fn to the tracked runner with the given container id.

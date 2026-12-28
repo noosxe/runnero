@@ -92,7 +92,7 @@ func TestDaemonDrainShutdownTerminatesRunners(t *testing.T) {
 	validKeyEnv(t)
 	t.Setenv("SUPERVISOR_SHUTDOWN_MODE", "drain")
 	fake := setFakeDocker(t)
-	fake.SetProcesses("/home/runner/actions-runner/bin/Runner.Listener run")
+	fake.SetProcesses("Runner.Listener")
 
 	runDaemonUntilReady(t, fake)
 
