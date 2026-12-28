@@ -414,7 +414,8 @@ func (c *PoolController) replenishIdleStandby(ctx context.Context, p *db.RunnerP
 				continue
 			}
 			active++
-			if !r.available() {
+			// One in an unknown state may well be the standby (docs/19 §2.6).
+			if !r.standby() {
 				continue
 			}
 			if backfillNormalized == "" {

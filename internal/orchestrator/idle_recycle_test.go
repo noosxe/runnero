@@ -51,15 +51,14 @@ func newRecycleFixture(t *testing.T, timeout time.Duration, runners ...orchestra
 	return f
 }
 
-// adopt replaces the engine's live set and re-audits so the reconciler tracks it.
+// adopt replaces the engine's live set and re-audits so the reconciler tracks
+// it, in the state given: these runners' state is known.
 func (f *recycleFixture) adopt(t *testing.T, runners ...orchestrator.RunnerStatus) {
 	t.Helper()
 	f.mu.Lock()
 	f.live = runners
 	f.mu.Unlock()
-	if _, err := f.reconciler.RebuildState(context.Background()); err != nil {
-		t.Fatalf("RebuildState failed: %v", err)
-	}
+	showAdopted(t, f.reconciler)
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {

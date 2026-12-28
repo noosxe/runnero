@@ -53,6 +53,7 @@ func newVetoHarness(t *testing.T, minIdle int64, fleet []orchestrator.RunnerStat
 		ProviderResolver: resolver,
 		Reconciler:       reconciler,
 	})
+	showAdopted(t, reconciler)
 	return ctrl, mockEngine, reconciler, gitProv
 }
 

@@ -549,6 +549,13 @@ func TestPoolServiceListRunnersAndTerminate(t *testing.T) {
 			IPAddress: "172.18.0.3",
 			IsBusy:    false,
 		},
+		{
+			ID:           "cnt-gamma",
+			Name:         "runnero-runner-gamma",
+			PoolName:     "runner-mgmt-pool",
+			State:        "running",
+			StateUnknown: true,
+		},
 	}
 
 	srv := server.New(server.Options{
@@ -618,11 +625,14 @@ func TestPoolServiceListRunnersAndTerminate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListRunners failed: %v", err)
 	}
-	if len(listRes.Msg.Runners) != 2 {
-		t.Fatalf("expected 2 runners, got %d", len(listRes.Msg.Runners))
+	if len(listRes.Msg.Runners) != 3 {
+		t.Fatalf("expected 3 runners, got %d", len(listRes.Msg.Runners))
 	}
-	if listRes.Msg.Runners[0].Status != "busy" || listRes.Msg.Runners[1].Status != "idle" {
-		t.Errorf("runner statuses mismatch: %+v", listRes.Msg.Runners)
+	// A runner whose state nothing has shown is not reported as idle.
+	for i, want := range []string{"busy", "idle", "running"} {
+		if got := listRes.Msg.Runners[i].Status; got != want {
+			t.Errorf("runner %d status = %q, want %q", i, got, want)
+		}
 	}
 
 	// Terminate cnt-alpha
@@ -640,13 +650,13 @@ func TestPoolServiceListRunnersAndTerminate(t *testing.T) {
 		t.Errorf("expected success=true")
 	}
 
-	// Verify only cnt-beta remains
+	// Verify cnt-alpha is gone
 	listRes2, err := client.ListRunners(ctx, listReq)
 	if err != nil {
 		t.Fatalf("second ListRunners failed: %v", err)
 	}
-	if len(listRes2.Msg.Runners) != 1 || listRes2.Msg.Runners[0].ContainerId != "cnt-beta" {
-		t.Fatalf("expected only cnt-beta to remain, got: %+v", listRes2.Msg.Runners)
+	if len(listRes2.Msg.Runners) != 2 || listRes2.Msg.Runners[0].ContainerId != "cnt-beta" {
+		t.Fatalf("expected cnt-alpha to be gone, got: %+v", listRes2.Msg.Runners)
 	}
 }
 

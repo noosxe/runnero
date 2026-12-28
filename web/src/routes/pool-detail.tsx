@@ -222,6 +222,8 @@ export function PoolDetailPage({ tab }: { tab: PoolDetailTab }) {
 
   const activeInstances = runners?.filter((r) => r.status === "busy").length ?? 0;
   const idleInstances = runners?.filter((r) => r.status === "idle").length ?? 0;
+  // "running" is a runner not yet known to be idle or busy.
+  const unknownInstances = runners?.filter((r) => r.status === "running").length ?? 0;
 
   return (
     <div className="flex flex-col gap-6">
@@ -662,6 +664,7 @@ export function PoolDetailPage({ tab }: { tab: PoolDetailTab }) {
           poolName={pool.name}
           busyCount={activeInstances}
           idleCount={idleInstances}
+          unknownCount={unknownInstances}
           maxRunnerLifetimeSeconds={Number(pool.maxRunnerLifetimeSeconds ?? 0)}
         />
       )}

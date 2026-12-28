@@ -60,6 +60,9 @@ func TestPoolServiceUpdatePoolDoesNotBlockOnRecycle(t *testing.T) {
 	if _, err := reconciler.RebuildState(ctx); err != nil {
 		t.Fatalf("RebuildState failed: %v", err)
 	}
+	// Seen to be idle: a recycle leaves a runner of unknown state alone.
+	reconciler.MarkRunnerBusy("idle-1", false)
+	reconciler.MarkRunnerBusy("idle-2", false)
 
 	release := make(chan struct{})
 	started := make(chan struct{}, 4)

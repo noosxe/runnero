@@ -119,6 +119,7 @@ func newSkipHarness(t *testing.T, minIdle int64) *skipHarness {
 		DataDir: h.dataDir, RemovalLog: orchestrator.NewRemovalLogger(h.dataDir, "boot"),
 	})
 	h.ctrl.SetClockForTest(func() time.Time { return h.now })
+	showAdopted(t, h.rec)
 	return h
 }
 
@@ -683,6 +684,7 @@ func TestIdleDrain_FailingRunnersDoNotStarveOthers(t *testing.T) {
 	third := h.fleet[0]
 	third.ID, third.Name = "r-c", "runnero-skip-c"
 	h.fleet = append(h.fleet, third)
+	showAdopted(t, h.rec)
 	h.gitProv.deregErrByName = map[string]error{"runnero-skip-a": errForbidden, "runnero-skip-b": errForbidden}
 	h.bootSettled(t)
 	for range 2 {
@@ -745,6 +747,7 @@ func TestDieEvent_SharesOneBudget(t *testing.T) {
 		r.ID, r.Name = "r-"+name, "runnero-skip-"+name
 		h.fleet = append(h.fleet, r)
 	}
+	showAdopted(t, h.rec)
 	h.bootSettled(t)
 	h.gitProv.deregErr = errForbidden
 	h.recycle(t)

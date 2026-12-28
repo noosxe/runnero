@@ -15,7 +15,12 @@ vi.mock("../../lib/api/query-hooks", () => ({
 
 vi.mock("@tanstack/react-router", () => createRouterMock({ useNavigate: () => mockNavigate }));
 
-function renderModal(overrides?: { busyCount?: number; idleCount?: number; maxLifetime?: number }) {
+function renderModal(overrides?: {
+  busyCount?: number;
+  idleCount?: number;
+  unknownCount?: number;
+  maxLifetime?: number;
+}) {
   return render(
     <PoolDeleteModal
       isOpen
@@ -24,6 +29,7 @@ function renderModal(overrides?: { busyCount?: number; idleCount?: number; maxLi
       poolName="kraken-runners"
       busyCount={overrides?.busyCount ?? 0}
       idleCount={overrides?.idleCount ?? 2}
+      unknownCount={overrides?.unknownCount}
       maxRunnerLifetimeSeconds={overrides?.maxLifetime}
     />,
   );
@@ -54,6 +60,12 @@ describe("PoolDeleteModal", () => {
     renderModal({ busyCount: 0, idleCount: 3 });
     expect(screen.getByRole("radio", { name: /terminate everything/i })).toBeChecked();
     expect(screen.getByRole("radio", { name: /drain/i })).not.toBeChecked();
+  });
+
+  it("preselects graceful drain for runners in an unknown state", () => {
+    renderModal({ busyCount: 0, idleCount: 0, unknownCount: 2 });
+    expect(screen.getByRole("radio", { name: /drain/i })).toBeChecked();
+    expect(screen.getAllByText(/2 unknown/).length).toBeGreaterThan(0);
   });
 
   it("submits drain_graceful=true with the pool id in drain mode", async () => {

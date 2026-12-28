@@ -47,6 +47,7 @@ type mockDockerAPI struct {
 	containerStopFn   func(ctx context.Context, containerID string, options client.ContainerStopOptions) (client.ContainerStopResult, error)
 	containerRemoveFn func(ctx context.Context, containerID string, options client.ContainerRemoveOptions) (client.ContainerRemoveResult, error)
 	containerListFn   func(ctx context.Context, options client.ContainerListOptions) (client.ContainerListResult, error)
+	containerTopFn    func(ctx context.Context, containerID string, options client.ContainerTopOptions) (client.ContainerTopResult, error)
 	containerLogsFn   func(ctx context.Context, containerID string, options client.ContainerLogsOptions) (client.ContainerLogsResult, error)
 	containersPruneFn func(ctx context.Context, opts client.ContainerPruneOptions) (client.ContainerPruneResult, error)
 	eventsFn          func(ctx context.Context, options client.EventsListOptions) client.EventsResult
@@ -160,6 +161,13 @@ func (m *mockDockerAPI) ImagePull(ctx context.Context, refStr string, options cl
 		return m.imagePullFn(ctx, refStr, options)
 	}
 	return nopPullResponse{io.NopCloser(strings.NewReader(""))}, nil
+}
+
+func (m *mockDockerAPI) ContainerTop(ctx context.Context, containerID string, options client.ContainerTopOptions) (client.ContainerTopResult, error) {
+	if m.containerTopFn != nil {
+		return m.containerTopFn(ctx, containerID, options)
+	}
+	return client.ContainerTopResult{}, nil
 }
 
 var _ docker.APIClient = (*mockDockerAPI)(nil)

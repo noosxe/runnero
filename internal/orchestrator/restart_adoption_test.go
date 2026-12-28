@@ -21,6 +21,8 @@ type restartHarness struct {
 	repo   *mockPoolRepo
 	prov   *mockGitProvider
 	engine *orchestrator.MockContainerProvider
+	// gitProv, when set, is the provider the controller gets instead of prov.
+	gitProv provider.GitProvider
 
 	mu         sync.Mutex
 	live       map[string]orchestrator.RunnerStatus
@@ -28,6 +30,13 @@ type restartHarness struct {
 }
 
 const restartTarget = "https://github.com/owner/restart-repo"
+
+func (h *restartHarness) provider() provider.GitProvider {
+	if h.gitProv != nil {
+		return h.gitProv
+	}
+	return h.prov
+}
 
 func newRestartHarness(t *testing.T) *restartHarness {
 	t.Helper()
@@ -92,7 +101,7 @@ func (h *restartHarness) lifetime(rec *mockJobRecorder) (*orchestrator.PoolContr
 	opts := orchestrator.ControllerOptions{
 		DB:               h.repo,
 		ContainerEngine:  h.engine,
-		ProviderResolver: &mockGitProviderResolver{providers: map[int64]provider.GitProvider{1: h.prov}},
+		ProviderResolver: &mockGitProviderResolver{providers: map[int64]provider.GitProvider{1: h.provider()}},
 		Reconciler:       reconciler,
 		GlobalMaxRunners: 10,
 		Interval:         time.Hour,
@@ -180,29 +189,25 @@ func TestRestart_DetachThenAdopt(t *testing.T) {
 	}
 }
 
-// TestRestart_BusyVetoHoldsWithoutForgeListing covers the RUN-182 startup
-// window: adopted runners start out locally idle, and if the forge listing
-// is unavailable a scale-down could pick the mid-job runner. The provider's
-// busy veto must preserve it and re-mark it busy.
-func TestRestart_BusyVetoHoldsWithoutForgeListing(t *testing.T) {
+// A restart while the forge cannot list runners leaves nothing to say what the
+// adopted runners are doing, so scale-down takes none of them: they are not
+// known to be idle (docs/19 §2.6).
+func TestRestart_NothingIsDrainedWithoutForgeListing(t *testing.T) {
 	h := newRestartHarness(t)
 	h.pool.MinIdleRunners = 0
 	h.repo.pools = []db.RunnerPool{h.pool}
 	h.prov.listErr = context.DeadlineExceeded
-	h.prov.deregErrByName = map[string]error{"runnero-restart-pool-busy": provider.ErrRunnerBusy}
 
 	_, reconciler := h.lifetime(nil)
 
-	if h.prov.deregCalls == 0 {
-		t.Fatal("scale-down never consulted the provider: the veto path was not exercised")
+	if h.prov.deregCalls != 0 {
+		t.Errorf("runners in an unknown state were deregistered: %v", h.prov.deregistered)
 	}
-	for _, id := range h.terminatedIDs() {
-		if id == "cnt-runnero-restart-pool-busy" {
-			t.Fatal("busy runner terminated despite the provider's busy veto")
-		}
+	if got := h.terminatedIDs(); len(got) != 0 {
+		t.Errorf("runners in an unknown state were terminated: %v", got)
 	}
-	if !busyOf(reconciler, h.pool.ID, "runnero-restart-pool-busy") {
-		t.Error("vetoed runner must be re-marked busy")
+	if got := len(reconciler.TrackedPoolRunners(h.pool.ID)); got != 3 {
+		t.Errorf("tracked runners = %d, want all 3", got)
 	}
 }
 

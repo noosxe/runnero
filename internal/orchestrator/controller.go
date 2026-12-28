@@ -989,6 +989,9 @@ func (c *PoolController) terminateHungRunner(ctx context.Context, poolID int64, 
 // happened, so the runner is still tracked and no removal is recorded.
 var errStopCutOff = errors.New("runner stop cut off")
 
+// errKeptForJob marks a runner that was not stopped after all (stillIdle).
+var errKeptForJob = errors.New("runner kept: it may have a job")
+
 // removalOpts carries the per-path context for terminateAndRecord.
 type removalOpts struct {
 	poolID      int64
@@ -998,6 +1001,8 @@ type removalOpts struct {
 	deregErr    error  // deregisterRunner result (nil = ok or does not apply)
 	untrack     bool   // remove the runner from reconciler tracking after termination
 	skipCapture string // non-empty: capture is skipped and this reason is recorded
+	// stillIdle, when set, is asked right before the stop; false keeps the runner.
+	stillIdle func(context.Context) bool
 	// beforeStop, when set, runs between the log capture and the stop.
 	beforeStop func(logPath string)
 }
@@ -1044,6 +1049,10 @@ func (c *PoolController) terminateAndRecord(ctx context.Context, o removalOpts) 
 
 	if o.beforeStop != nil {
 		o.beforeStop(capture.File)
+	}
+
+	if o.stillIdle != nil && !o.stillIdle(ctx) {
+		return capture.File, errKeptForJob
 	}
 
 	termErr := error(nil)
@@ -1451,7 +1460,7 @@ func (c *PoolController) DetachShutdown(ctx context.Context) error {
 	c.state = StateStopped
 	c.mu.Unlock()
 
-	busy, idle := 0, 0
+	busy, idle, unknown := 0, 0, 0
 	if c.reconciler != nil {
 		c.reconciler.mu.RLock()
 		for _, poolMap := range c.reconciler.tracked {
@@ -1459,9 +1468,12 @@ func (c *PoolController) DetachShutdown(ctx context.Context) error {
 				if r.State != "running" {
 					continue
 				}
-				if r.IsBusy {
+				switch {
+				case r.IsBusy:
 					busy++
-				} else {
+				case r.StateUnknown:
+					unknown++
+				default:
 					idle++
 				}
 			}
@@ -1469,7 +1481,7 @@ func (c *PoolController) DetachShutdown(ctx context.Context) error {
 		c.reconciler.mu.RUnlock()
 	}
 	c.logger.Info("detached from runner containers; they keep running and are adopted on next boot",
-		"busy", busy, "idle", idle)
+		"busy", busy, "idle", idle, "unknown", unknown)
 	return nil
 }
 
@@ -1505,7 +1517,7 @@ func (c *PoolController) GracefulShutdown(ctx context.Context) error {
 
 	// Idle runners of pools nothing is draining need not wait for the drains.
 	c.provisionMu.Lock()
-	idle, _ := c.shutdownTargets(stops.begun)
+	idle, _ := c.shutdownTargets(stops.started())
 	c.provisionMu.Unlock()
 	idle = slices.DeleteFunc(idle, func(r RunnerStatus) bool { return c.drainScheduled(r.PoolID) })
 	c.startStops(ctx, stops, idle, "idle")
@@ -1525,11 +1537,22 @@ func (c *PoolController) GracefulShutdown(ctx context.Context) error {
 
 	// 1. Terminate the remaining IDLE runners immediately (in parallel: each
 	// stop can take seconds, and the daemon's shutdown budget is shared).
-	idle, activeRunners := c.shutdownTargets(stops.begun)
+	idle, activeRunners := c.shutdownTargets(stops.started())
 	c.startStops(ctx, stops, idle, "idle")
 
-	if len(activeRunners) > 0 {
-		c.logger.Info("waiting for active runners to complete", "count", len(activeRunners), "timeout", timeout)
+	// Those in an unknown state are waited for like busy ones, unless their
+	// container shows that they have no job.
+	c.stopIdleUnknown(ctx, stops, activeRunners)
+	_, waitedFor := c.shutdownTargets(stops.started())
+	if len(waitedFor) == 0 {
+		// Nothing left to wait for, unless one of those got a job before its
+		// stop.
+		stops.wg.Wait()
+		_, waitedFor = c.shutdownTargets(stops.started())
+	}
+
+	if len(waitedFor) > 0 {
+		c.logger.Info("waiting for active runners to complete", "count", len(waitedFor), "timeout", timeout)
 
 		// 2. Poll active containers every shutdownPollInterval up to the drain
 		// timeout. The jobs ran on while the shutdown waited for background
@@ -1564,6 +1587,8 @@ func (c *PoolController) GracefulShutdown(ctx context.Context) error {
 				if c.TotalActiveRunners() == 0 {
 					break waiting
 				}
+				_, waitedFor := c.shutdownTargets(stops.started())
+				c.stopIdleUnknown(ctx, stops, waitedFor)
 				c.logger.Info("active runners still in progress", "remaining", c.TotalActiveRunners())
 			}
 		}
@@ -1595,8 +1620,52 @@ func drainWaitLimit(ctx context.Context, timeout time.Duration) time.Duration {
 // where it starts, so one the engine hangs on delays nothing else.
 type shutdownStops struct {
 	wg    sync.WaitGroup
-	slots chan struct{}   // for the stops of idle runners
+	slots chan struct{} // for the stops of idle runners
+	mu    sync.Mutex
 	begun map[string]bool // runners a stop was started for; no later pass starts another
+	force atomic.Bool     // the wait is over: every runner is stopped
+}
+
+// started returns a copy of the runners a stop was started for.
+func (s *shutdownStops) started() map[string]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.begun)
+}
+
+func (s *shutdownStops) setStarted(id string, started bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if started {
+		s.begun[id] = true
+	} else {
+		delete(s.begun, id)
+	}
+}
+
+// stopIdleUnknown stops the runners in an unknown state whose container shows
+// that they have no job.
+func (c *PoolController) stopIdleUnknown(ctx context.Context, stops *shutdownStops, runners []RunnerStatus) {
+	var unknown []RunnerStatus
+	for _, r := range runners {
+		if r.StateUnknown {
+			unknown = append(unknown, r)
+		}
+	}
+	// In parallel: an engine that hangs on one must not eat up the wait.
+	var wg sync.WaitGroup
+	idle := make([]bool, len(unknown))
+	for i, r := range unknown {
+		wg.Go(func() { idle[i], _ = c.mayStop(ctx, r) })
+	}
+	wg.Wait()
+	var confirmed []RunnerStatus
+	for i, r := range unknown {
+		if idle[i] {
+			confirmed = append(confirmed, r)
+		}
+	}
+	c.startStops(ctx, stops, confirmed, "idle")
 }
 
 // shutdownTargets splits the running runners a drain shutdown has not begun to
@@ -1620,7 +1689,7 @@ func (c *PoolController) shutdownTargets(begun map[string]bool) (stopNow, busy [
 	for _, r := range running {
 		switch {
 		case begun[r.ID]:
-		case !r.IsBusy || c.couldNotStop(r.ID):
+		case r.knownIdle() || c.couldNotStop(r.ID):
 			stopNow = append(stopNow, r)
 		default:
 			busy = append(busy, r)
@@ -1635,7 +1704,7 @@ func (c *PoolController) shutdownTargets(begun map[string]bool) (stopNow, busy [
 // poll for finished jobs leaves it alone. kind labels the log.
 func (c *PoolController) startStops(ctx context.Context, stops *shutdownStops, runners []RunnerStatus, kind string) {
 	for _, r := range runners {
-		stops.begun[r.ID] = true
+		stops.setStarted(r.ID, true)
 		c.markStopping(r.ID)
 	}
 	stopRunners(&stops.wg, stops.slots, runners, func(r RunnerStatus) {
@@ -1644,9 +1713,32 @@ func (c *PoolController) startStops(ctx context.Context, stops *shutdownStops, r
 		// Shutdown is explicitly best-effort (docs/25): a busy veto here
 		// must not block teardown, the ghost sweep reconciles leftovers.
 		deregErr := c.deregisterRunner(ctx, r)
-		_, err := c.terminateAndRecord(ctx, removalOpts{
-			r: r, reason: RemovalReasonShutdown, deregErr: deregErr,
-		})
+		opts := removalOpts{r: r, reason: RemovalReasonShutdown, deregErr: deregErr}
+		// The container alone showed this one to be idle, and the force pass
+		// stops whatever it shows.
+		if r.StateUnknown && kind != "force" {
+			opts.stillIdle = func(ctx context.Context) bool {
+				if stops.force.Load() {
+					return true
+				}
+				if errors.Is(deregErr, provider.ErrRunnerBusy) {
+					c.reconciler.MarkRunnerBusy(r.ID, true)
+					return false
+				}
+				// Without its registration it takes no job any more.
+				if deregErr == nil {
+					return true
+				}
+				ok, _ := c.mayStop(ctx, r)
+				return ok
+			}
+		}
+		_, err := c.terminateAndRecord(ctx, opts)
+		if errors.Is(err, errKeptForJob) {
+			// Back to being waited for.
+			stops.setStarted(r.ID, false)
+			return
+		}
 		if !errors.Is(err, errStopCutOff) {
 			c.reconciler.UntrackRunner(r.PoolID, r.ID)
 		}
@@ -1659,7 +1751,8 @@ func (c *PoolController) startStops(ctx context.Context, stops *shutdownStops, r
 // Background loops are already stopped by GracefulShutdown and provisionMu is
 // held, so nothing re-adds runners.
 func (c *PoolController) forceTerminateRemaining(ctx context.Context, stops *shutdownStops) {
-	idle, busy := c.shutdownTargets(stops.begun)
+	stops.force.Store(true)
+	idle, busy := c.shutdownTargets(stops.started())
 	c.startStops(ctx, stops, append(idle, busy...), "force")
 }
 
@@ -1672,6 +1765,11 @@ func (c *PoolController) forceTerminateRemaining(ctx context.Context, stops *shu
 //     veto (RUN-182), provider.ErrDeregistrationImpossible can never succeed,
 //     anything else may work later.
 //
+// For a runner in an unknown state nil means that the provider has just removed
+// the registration, which it refuses for a busy one (docs/19 §2.6). Whatever
+// else happens is an error: a registration that is missing or cannot be asked
+// about says nothing about the runner.
+//
 // Every skip and failure is logged at WARN. Callers decide whether an error
 // stops the termination (docs/03 §3b).
 func (c *PoolController) deregisterRunner(ctx context.Context, r RunnerStatus) error {
@@ -1681,9 +1779,16 @@ func (c *PoolController) deregisterRunner(ctx context.Context, r RunnerStatus) e
 		return fmt.Errorf("runner deregistration not attempted: %s: %w", step, err)
 	}
 
-	if c.providerResolver == nil {
-		log.Warn("skipping runner deregistration: no provider resolver configured")
+	nothingToDo := func(reason string) error {
+		log.Warn("skipping runner deregistration: " + reason)
+		if r.StateUnknown {
+			return fmt.Errorf("runner registration not removed: %s", reason)
+		}
 		return nil
+	}
+
+	if c.providerResolver == nil {
+		return nothingToDo("no provider resolver configured")
 	}
 	pools, err := c.loadPools(ctx)
 	if err != nil {
@@ -1699,8 +1804,19 @@ func (c *PoolController) deregisterRunner(ctx context.Context, r RunnerStatus) e
 			}
 			dereg, ok := gitProv.(provider.RunnerDeregistrar)
 			if !ok {
-				log.Warn("skipping runner deregistration: provider does not support it")
-				return nil
+				return nothingToDo("provider does not support it")
+			}
+			deregister := dereg.DeregisterRunner
+			scope := p.Scope
+			if r.StateUnknown {
+				idle, ok := gitProv.(provider.IdleRunnerDeregistrar)
+				if !ok {
+					return nothingToDo("provider cannot show that a runner is idle")
+				}
+				deregister = idle.DeregisterIdleRunner
+				if r.Scope != "" {
+					scope = r.Scope
+				}
 			}
 			runnerName := r.Name
 			if runnerName == "" {
@@ -1716,7 +1832,7 @@ func (c *PoolController) deregisterRunner(ctx context.Context, r RunnerStatus) e
 					targetURL = targets[0]
 				}
 			}
-			if err := dereg.DeregisterRunner(ctx, provider.RegistrationScope(p.Scope), targetURL, runnerName); err != nil {
+			if err := deregister(ctx, provider.RegistrationScope(scope), targetURL, runnerName); err != nil {
 				log.Warn("failed to deregister runner via provider API", "target", targetURL, "err", err)
 				return err
 			}
@@ -1724,8 +1840,7 @@ func (c *PoolController) deregisterRunner(ctx context.Context, r RunnerStatus) e
 			return nil
 		}
 	}
-	log.Warn("skipping runner deregistration: pool not found")
-	return nil
+	return nothingToDo("pool not found")
 }
 
 // idleDereg is the verdict of deregisterIdleRunner.
@@ -1827,11 +1942,17 @@ func (c *PoolController) deregisterIdleRunner(ctx context.Context, r RunnerStatu
 	switch {
 	case errors.Is(err, provider.ErrRunnerBusy):
 		return idleDeregBusy, err
+	// For a runner in an unknown state only the provider removing the
+	// registration will do (docs/19 §2.6). These two say nothing about the other
+	// runners of the target, so they hold back this one alone.
+	case r.StateUnknown && (errors.Is(err, provider.ErrRunnerNotRegistered) || errors.Is(err, provider.ErrDeregistrationImpossible)):
+		c.reconciler.update(r.ID, func(s *RunnerStatus) { s.DeregisterFailedAt = c.now() })
+		return idleDeregDeferred, err
 	case err == nil || errors.Is(err, provider.ErrDeregistrationImpossible):
 		return idleDeregRemove, err
 	// An overdue runner is only given up on after a fair attempt: not one the
 	// rest of the cycle had left no time for, or the caller canceled.
-	case overdue && ctx.Err() == nil && (first || *remaining > 0):
+	case overdue && !r.StateUnknown && ctx.Err() == nil && (first || *remaining > 0):
 		return idleDeregRemove, err
 	// Cut off by what earlier calls left of the budget: that says nothing about
 	// this target. A call given at least half the budget is held like any
@@ -2027,7 +2148,11 @@ func (c *PoolController) applyRemoteBusyState(ctx context.Context, p db.RunnerPo
 		if state.ID > 0 && state.ID != r.ForgeID {
 			c.reconciler.SetRunnerForgeID(r.Name, state.ID)
 		}
-		if r.IsBusy != state.Busy {
+		if r.IsBusy == state.Busy {
+			if r.StateUnknown {
+				c.reconciler.MarkRunnerBusy(r.Name, state.Busy)
+			}
+		} else {
 			c.reconciler.MarkRunnerBusy(r.Name, state.Busy)
 			if state.Busy {
 				c.recordJobTransition(ctx, p, r.Name, true)
@@ -2381,6 +2506,10 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 	var idleRunners []RunnerStatus
 	activeCount := int64(0)
 	recyclePending := 0
+	// Runners in an unknown state count as standbys for min_idle, so a restart
+	// starts no second set beside them, but they serve no demand and are not
+	// drained (docs/19 §2.6).
+	unknownCount := int64(0)
 	for _, r := range tracked {
 		if r.State != "running" {
 			continue
@@ -2389,6 +2518,8 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 		switch {
 		case r.available():
 			idleRunners = append(idleRunners, r)
+		case r.standby():
+			unknownCount++
 		case !r.IsBusy:
 			recyclePending++
 		}
@@ -2410,7 +2541,7 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 	// bound the backfill; the excess-idle drain reverses it when jobs
 	// complete and idle exceeds the target again. Runners waiting to be
 	// recycled count like busy ones: they are no standby.
-	busyCount := activeCount - int64(len(idleRunners))
+	busyCount := activeCount - int64(len(idleRunners)) - unknownCount
 	effectiveTarget := p.MinIdleRunners + busyCount
 
 	// demandQueue holds demand-directed spawn targets (RUN-151): one entry per
@@ -2627,6 +2758,9 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 		} else {
 			intent = fmt.Sprintf("Warm pool satisfied (%d/%d idle runner(s))", len(idleRunners), p.MinIdleRunners)
 		}
+		if unknownCount > 0 {
+			intent = fmt.Sprintf("Waiting to learn the state of %d runner(s) (%d idle)", unknownCount, len(idleRunners))
+		}
 		if recyclePending > 0 {
 			intent = fmt.Sprintf("Waiting to recycle %d runner(s) with a previous configuration (%d idle)", recyclePending, len(idleRunners))
 		}
@@ -2688,6 +2822,9 @@ func (c *PoolController) reconcilePoolWithProvider(ctx context.Context, p db.Run
 		intent = fmt.Sprintf("Scale-to-zero active (%d active runner(s))", activeCount)
 	} else {
 		intent = fmt.Sprintf("Warm pool satisfied (%d/%d idle runner(s))", len(idleRunners)+int(needed), p.MinIdleRunners)
+	}
+	if unknownCount > 0 {
+		intent = fmt.Sprintf("Waiting to learn the state of %d runner(s) (%d idle)", unknownCount, len(idleRunners)+int(needed))
 	}
 	c.publishReconcileHealth(p, intent, recoveryErr)
 	return nil
@@ -2833,9 +2970,10 @@ func (c *PoolController) PoolStats(poolID int64) (active int32, idle int32) {
 	}
 	for _, r := range poolMap {
 		if r.State == "running" {
-			if r.IsBusy {
+			switch {
+			case r.IsBusy:
 				active++
-			} else {
+			case r.knownIdle():
 				idle++
 			}
 		}
@@ -2965,9 +3103,10 @@ func (c *PoolController) SystemRunnerStats() (active int32, idle int32) {
 	for _, poolMap := range c.reconciler.tracked {
 		for _, r := range poolMap {
 			if r.State == "running" {
-				if r.IsBusy {
+				switch {
+				case r.IsBusy:
 					active++
-				} else {
+				case r.knownIdle():
 					idle++
 				}
 			}
@@ -3283,6 +3422,7 @@ func (c *PoolController) drainPool(ctx context.Context, poolID int64, poolName s
 		c.drainMu.Lock()
 		if _, draining := c.drainingPools[poolID]; draining {
 			c.drainMu.Unlock()
+			c.drainUnknownRunners(ctx, poolID)
 			return
 		}
 		c.drainMu.Unlock()
@@ -3319,14 +3459,22 @@ func (c *PoolController) drainPool(ctx context.Context, poolID int64, poolName s
 	// Pool deletion is destructive by definition (docs/25 §4.2): a busy veto
 	// must not block hard cleanup, the removed-pool fallback reconciles.
 	var wg sync.WaitGroup
-	var notStopped atomic.Int32
+	var notStopped, withJob, unknown atomic.Int32
 	stopRunners(&wg, newIdleStopSlots(), targets, func(r RunnerStatus) {
-		if !c.drainRunner(ctx, poolID, r, graceful) {
+		switch c.drainRunner(ctx, poolID, r, graceful) {
+		case drainStopFailed:
 			notStopped.Add(1)
+		case drainHasJob:
+			withJob.Add(1)
+		case drainStateUnknown:
+			unknown.Add(1)
 		}
 	})
 	wg.Wait()
 	left := int(notStopped.Load())
+	busyLeft += int(withJob.Load())
+	// Runners nothing could say anything about are tried again (drainUnknownRunners).
+	unknownLeft := int(unknown.Load())
 
 	// Diagnostics removal happens in both modes: the pool row is gone either
 	// way (docs/25 §4.2). The queue was purged first (above).
@@ -3337,7 +3485,7 @@ func (c *PoolController) drainPool(ctx context.Context, poolID int64, poolName s
 	// could not stop (drainRunner). A drain cut short records none while runners
 	// are left to stop: it would keep a later drain from stopping them.
 	var limit time.Duration
-	if graceful && busyLeft+left > 0 && (left == 0 || ctx.Err() == nil) {
+	if graceful && busyLeft+left+unknownLeft > 0 && (left == 0 || ctx.Err() == nil) {
 		limit = c.backstopDrain(poolID, poolName, lifetime)
 	}
 
@@ -3352,6 +3500,8 @@ func (c *PoolController) drainPool(ctx context.Context, poolID int64, poolName s
 		log.Warn("pool drain could not stop every runner, trying again", "left_running", left)
 	case !graceful:
 		log.Info("pool drained (hard)")
+	case unknownLeft > 0:
+		log.Info("pool draining gracefully, some runners are in an unknown state", "busy_left", busyLeft, "unknown_left", unknownLeft, "lifetime_backstop", limit)
 	case busyLeft == 0:
 		log.Info("pool drained gracefully, no busy runners remained")
 	default:
@@ -3380,11 +3530,12 @@ func newIdleStopSlots() chan struct{} { return make(chan struct{}, idleStopConcu
 
 // stopRunners starts stop for every runner, each on a goroutine counted by wg,
 // and returns. Idle runners take a slot each. A busy one, whose stop cancels
-// its job and takes long, starts at once.
+// its job and takes long, or one that may be, starts at once.
 func stopRunners(wg *sync.WaitGroup, slots chan struct{}, runners []RunnerStatus, stop func(RunnerStatus)) {
 	for _, r := range runners {
 		wg.Go(func() {
-			if !r.IsBusy {
+			// One in an unknown state may have a job, and takes as long.
+			if r.knownIdle() {
 				slots <- struct{}{}
 				defer func() { <-slots }()
 			}
@@ -3393,21 +3544,121 @@ func stopRunners(wg *sync.WaitGroup, slots chan struct{}, runners []RunnerStatus
 	}
 }
 
-// drainRunner deregisters and removes a runner of a deleted pool, and reports
-// whether it got it stopped. The stop has a time limit, so an engine that hangs
-// on one runner does not hold the drain up for good. A runner that could not be
-// stopped stays tracked. A hard delete tries it again (retryDrain). A graceful
-// one must not kill a job, and nothing syncs the busy state of a deleted pool's
-// runners: if the stop hung, the runner counts as busy from then on.
-func (c *PoolController) drainRunner(ctx context.Context, poolID int64, r RunnerStatus, graceful bool) bool {
+// drainUnknownRunners tries again on the runners of a gracefully deleted pool
+// that nothing could say anything about yet.
+func (c *PoolController) drainUnknownRunners(ctx context.Context, poolID int64) {
+	var targets []RunnerStatus
+	for _, r := range c.reconciler.TrackedPoolRunners(poolID) {
+		if r.State == "running" && r.StateUnknown {
+			targets = append(targets, r)
+		}
+	}
+	var wg sync.WaitGroup
+	stopRunners(&wg, newIdleStopSlots(), targets, func(r RunnerStatus) {
+		c.drainRunner(ctx, poolID, r, true)
+	})
+	wg.Wait()
+}
+
+// jobProbeTimeout bounds one look into a runner container.
+const jobProbeTimeout = 5 * time.Second
+
+// errNoJobProbe: the container engine cannot look into containers.
+var errNoJobProbe = errors.New("the container engine cannot look into containers")
+
+// hasJob looks into the runner container for a job, without the Git provider.
+func (c *PoolController) hasJob(ctx context.Context, containerID string) (bool, error) {
+	probe, ok := c.engine.(JobProbe)
+	if !ok {
+		return false, errNoJobProbe
+	}
+	ctx, cancel := context.WithTimeout(ctx, jobProbeTimeout)
+	defer cancel()
+	return probe.RunnerHasJob(ctx, containerID)
+}
+
+// mayStop looks into the container right before a stop that must not end a
+// job. A job seen is recorded. A runner in an unknown state may only be stopped
+// if the container shows it to have none; one known to be idle also if the
+// container does not say.
+//
+// The job of a runner in an unknown state may have just started, after hours of
+// waiting for it, so its lifetime clock starts when it is seen: the spawn-time
+// anchor of an adopted runner (docs/23 §4.4.1) could end it at once.
+func (c *PoolController) mayStop(ctx context.Context, r RunnerStatus) (bool, error) {
+	busy, err := c.hasJob(ctx, r.ID)
+	switch {
+	case err != nil:
+		return !r.StateUnknown, err
+	case busy:
+		c.reconciler.update(r.ID, func(s *RunnerStatus) {
+			if s.StateUnknown {
+				s.BusySince = time.Now().UTC()
+			}
+		})
+		c.reconciler.MarkRunnerBusy(r.ID, true)
+		return false, nil
+	}
+	return true, nil
+}
+
+type drainResult int
+
+const (
+	drainStopped      drainResult = iota
+	drainStopFailed               // the stop was cut off
+	drainHasJob                   // graceful: left to finish its job
+	drainStateUnknown             // graceful: kept until something shows it idle
+)
+
+// keptInDrain classifies a runner a graceful drain did not stop, and logs once
+// that it is kept because nothing shows what it is doing.
+func (c *PoolController) keptInDrain(poolID int64, r RunnerStatus, err error) drainResult {
+	if err == nil {
+		c.logger.Info("leaving a runner of a deleted pool to finish its job", "pool_id", poolID, "name", r.Name, "id", r.ID)
+		return drainHasJob
+	}
+	if !r.UnknownWarned && !errors.Is(err, context.Canceled) {
+		c.reconciler.update(r.ID, func(s *RunnerStatus) { s.UnknownWarned = true })
+		c.logger.Warn("keeping a runner of a deleted pool: nothing shows whether it has a job; check it and remove its container if it has none",
+			"pool", r.PoolName, "pool_id", poolID, "name", r.Name, "id", r.ID, "err", err)
+	}
+	return drainStateUnknown
+}
+
+// drainRunner deregisters and removes a runner of a deleted pool. A graceful
+// drain looks into the container first and keeps a runner with a job. The stop
+// has a time limit, so an engine that hangs on one runner does not hold the
+// drain up for good. A runner that could not be stopped stays tracked. A hard
+// delete tries it again (retryDrain). A graceful one must not kill a job, and
+// nothing syncs the busy state of a deleted pool's runners: if the stop hung,
+// the runner counts as busy from then on.
+func (c *PoolController) drainRunner(ctx context.Context, poolID int64, r RunnerStatus, graceful bool) drainResult {
+	var stillIdle func(context.Context) bool
+	var keptErr error
+	if graceful {
+		if ok, err := c.mayStop(ctx, r); !ok {
+			return c.keptInDrain(poolID, r, err)
+		}
+		// A job may arrive while the logs are captured.
+		stillIdle = func(ctx context.Context) bool {
+			var ok bool
+			ok, keptErr = c.mayStop(ctx, r)
+			return ok
+		}
+	}
 	deregErr := c.deregisterRunner(ctx, r)
 	stopCtx, cancelStop := context.WithTimeout(ctx, c.removalTimeout)
 	defer cancelStop()
 	_, err := c.terminateAndRecord(stopCtx, removalOpts{
 		poolID: poolID, r: r, reason: RemovalReasonPoolDrain, deregErr: deregErr, untrack: true,
+		stillIdle: stillIdle,
 	})
+	if errors.Is(err, errKeptForJob) {
+		return c.keptInDrain(poolID, r, keptErr)
+	}
 	if !errors.Is(err, errStopCutOff) {
-		return true
+		return drainStopped
 	}
 
 	switch {
@@ -3420,12 +3671,13 @@ func (c *PoolController) drainRunner(ctx context.Context, poolID int64, r Runner
 		// spawn, and would be past it at once.
 		c.reconciler.update(r.ID, func(s *RunnerStatus) {
 			s.IsBusy = true
+			s.StateUnknown = false
 			s.BusySince = time.Now().UTC()
 		})
 		c.logger.Warn("runner stop hung in a graceful drain, counting the runner as busy",
 			"pool_id", poolID, "name", r.Name, "id", r.ID)
 	}
-	return false
+	return drainStopFailed
 }
 
 // couldNotStop reports whether a hard delete's drain failed to stop the runner.
@@ -3481,8 +3733,12 @@ func (c *PoolController) RecycleIdleRunners(ctx context.Context, poolID int64) e
 	poolName := idle[0].PoolName
 	// Progress for the UI (WatchPools streams the intent); the follow-up
 	// reconcile replaces it once respawns are under way.
+	noun := "idle runner(s)"
+	if slices.ContainsFunc(idle, func(r RunnerStatus) bool { return r.StateUnknown }) {
+		noun = "runner(s)" // not all of them are known to be idle
+	}
 	c.setPoolProvisioning(poolName, poolID,
-		fmt.Sprintf("Recycling %d idle runner(s) to apply the new configuration", len(idle)))
+		fmt.Sprintf("Recycling %d %s to apply the new configuration", len(idle), noun))
 
 	recycled := 0
 	for _, r := range idle {
@@ -3525,6 +3781,11 @@ func (c *PoolController) recycleIdleRunner(ctx context.Context, poolID int64, r 
 			}
 		})
 		return false
+	}
+	if r.StateUnknown {
+		// Without its registration it takes no job any more, so it is idle even
+		// if the stop below fails.
+		c.reconciler.MarkRunnerBusy(r.ID, false)
 	}
 	if overdue && deregErr != nil && !errors.Is(deregErr, provider.ErrDeregistrationImpossible) {
 		c.logger.Warn("recycle deferral limit reached, terminating the runner without deregistering it",
@@ -3638,6 +3899,8 @@ func (c *PoolController) replaceOutdatedRunners(ctx context.Context, gitProv pro
 			log.Debug("provider did not show the outdated runner to be idle, keeping it", "err", err)
 			c.reconciler.update(r.ID, func(s *RunnerStatus) { s.ReplaceTriedAt = c.now() })
 		default:
+			// Without its registration it takes no job any more.
+			c.reconciler.MarkRunnerBusy(r.ID, false)
 			if _, err := c.terminateAndRecord(ctx, removalOpts{
 				poolID: p.ID, r: r, reason: RemovalReasonRecycle, untrack: true,
 			}); err != nil {
@@ -3839,6 +4102,8 @@ func (c *PoolController) PoolRunners(poolID int64) []server.RunnerInstanceInfo {
 			IPAddress: s.IPAddress,
 			SpawnedAt: s.SpawnedAt,
 			IsBusy:    s.IsBusy,
+
+			StateUnknown: s.StateUnknown,
 		})
 	}
 	return res

@@ -264,6 +264,7 @@ func TestRemovedPoolFallbackDrainsGracefully(t *testing.T) {
 		return []orchestrator.RunnerStatus{idle, busy}, nil
 	}
 
+	showAdopted(t, rec)
 	if err := ctrl.Boot(ctx); err != nil {
 		t.Fatalf("boot failed: %v", err)
 	}
@@ -325,6 +326,7 @@ func TestRemovedPoolForeignSkipped(t *testing.T) {
 				return []orchestrator.RunnerStatus{idle, busy}, nil
 			}
 
+			showAdopted(t, rec)
 			if err := ctrl.Boot(ctx); err != nil {
 				t.Fatalf("boot failed: %v", err)
 			}
@@ -371,6 +373,7 @@ func TestRemovedPoolTombstoneLookupFailsSafe(t *testing.T) {
 		return []orchestrator.RunnerStatus{idle}, nil
 	}
 
+	showAdopted(t, rec)
 	if err := ctrl.Boot(ctx); err != nil {
 		t.Fatalf("boot failed: %v", err)
 	}
@@ -403,6 +406,7 @@ func TestRemovedPoolAdoptAllDrains(t *testing.T) {
 		return []orchestrator.RunnerStatus{idle}, nil
 	}
 
+	showAdopted(t, rec)
 	if err := ctrl.Boot(ctx); err != nil {
 		t.Fatalf("boot failed: %v", err)
 	}

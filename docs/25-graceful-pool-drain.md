@@ -56,7 +56,7 @@ Today the server→controller boundary is implicit: the server only deletes the 
   - A reconcile that read the pools before the delete may still be spawning for this one. The drain therefore waits for the provisioning lock once and removes any runner that appeared meanwhile, except a busy one in graceful mode.
 - **Hard mode (default, unchanged)**: current `drainPool` behavior verbatim — deregister/terminate/untrack every running runner, purge queue, drop diagnostics.
 - **Graceful mode**:
-  - Idle (tracked, running, not busy) runners: deregister → terminate → untrack, exactly like hard mode. They have nothing to preserve.
+  - Idle (tracked, running, not busy) runners: deregister → terminate → untrack, exactly like hard mode. They have nothing to preserve. The container is looked into first, and again right before the stop: a job seen there turns the runner into a busy one. A runner in an unknown state (adopted, with no evidence yet, docs/19 §2.6) is stopped only if its container shows no job. If the container shows nothing, it is kept, logged once and tried again on every reconcile, without using the deleted pool's credential; someone has to check it and remove its container if it has no job.
   - Busy runners: **left untouched** — no terminate, no deregister, no untrack. The container keeps running its job; when the job finishes, `--ephemeral` exits the runner process, the container exits, and the generic audit reap path removes it. Requiring nothing new, this reuses the strongest completion signal available.
   - Queue purge and diagnostics removal happen as in hard mode.
   - The pool ID is recorded in an in-memory **draining set** (`map[int64]drainEntry`). The set is metadata only — tracked runners stay under the dead pool ID because labels keep them auditable (§2).
@@ -76,7 +76,7 @@ Ungraceful deaths (OOM, `docker kill`, host reboot) need no new handling: the co
 
 ### 4.5 Restart and out-of-band deletes: graceful by construction
 
-The draining set is in-memory and intentionally **not** persisted. If the supervisor restarts mid-drain, the boot audit adopts the dead pool's containers under their label pool ID (§2), removed-pool detection fires, and the design changes the fallback semantics: **removed-pool detection always drains gracefully** (idle → terminate now; busy → let finish, subject to §4.4 backstop). Consequences:
+The draining set is in-memory and intentionally **not** persisted. If the supervisor restarts mid-drain, the boot audit adopts the dead pool's containers under their label pool ID (§2), removed-pool detection fires, and the design changes the fallback semantics: **removed-pool detection always drains gracefully** (idle → terminate now; busy → let finish, subject to §4.4 backstop). Nothing asks the provider about a deleted pool, so these adopted runners are told apart by their containers (§4.2, docs/19 §2.6). A job found that way counts towards the backstop from when it was seen. Consequences:
 
 - Explicit user-chosen hard drains only apply within the live session; a restart — also a detach shutdown that cuts a background drain short, or a drain shutdown that runs out of its budget first — degrades leftovers to graceful. Accepted: after a restart the user's "now" intent is unrecoverable, and graceful is the conservative choice for mid-job work.
 - Deletes performed out-of-band (SQL) — unreachable by the RPC — also converge gracefully instead of killing busy jobs. Strictly better than today.
@@ -89,8 +89,8 @@ The supervisor cannot deregister a deleted pool's runners (`deregisterRunner` ne
 
 - **Entry point**: a destructive "Delete Pool" action on the pool detail page (danger zone), wired to the existing `useDeletePool`.
 - **Confirm dialog** (replaces nothing — first delete UI) shows, from already-fetched pool runner data (existing runner list / pool state queries, no new RPC):
-  - runner summary: **N idle · M busy**;
-  - a radio choice: **"Drain gracefully"** — idle runners removed now, M busy runners finish their jobs (preselected when `M > 0`) — vs **"Terminate everything now"** (preselected when `M = 0`); preselection rule resolved §8.2, both options always selectable;
+  - runner summary: **N idle · M busy**, and **K unknown** when some runners' state is not known yet (docs/19 §2.6);
+  - a radio choice: **"Drain gracefully"** — idle runners removed now, M busy runners finish their jobs (preselected when `M + K > 0`) — vs **"Terminate everything now"** (preselected when `M + K = 0`); preselection rule resolved §8.2, both options always selectable;
   - the lifetime-backstop promise in the drain description ("hung jobs are force-terminated after X" — pool lifetime or 6 h, §4.4/§8.3), so draining is bounded in UI language.
 - The dialog wording must make the asymmetry clear: idle runners go immediately in both modes; only busy runners differ.
 
@@ -124,7 +124,7 @@ No E2E changes planned; the E2E delete flows (if any) keep passing with the defa
 Confirmed by the product owner during the RUN-127 design review (PR #203):
 
 1. **API default stays hard-terminate.** `drain_graceful = false` on the wire preserves today's behavior for every existing client; graceful drain is opt-in per delete call.
-2. **Dialog preselection follows the busy count.** With `M > 0` busy runners, "Drain gracefully" is preselected; with `M = 0`, "Terminate everything now" is. Both options remain explicitly selectable either way.
+2. **Dialog preselection follows the busy count.** With `M > 0` busy runners, "Drain gracefully" is preselected; with `M = 0`, "Terminate everything now" is. Both options remain explicitly selectable either way. Runners whose state is not known yet count like busy ones here (docs/19 §2.6).
 3. **Backstop for lifetime-less pools: 6 hours** (`DefaultDrainBackstop = 6 * time.Hour`). Pools that set `max_runner_lifetime_seconds` keep their own lifetime as the backstop; the fixed cap exists only so a pool deleted without a lifetime switch can never leak containers indefinitely.
 4. **Delete affordance: pool detail page only.** No row action on the pools list in v1.
 
