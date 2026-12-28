@@ -326,10 +326,21 @@ An idle runner without the label is then asked about at enterprise level and
 never found, so it is not replaced: it stays pending recycle, is no standby and
 holds a `max_concurrency` slot until it takes a job or is removed another way.
 
-A registration that the supervisor deleted itself is remembered. A runner whose
-stop then failed is not asked about again, by the replacement of outdated
-runners either (docs/22 §6.2), for which finding none would keep it. The memory
-does not survive a supervisor restart.
+A registration that the supervisor deleted itself is remembered, whichever path
+deleted it. Should the stop then fail, the runner takes no job any more: it is
+no standby and covers no queued job, though it holds its capacity slot, and
+every reconcile cycle starts another try at stopping it until its container is
+gone. That asks the provider nothing, so it goes on while the pool's auth
+profile or targets cannot be loaded, and after the pool is deleted, gracefully
+too: a drain whose stop of it hangs does not count it as busy (docs/25 §4.2).
+The tries run in the background, without the provisioning lock and one at a time
+for each runner, so an engine that hangs on one holds nothing else up. A busy
+runner is left alone, up to the moment of the stop, and one that a stop or a
+pool drain is working on is left to that. A recycle leaves it to these tries as
+well, and so do the deadline of an unknown state and the backstop of a drained
+pool. A pool drain leaves it to a try that is under way. Finding no registration deletes none, as a runner that has only just
+started may still register, so it is not remembered. The memory does not survive
+a supervisor restart.
 
 Gitea and Forgejo have no deregistration and are not affected.
 

@@ -612,9 +612,7 @@ func TestUnrecordedScope_Deadline(t *testing.T) {
 				f.check(t)
 				// Deleted, so from now on the provider knows no such runner.
 				f.h.prov.deregErr = provider.ErrRunnerNotRegistered
-				if err := f.ctrl.Reconcile(context.Background()); err != nil {
-					t.Fatalf("Reconcile: %v", err)
-				}
+				reconcile(t, f.ctrl)
 				if !slices.Contains(f.h.terminatedIDs(), adoptedBusy) {
 					t.Error("the failed stop was not tried again")
 				}
