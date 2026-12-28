@@ -227,6 +227,8 @@ scope, only a deletion and a busy veto count: discretionary removals keep the
 runner otherwise, and a drain shutdown looks into the container first
 (docs/19 §2.7). A runner in an unknown state (docs/19 §2.6) is removed only if the provider has just deleted its registration; every other outcome keeps it, without the deferral limit below. One that its container alone showed to be idle follows the table, but is looked into again before the removal unless the provider has just deleted its registration. Removals that must complete treat both by their own rules.
 
+A runner whose registration was deleted and whose container stop then failed is not one of these: it takes no job, is no standby, and every reconcile cycle tries the stop again without asking the provider (docs/19 §2.7).
+
 A kept runner stays tracked, holds its capacity slot and can still take a job. What else it counts for depends on why it was to be removed:
 
 - **Idle drain** (excess idle, scale-to-zero, max-concurrency prune): the runner has the current configuration, so it keeps counting as a standby and as cover for queued jobs, and it is retried without limit.

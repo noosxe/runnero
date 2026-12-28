@@ -534,9 +534,7 @@ func TestDeadline_FailedStopAfterTheDeletionIsRetried(t *testing.T) {
 				return terminate(ctx, id)
 			}
 			f.check(t)
-			if err := f.ctrl.Reconcile(context.Background()); err != nil {
-				t.Fatalf("Reconcile: %v", err)
-			}
+			reconcile(t, f.ctrl)
 			if !slices.Contains(f.h.terminatedIDs(), adoptedBusy) {
 				t.Errorf("stop not tried again: %d attempts", attempts.Load())
 			}

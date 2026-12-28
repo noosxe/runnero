@@ -350,7 +350,7 @@ pool. Properties:
   registration in the scope and target it was started in. GitHub refuses that
   for a runner that is running a job. (One whose registration the supervisor
   has already deleted, before a stop that failed, is stopped without asking
-  again.) A refusal, a registration that is not
+  again, docs/19 §2.7.) A refusal, a registration that is not
   found, any other error, and a provider without this call (Gitea, Forgejo)
   keep the runner: none of the rules above applies, neither the deferral limit
   nor "deregistration can never succeed". It then ends with its one job, by the

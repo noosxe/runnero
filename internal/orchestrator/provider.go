@@ -123,9 +123,18 @@ type RunnerStatus struct {
 	// RegistrationDeleted says that the provider removed the registration when
 	// asked: the runner takes no job any more.
 	RegistrationDeleted bool `json:"registration_deleted,omitempty"`
+	// RemovalRecorded says that a failed stop of the runner has had its removal
+	// record.
+	RemovalRecorded bool `json:"removal_recorded,omitempty"`
 	// KeptReason is the last logged reason why the outdated runner is still
 	// there.
 	KeptReason string `json:"kept_reason,omitempty"`
+}
+
+// stopDue reports whether only the stop of the runner is left to do: its
+// registration is deleted and its container still runs.
+func (r RunnerStatus) stopDue() bool {
+	return r.State == "running" && r.RegistrationDeleted && !r.IsBusy
 }
 
 // available reports whether the runner is known to be able to serve new demand.
@@ -134,9 +143,10 @@ func (r RunnerStatus) available() bool {
 }
 
 // standby reports whether the runner may be a standby of the current
-// configuration: it is not known to be busy and not due to be replaced.
+// configuration: it is not known to be busy, not due to be replaced, and still
+// registered as far as the supervisor knows.
 func (r RunnerStatus) standby() bool {
-	return !r.IsBusy && r.RecyclePendingSince.IsZero() && !r.Outdated
+	return !r.IsBusy && r.RecyclePendingSince.IsZero() && !r.Outdated && !r.RegistrationDeleted
 }
 
 // unconfirmed reports whether neither the provider nor this supervisor's own
