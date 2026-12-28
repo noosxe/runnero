@@ -150,9 +150,12 @@ is **outbound**: UDP (WireGuard, direct paths where NAT allows) and HTTPS 443
   - UI: `https://<hostname>.<tailnet>.ts.net:<ui-port>/` (default `:8443`, docs/38)
   - If the funnel is enabled but no webhook secrets are configured, log a
     warning: the listener will only ever answer 405/404.
-- Graceful shutdown (existing signal path): drain both new `http.Server`s,
-  then `tsnet.Server.Close()`, then proceed with today's teardown. Tailscale
-  failure must never block the supervisor's core shutdown path.
+- Graceful shutdown (existing signal path): end the streams open on the
+  management listener, drain both new `http.Server`s within the time the HTTP
+  stop is allowed (docs/03 §7), then `tsnet.Server.Close()`, then proceed with
+  today's teardown. Tailscale failure must never block the supervisor's core
+  shutdown path: the wait for `Close`, which takes no context and can block for
+  seconds, ends with the same time limit.
 
 ## 4. Configuration contract
 

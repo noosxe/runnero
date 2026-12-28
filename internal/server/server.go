@@ -14,6 +14,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/labstack/echo/v5"
 	"github.com/noosxe/runnero/internal/db"
+	"github.com/noosxe/runnero/internal/httpconn"
 	"github.com/noosxe/runnero/internal/pb/supervisor/v1/supervisorv1connect"
 	"github.com/noosxe/runnero/web"
 )
@@ -198,6 +199,9 @@ type Server struct {
 	renovateExecutor RenovateExecutor
 	imageUpdateSvc   *ImageUpdateService
 	rpcLog           *rpcLog
+	// stopStreams closes streamsStop, which ends the open server streams.
+	streamsStop <-chan struct{}
+	stopStreams context.CancelFunc
 }
 
 // New builds the server and its routes. Construction is infallible: routes
@@ -222,6 +226,8 @@ func New(opts Options) *Server {
 		renovateExecutor: opts.RenovateExecutor,
 		rpcLog:           newRPCLog(),
 	}
+	stopping, stop := context.WithCancel(context.Background())
+	s.streamsStop, s.stopStreams = stopping.Done(), stop
 	if s.health == nil {
 		s.health = NewHealth()
 	}
@@ -340,6 +346,7 @@ func New(opts Options) *Server {
 		Addr:    fmt.Sprintf(":%d", opts.Port),
 		Handler: s.Handler(),
 	}
+	httpconn.CloseUnusedOnShutdown(s.http)
 	return s
 }
 
@@ -355,7 +362,10 @@ func (s *Server) ConnectHandlerOptions() []connect.HandlerOption {
 	}
 	// Validation runs innermost (after auth): unauthenticated callers get the
 	// auth code on protected RPCs rather than rule feedback (docs/30 §5.3).
-	opts = append(opts, connect.WithInterceptors(NewValidationInterceptor()))
+	opts = append(opts,
+		connect.WithInterceptors(NewValidationInterceptor()),
+		connect.WithInterceptors(streamStopInterceptor{stop: s.streamsStop}),
+	)
 	return opts
 }
 
@@ -382,14 +392,18 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Shutdown gracefully drains in-flight requests. The ctx bounds the drain
-// window; after it expires Shutdown returns ctx.Err() and the caller
-// decides whether to force-quit.
+// Shutdown ends the open server streams, also those served through
+// TailnetHandler, and gracefully drains in-flight requests. The ctx bounds the
+// drain window; after it expires the connections still open are closed and
+// Shutdown returns ctx.Err().
 func (s *Server) Shutdown(ctx context.Context) error {
 	// From here on, streams that end are ending with the server.
 	s.rpcLog.stopping.Store(true)
+	s.stopStreams()
 	if err := s.http.Shutdown(ctx); err != nil {
-		return err
+		// A client that stopped reading blocks its handler in a write, which
+		// only closing the connection ends.
+		return errors.Join(err, s.http.Close())
 	}
 	logger.Info("http server stopped")
 	return nil

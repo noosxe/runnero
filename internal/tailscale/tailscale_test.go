@@ -24,6 +24,8 @@ type fakeNode struct {
 	funnelLn    net.Listener
 	tailnetLn   net.Listener
 	lastTLSAddr string // most recent ListenTLS addr (docs/38 tests)
+
+	closeHangs chan struct{} // when set, Close blocks until it is closed
 }
 
 func (f *fakeNode) Start() error {
@@ -69,6 +71,9 @@ func (f *fakeNode) ListenTLS(_, addr string) (net.Listener, error) {
 func (f *fakeNode) DNSName() string { return "runnero.example.ts.net" }
 
 func (f *fakeNode) Close() error {
+	if f.closeHangs != nil {
+		<-f.closeHangs
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.closed = true
@@ -319,6 +324,64 @@ func TestShutdownDrainsServersAndClosesNode(t *testing.T) {
 	if resp, err := http.Get(fmt.Sprintf("http://%s/", addr)); err == nil {
 		_ = resp.Body.Close()
 		t.Error("funnel listener still accepting connections after shutdown")
+	}
+}
+
+// A connection that has sent no request has nothing to wait for, on either
+// listener (docs/03 §7).
+func TestShutdownClosesUnusedConnections(t *testing.T) {
+	fake := &fakeNode{}
+	stack, err := startFake(t, context.Background(), fake, Config{
+		AuthKey: "k", Hostname: "runnero", StateDir: t.TempDir(), Funnel: true, UI: true,
+	}, Handlers{Funnel: FunnelHandler(nil), Tailnet: okHandler})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	for _, ln := range []net.Listener{fake.funnelLn, fake.tailnetLn} {
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = conn.Close() }()
+		// Connections are accepted in order: a later one's answer means
+		// this one has been.
+		_ = request(t, ln, http.MethodGet, "/").Body.Close()
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := stack.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if got := time.Since(start); got > 2*time.Second {
+		t.Errorf("shutdown took %v", got)
+	}
+}
+
+// Closing the node takes no context, so Shutdown stops waiting for it when its
+// own ends (docs/03 §7).
+func TestShutdownDoesNotOutwaitNodeClose(t *testing.T) {
+	fake := &fakeNode{closeHangs: make(chan struct{})}
+	stack, err := startFake(t, context.Background(), fake, Config{
+		AuthKey: "k", Hostname: "runnero", StateDir: t.TempDir(), UI: true,
+	}, Handlers{Tailnet: okHandler})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer close(fake.closeHangs)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- stack.Shutdown(ctx) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Shutdown = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown still waiting for the node after its deadline")
 	}
 }
 

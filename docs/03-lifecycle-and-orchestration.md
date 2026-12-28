@@ -292,6 +292,25 @@ There is no signal-specific immediate-kill path. To get rid of runners at
 once, stop them through the UI/API (`TerminateRunner`, pool delete) or with
 `docker rm -f`.
 
+**The web server stops first, in both modes.** The daemon stops listening, on
+its own port and on the Tailscale listeners, before the pool controller shuts
+down. A drain needs nothing from them: the paused controller ignores webhook
+events, and the drain sees a finished job by auditing the containers.
+
+- Every open server stream (`WatchPools`, `WatchRunners`, `WatchDashboard`,
+  `StreamRunnerLogs`, a followed `StreamSupervisorLog`) is told to end, and
+  ends cleanly. A live view would otherwise hold the HTTP stop open until its
+  deadline. The web UI shows it as reconnecting and picks up after the next
+  start, except the live supervisor log view: it keeps asking for the previous
+  start's log file and stays "Offline".
+- A connection that has sent no request yet (a browser's preconnect, a port
+  probe) is closed, not waited for.
+- Stopping the listeners gets at most 5s. Requests still being answered then
+  are cut off. Closing the Tailscale node is part of it: if that is not done in
+  time, the shutdown moves on and leaves it to finish meanwhile.
+
+So the time the HTTP stop takes never comes out of a drain's timeout.
+
 **Why a config setting, not a CLI subcommand.** Shutdown is driven by
 whatever signals the process (systemd, Docker, s6), so the behavior has to be
 fixed before the signal arrives. A subcommand would need a control channel
@@ -308,7 +327,7 @@ sequenceDiagram
     participant RC as Runner Containers
 
     OS->>SV: SIGTERM / SIGINT
-    SV->>SV: Stop HTTP server, Tailscale, background loops
+    SV->>SV: End open streams, stop HTTP server and Tailscale (at most 5s)
     SV->>SV: Pause control loop, wait for in-flight reconcile cycle (bounded)
     Note over SV,RC: No deregistration, no container stop or removal
     SV->>OS: Exit cleanly (code 0), within 10s
@@ -317,7 +336,8 @@ sequenceDiagram
     SV->>RC: Boot adoption (§2): rebuild tracking from com.runnero.* labels
 ```
 
-1. Stop the HTTP server and the embedded Tailscale node.
+1. End the open streams and stop the HTTP server and the embedded Tailscale
+   node.
 2. Pause the control loop, so no new reconcile cycle or container-event reap
    starts. Cancel background work (scheduled reconciles, pool drains, idle
    recycles). Wait, bounded by the 10s budget, for it and for an in-flight
@@ -385,6 +405,7 @@ sequenceDiagram
     participant RC as Runner Containers
 
     OS->>SV: SIGTERM / SIGINT (shutdown-mode: drain)
+    SV->>SV: End open streams, stop HTTP server and Tailscale (at most 5s)
     SV->>SV: Pause pool replenishing loop, cancel background work except pool drains
     SV->>GP: Deregister & terminate IDLE runners
     SV->>SV: Meanwhile give the drains of deleted pools time to finish
@@ -429,8 +450,9 @@ runner tracked, and the drain shutdown stops it like any other.
 
 The daemon's shutdown budget in drain mode is `shutdown_timeout_seconds` plus
 30s for the final force-terminate pass (one runner stop) plus 10s for the HTTP
-stop and the idle runners: 340s by default. A timeout of 0 or less means the
-default. The Settings page and onboarding accept 30 to 3600s. The service
+stop (at most 5s of it) and the idle runners: 340s by default. A timeout of 0
+or less means the default. The Settings page and onboarding accept 30 to
+3600s. The service
 manager's stop timeout must cover it: the NixOS module raises
 `TimeoutStopSec` to 6 minutes in drain mode (docs/39 §3.4). Compose needs a
 `stop_grace_period` at least that long, or `docker stop` SIGKILLs the drain

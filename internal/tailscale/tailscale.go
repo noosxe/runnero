@@ -16,6 +16,7 @@ import (
 
 	"tailscale.com/tsnet"
 
+	"github.com/noosxe/runnero/internal/httpconn"
 	"github.com/noosxe/runnero/internal/logging"
 )
 
@@ -265,6 +266,7 @@ func (s *Stack) serveOne(addr string, handler http.Handler, limits ServerLimits,
 		IdleTimeout:       limits.IdleTimeout,
 		MaxHeaderBytes:    limits.MaxHeaderBytes,
 	}
+	httpconn.CloseUnusedOnShutdown(srv)
 	s.servers = append(s.servers, srv)
 	go func() {
 		if err := srv.Serve(ln); err != nil && !strings.Contains(err.Error(), "Server closed") {
@@ -274,9 +276,9 @@ func (s *Stack) serveOne(addr string, handler http.Handler, limits ServerLimits,
 	return nil
 }
 
-// Shutdown drains the HTTPS servers, then closes the node. Tailscale
-// failure must never block the supervisor's core shutdown path, so callers
-// treat any returned error as warn-and-continue.
+// Shutdown drains the HTTPS servers, then closes the node, waiting for both no
+// longer than ctx. Tailscale failure must never block the supervisor's core
+// shutdown path, so callers treat any returned error as warn-and-continue.
 func (s *Stack) Shutdown(ctx context.Context) error {
 	var firstErr error
 	for _, srv := range s.servers {
@@ -284,13 +286,28 @@ func (s *Stack) Shutdown(ctx context.Context) error {
 			firstErr = err
 		}
 	}
-	if err := s.node.Close(); err != nil && firstErr == nil {
+	if err := s.closeNode(ctx); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	if firstErr != nil {
 		return fmt.Errorf("tailscale: shutdown: %w", firstErr)
 	}
 	return nil
+}
+
+// closeNode closes the node, giving up on the wait when ctx ends: tsnet's Close
+// takes no context and can block for seconds. It carries on meanwhile. A
+// process exit that cuts it short does no harm: tsnet replaces its state file
+// atomically, and nothing uses the node after Shutdown.
+func (s *Stack) closeNode(ctx context.Context) error {
+	closed := make(chan error, 1)
+	go func() { closed <- s.node.Close() }()
+	select {
+	case err := <-closed:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("closing the node: %w", ctx.Err())
+	}
 }
 
 // tsnetNode is the real Node implementation backed by tailscale.com/tsnet.

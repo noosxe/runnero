@@ -384,6 +384,8 @@ func (s *AnalyticsService) WatchDashboard(ctx context.Context, req *connect.Requ
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-streamStopping(ctx):
+			return nil
 		case <-ticker.C:
 			if err := sendSnapshot(); err != nil {
 				return err

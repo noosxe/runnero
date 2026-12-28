@@ -45,6 +45,12 @@ import (
 // drain timeout on top.
 const daemonShutdownTimeout = 10 * time.Second
 
+// httpShutdownTimeout is the share of daemonShutdownTimeout that stopping the
+// listeners may use, in both shutdown modes. Open streams are ended at once,
+// so only requests still being answered wait. What it leaves is the pool
+// controller's, so a drain always has its whole timeout (docs/03 §7).
+const httpShutdownTimeout = daemonShutdownTimeout / 2
+
 // startTailscale boots the embedded Tailscale node (RUN-155); the
 // package-level seam lets wiring tests substitute a fake node.
 var startTailscale = tailscale.Start
@@ -372,13 +378,15 @@ func runDaemonContext(ctx context.Context) error {
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
+	httpCtx, cancelHTTP := context.WithTimeout(shutdownCtx, httpShutdownTimeout)
+	defer cancelHTTP()
+	if err := srv.Shutdown(httpCtx); err != nil {
 		logger.Warn("http server graceful shutdown error", "err", err)
 	}
 	if tsStack != nil {
 		// Tailscale failure must never block the supervisor's core shutdown
 		// path (docs/26 §3): drain both listeners, close the node, warn only.
-		if err := tsStack.Shutdown(shutdownCtx); err != nil {
+		if err := tsStack.Shutdown(httpCtx); err != nil {
 			logger.Warn("tailscale shutdown error", "err", err)
 		}
 	}

@@ -65,8 +65,24 @@ func (s *LogService) StreamRunnerLogs(ctx context.Context, req *connect.Request[
 		return connect.NewError(connect.CodeUnavailable, errors.New("live log streaming is not available"))
 	}
 
+	// Reading the engine's stream blocks until the runner writes, so a
+	// shutdown cancels the context that closes it.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopping := streamStopping(ctx)
+	go func() {
+		select {
+		case <-stopping:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
 	rawStream, err := s.logStreamer.StreamLogs(ctx, runnerID)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil // the server is stopping, or the client has left
+		}
 		return connect.NewError(connect.CodeNotFound, fmt.Errorf("opening log stream for runner %q: %w", runnerID, err))
 	}
 	defer func() { _ = rawStream.Close() }()
