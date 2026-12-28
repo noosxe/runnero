@@ -1259,6 +1259,11 @@ func TestPoolController_DrainTimeoutFromAppSettings(t *testing.T) {
 	if got := ctrl.DrainTimeout(ctx); got != 42*time.Second {
 		t.Errorf("DrainTimeout with non-positive setting = %v, want 42s fallback", got)
 	}
+	// A value too large for a time.Duration must not wrap around.
+	repo.settings["shutdown_timeout_seconds"] = "9300000000"
+	if got := ctrl.DrainTimeout(ctx); got < 24*time.Hour || got+time.Minute < 0 {
+		t.Errorf("DrainTimeout with a huge setting = %v, want a long wait with room for the shutdown reserve", got)
+	}
 }
 
 func TestPoolController_PerPoolSettingsRuntimeReload(t *testing.T) {

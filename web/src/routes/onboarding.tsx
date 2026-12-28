@@ -468,6 +468,17 @@ export function OnboardingPage() {
     e.preventDefault();
     setError(null);
 
+    // The range of the same field on the Settings page. The form is noValidate,
+    // so the input's min and max alone would stop nothing.
+    if (
+      !Number.isInteger(shutdownTimeoutSeconds) ||
+      shutdownTimeoutSeconds < 30 ||
+      shutdownTimeoutSeconds > 3600
+    ) {
+      setError("Graceful Shutdown Timeout must be a whole number between 30 and 3600.");
+      return;
+    }
+
     try {
       await Promise.all([
         setAppSettingMutation.mutateAsync({
@@ -1148,7 +1159,7 @@ export function OnboardingPage() {
                   <Input
                     id="shutdown-timeout"
                     type="number"
-                    min={12}
+                    min={30}
                     max={3600}
                     value={shutdownTimeoutSeconds}
                     onChange={(e) => setShutdownTimeoutSeconds(Number(e.target.value))}

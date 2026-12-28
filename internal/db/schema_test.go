@@ -27,8 +27,8 @@ func TestInitialSchemaTablesAndSeeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Version failed: %v", err)
 	}
-	if ver != 14 {
-		t.Fatalf("database version = %d, want 14", ver)
+	if ver != 15 {
+		t.Fatalf("database version = %d, want 15", ver)
 	}
 
 	// Verify all 11 tables and their columns field-for-field per docs/07.
@@ -168,8 +168,8 @@ func TestInitialSchemaUpDownIdempotent(t *testing.T) {
 
 	// Initial state: version 6
 	ver, err := database.Version(ctx, nil)
-	if err != nil || ver != 14 {
-		t.Fatalf("Version after boot = %d (err: %v), want 14", ver, err)
+	if err != nil || ver != 15 {
+		t.Fatalf("Version after boot = %d (err: %v), want 15", ver, err)
 	}
 
 	// Rollback all migrations down to version 0
@@ -205,8 +205,8 @@ func TestInitialSchemaUpDownIdempotent(t *testing.T) {
 	}
 
 	verUp, err := database.Version(ctx, nil)
-	if err != nil || verUp != 14 {
-		t.Fatalf("Version after Migrate up = %d (err: %v), want 14", verUp, err)
+	if err != nil || verUp != 15 {
+		t.Fatalf("Version after Migrate up = %d (err: %v), want 15", verUp, err)
 	}
 
 	// Verify app_settings seeded again

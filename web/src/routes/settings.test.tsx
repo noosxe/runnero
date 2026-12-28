@@ -12,7 +12,9 @@ beforeEach(() => mockNavigate.mockClear());
 const mockSettings = [
   { key: "total_allowed_runners", value: "25", updatedAt: "2026-09-04T00:00:00Z" },
   { key: "total_idle_warm_pool", value: "6", updatedAt: "2026-09-04T00:00:00Z" },
-  { key: "graceful_shutdown_timeout", value: "400", updatedAt: "2026-09-04T00:00:00Z" },
+  // Left by an earlier release; nothing reads it.
+  { key: "graceful_shutdown_timeout", value: "111", updatedAt: "2026-09-04T00:00:00Z" },
+  { key: "shutdown_timeout_seconds", value: "400", updatedAt: "2026-09-04T00:00:00Z" },
   { key: "job_retention_days", value: "45", updatedAt: "2026-09-04T00:00:00Z" },
 ];
 
@@ -117,20 +119,46 @@ describe("SettingsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
 
     expect(mockSetMutate).not.toHaveBeenCalled();
-    const inlineError = document.querySelector("#graceful_shutdown_timeout-error");
+    const inlineError = document.querySelector("#shutdown_timeout_seconds-error");
     expect(inlineError).not.toBeNull();
     expect(inlineError).toHaveTextContent(/between 30 and 3600/i);
 
     // Fixing the value clears the gate and the save goes through.
+    expect(mockSetMutate).not.toHaveBeenCalledWith(
+      expect.objectContaining({ key: "graceful_shutdown_timeout" }),
+    );
+
     fireEvent.change(timeoutInput, { target: { value: "600" } });
     fireEvent.blur(timeoutInput);
     fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
 
     await waitFor(() => {
       expect(mockSetMutate).toHaveBeenCalledWith(
-        expect.objectContaining({ key: "graceful_shutdown_timeout", value: "600" }),
+        expect.objectContaining({ key: "shutdown_timeout_seconds", value: "600" }),
       );
     });
+  });
+
+  it("says what the host's stop timeout has to allow", () => {
+    render(<SettingsPage tab="constraints" />);
+    expect(screen.getByText(/service manager's stop timeout/i)).toBeInTheDocument();
+  });
+
+  // The daemon parses these with strconv.Atoi, which takes plain decimals only.
+  it.each(["600.0", "6e2", "0600"])("saves %s as a plain whole number", async (typed) => {
+    render(<SettingsPage tab="constraints" />);
+    const timeoutInput = screen.getByLabelText(/graceful drain timeout/i);
+    fireEvent.change(timeoutInput, { target: { value: typed } });
+    fireEvent.change(screen.getByLabelText(/history retention period/i), {
+      target: { value: "6e1" },
+    });
+    mockSetMutate.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(mockSetMutate).toHaveBeenCalledWith({ key: "shutdown_timeout_seconds", value: "600" });
+    });
+    expect(mockSetMutate).toHaveBeenCalledWith({ key: "job_retention_days", value: "60" });
   });
 
   it("links the runner image updates tab as a path segment (RUN-283)", () => {

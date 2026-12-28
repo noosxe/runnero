@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"math/rand"
 	"os"
 	"slices"
@@ -1702,6 +1703,10 @@ func (c *PoolController) DetachShutdown(ctx context.Context) error {
 	return nil
 }
 
+// maxDrainSeconds is the largest drain timeout that still fits a time.Duration
+// with room for the reserve the daemon adds to it.
+const maxDrainSeconds = int64((math.MaxInt64 - time.Hour) / time.Second)
+
 // DrainTimeout returns how long a drain shutdown waits for busy runners:
 // the shutdown_timeout_seconds app setting when set and positive, else the
 // controller's configured ShutdownTimeout (docs/03 §7).
@@ -1709,7 +1714,7 @@ func (c *PoolController) DrainTimeout(ctx context.Context) time.Duration {
 	if reader, ok := c.db.(AppSettingsReader); ok {
 		if setting, err := reader.GetAppSetting(ctx, "shutdown_timeout_seconds"); err == nil {
 			if val, err := strconv.Atoi(setting.Value); err == nil && val > 0 {
-				return time.Duration(val) * time.Second
+				return time.Duration(min(int64(val), maxDrainSeconds)) * time.Second
 			}
 		}
 	}

@@ -528,7 +528,7 @@ stream data, so toggling the chart's timeframe sticks.
 | +-------------------------------------------------------------------------------------------+ |
 | | Global Runner Quota (total_allowed_runners): [ 20      ] runners                          | |
 | | Warm Idle Pool Limit (total_idle_warm_pool):  [ 5       ] runners                          | |
-| | Graceful Shutdown Timeout (seconds):         [ 300     ] seconds                          | |
+| | Graceful Drain Timeout:                      [ 300     ] seconds                          | |
 | | History Retention Period (days):             [ 30      ] days                             | |
 | |                                                                                           | |
 | |                                                                [ Save Changes ]           | |
@@ -543,6 +543,11 @@ stream data, so toggling the chart's timeframe sticks.
 | +-------------------------------------------------------------------------------------------+ |
 +-----------------------------------------------------------------------------------------------+
 ```
+
+The drain timeout field reads and writes `shutdown_timeout_seconds`, accepts 30
+to 3600, as the onboarding wizard does, and says that the service manager's stop
+timeout must be at least 40 seconds longer (docs/03 §7). Like the page's other
+numeric fields it is saved as a plain decimal, however it was typed.
 
 Security tab (removed in RUN-282) — personal surfaces moved to `/account`
 (see §4.11); viewers now land on Instance alone.

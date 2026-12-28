@@ -429,7 +429,8 @@ runner tracked, and the drain shutdown stops it like any other.
 
 The daemon's shutdown budget in drain mode is `shutdown_timeout_seconds` plus
 30s for the final force-terminate pass (one runner stop) plus 10s for the HTTP
-stop and the idle runners: 340s by default. The service
+stop and the idle runners: 340s by default. A timeout of 0 or less means the
+default. The Settings page and onboarding accept 30 to 3600s. The service
 manager's stop timeout must cover it: the NixOS module raises
 `TimeoutStopSec` to 6 minutes in drain mode (docs/39 §3.4). Compose needs a
 `stop_grace_period` at least that long, or `docker stop` SIGKILLs the drain
