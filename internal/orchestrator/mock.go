@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ type MockContainerProvider struct {
 	StreamLogsFn            func(ctx context.Context, containerID string) (io.ReadCloser, error)
 	PingFn                  func(ctx context.Context) error
 	CloseFn                 func() error
+	RunnerHasJobFn          func(ctx context.Context, containerID string) (bool, error)
 
 	SpawnedRunners []RunnerConfig
 	SpawnedTasks   []RunnerConfig
@@ -144,6 +146,18 @@ func (m *MockContainerProvider) Ping(ctx context.Context) error {
 		return fn(ctx)
 	}
 	return nil
+}
+
+// RunnerHasJob delegates to RunnerHasJobFn, or says that it cannot tell.
+func (m *MockContainerProvider) RunnerHasJob(ctx context.Context, containerID string) (bool, error) {
+	m.mu.RLock()
+	fn := m.RunnerHasJobFn
+	m.mu.RUnlock()
+
+	if fn != nil {
+		return fn(ctx, containerID)
+	}
+	return false, errors.New("mock container shows no runner agent")
 }
 
 // Close delegates to CloseFn or returns nil.

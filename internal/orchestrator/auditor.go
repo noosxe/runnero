@@ -46,6 +46,10 @@ type Reconciler struct {
 	mu sync.RWMutex
 	// tracked maps poolID -> map[containerID]RunnerStatus
 	tracked map[int64]map[string]RunnerStatus
+	// dropped holds the state of untracked containers until an audit no longer
+	// lists them. One that is listed again, as after a failed stop, was not
+	// adopted from a previous lifetime: what was known about it still holds.
+	dropped map[string]RunnerStatus
 }
 
 // NewReconciler creates a new runner state reconciler.
@@ -53,6 +57,7 @@ func NewReconciler(provider ContainerProvider) *Reconciler {
 	return &Reconciler{
 		provider: provider,
 		tracked:  make(map[int64]map[string]RunnerStatus),
+		dropped:  make(map[string]RunnerStatus),
 	}
 }
 
@@ -108,7 +113,12 @@ func (r *Reconciler) Audit(ctx context.Context) (AuditReport, error) {
 			r.tracked[s.PoolID] = poolMap
 		}
 
-		if existing, alreadyTracked := poolMap[s.ID]; alreadyTracked {
+		existing, known := poolMap[s.ID]
+		if !known {
+			existing, known = r.dropped[s.ID]
+			delete(r.dropped, s.ID)
+		}
+		if known {
 			if !s.IsBusy && existing.IsBusy {
 				s.IsBusy = existing.IsBusy
 			}
@@ -128,6 +138,8 @@ func (r *Reconciler) Audit(ctx context.Context) (AuditReport, error) {
 				s.OnDemand = existing.OnDemand
 			}
 			// Supervisor-only state the host listing never reports.
+			s.StateUnknown = existing.StateUnknown
+			s.UnknownWarned = existing.UnknownWarned
 			s.RecyclePendingSince = existing.RecyclePendingSince
 			s.DeregisterFailedAt = existing.DeregisterFailedAt
 			s.Outdated = existing.Outdated
@@ -143,6 +155,8 @@ func (r *Reconciler) Audit(ctx context.Context) (AuditReport, error) {
 			if s.State == "running" && !s.SpawnedAt.IsZero() {
 				s.BusySince = s.SpawnedAt
 			}
+			// The listing does not show what the runner is doing either.
+			s.StateUnknown = true
 			report.Adopted = append(report.Adopted, s)
 		}
 
@@ -159,6 +173,12 @@ func (r *Reconciler) Audit(ctx context.Context) (AuditReport, error) {
 			report.Active = append(report.Active, s)
 		} else {
 			report.Exited = append(report.Exited, s)
+		}
+	}
+
+	for id := range r.dropped {
+		if _, stillPresent := liveMap[id]; !stillPresent {
+			delete(r.dropped, id)
 		}
 	}
 
@@ -268,6 +288,9 @@ func (r *Reconciler) UntrackRunner(poolID int64, containerID string) {
 	defer r.mu.Unlock()
 
 	if poolMap, exists := r.tracked[poolID]; exists {
+		if s, ok := poolMap[containerID]; ok {
+			r.dropped[containerID] = s
+		}
 		delete(poolMap, containerID)
 		if len(poolMap) == 0 {
 			delete(r.tracked, poolID)
@@ -276,6 +299,7 @@ func (r *Reconciler) UntrackRunner(poolID int64, containerID string) {
 }
 
 // MarkRunnerBusy updates the busy status of a runner matching the given name or ID.
+// It is called with evidence only, so the runner's state is known from then on.
 //
 // It also maintains the runner-lifetime anchor (docs/23 §4.2): the idle→busy
 // transition stamps BusySince with the current time, set-once; busy→idle
@@ -290,6 +314,7 @@ func (r *Reconciler) MarkRunnerBusy(runnerNameOrID string, busy bool) {
 		for id, status := range poolMap {
 			if status.ID == runnerNameOrID || status.Name == runnerNameOrID {
 				status.IsBusy = busy
+				status.StateUnknown = false
 				if busy && status.BusySince.IsZero() {
 					status.BusySince = time.Now().UTC()
 				}

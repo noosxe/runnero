@@ -71,7 +71,13 @@ type RunnerStatus struct {
 	// §4.4.1). Zero means unknown — consumers fall back to SpawnedAt.
 	BusySince time.Time `json:"busy_since,omitempty"`
 	IsBusy    bool      `json:"is_busy,omitempty"`
-	OnDemand  bool      `json:"on_demand,omitempty"`
+	// StateUnknown says that nothing has shown yet what an adopted runner is
+	// doing (docs/19 §2.6): IsBusy false does not mean that it is idle, and
+	// nothing may stop it as idle. MarkRunnerBusy clears it.
+	StateUnknown bool `json:"state_unknown,omitempty"`
+	// UnknownWarned says that keeping it in a deleted pool was logged.
+	UnknownWarned bool `json:"unknown_warned,omitempty"`
+	OnDemand      bool `json:"on_demand,omitempty"`
 	// RecyclePendingSince is when a recycle of this runner was first deferred
 	// (docs/22 §6.2). Such a runner has a stale configuration: it still takes a
 	// capacity slot but covers no demand. Zero means not pending.
@@ -104,9 +110,20 @@ type RunnerStatus struct {
 	KeptReason string `json:"kept_reason,omitempty"`
 }
 
-// available reports whether the runner can serve new demand.
+// available reports whether the runner is known to be able to serve new demand.
 func (r RunnerStatus) available() bool {
+	return !r.StateUnknown && r.standby()
+}
+
+// standby reports whether the runner may be a standby of the current
+// configuration: it is not known to be busy and not due to be replaced.
+func (r RunnerStatus) standby() bool {
 	return !r.IsBusy && r.RecyclePendingSince.IsZero() && !r.Outdated
+}
+
+// knownIdle reports whether something showed that the runner has no job.
+func (r RunnerStatus) knownIdle() bool {
+	return !r.IsBusy && !r.StateUnknown
 }
 
 // ErrLogsUnavailable is returned by CaptureLogs when the container's logs can
@@ -122,6 +139,15 @@ var ErrLogsUnavailable = errors.New("container logs unavailable: already removed
 // ErrCodeImagePullFailed regardless of the registry's message wording
 // (docs/02 §3.1).
 var ErrImagePullFailed = errors.New("image pull failed")
+
+// JobProbe is optionally implemented by ContainerProviders that can look into
+// a runner container for a job, without asking the Git provider.
+type JobProbe interface {
+	// RunnerHasJob reports whether the runner in the container has a job. It
+	// returns an error when the container does not show either way, as while
+	// the runner agent is starting.
+	RunnerHasJob(ctx context.Context, containerID string) (bool, error)
+}
 
 // ContainerProvider abstracts container lifecycle operations from the underlying container engine.
 // See docs/02-architecture-design.md §3.1.

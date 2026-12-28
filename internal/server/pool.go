@@ -98,6 +98,8 @@ type RunnerInstanceInfo struct {
 	IPAddress string
 	SpawnedAt time.Time
 	IsBusy    bool
+	// StateUnknown: nothing has shown yet whether the runner has a job.
+	StateUnknown bool
 }
 
 // RunnerManager provides live runner container inspection and manual kill operations.
@@ -974,6 +976,9 @@ func (s *PoolService) getRunnerInstances(p db.RunnerPool) []*supervisorv1.Runner
 			status = r.State
 		} else if r.IsBusy {
 			status = "busy"
+		} else if r.StateUnknown {
+			// The container's state: neither busy nor idle is known yet.
+			status = r.State
 		}
 		uptime := int64(0)
 		if !r.SpawnedAt.IsZero() {

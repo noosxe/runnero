@@ -149,6 +149,12 @@ Two paths produce a busy runner with no anchor, and both fall back to
    to `SpawnedAt` with a warning (should be unreachable given rule 1 and the
    transition rules; the guarantee must not depend on that belief).
 
+One case counts from later: a job that the supervisor first sees in the
+container of an adopted runner of unknown state, before a stop (docs/19 §2.6).
+The runner may have waited hours for it, so a spawn-time anchor could end a job
+that has just started. This arises when a deleted pool is drained and in a drain
+shutdown, not in the lifetime check of a live pool.
+
 Consequence for continuously tracked runners: the deadline moves from
 `spawn + L` to `pickup + L`. Since `pickup ≥ spawn`, busy runners run **at
 least** as long as before — the force-terminate guarantee is preserved

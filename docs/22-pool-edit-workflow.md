@@ -326,6 +326,12 @@ pool. Properties:
   overdue runner although the provider could not be asked (so no busy veto is
   possible). A supervisor restart forgets the
   mark.
+- **Runners in an unknown state.** A runner adopted after a restart that
+  nothing has shown to be idle or busy (docs/19 §2.6) is recycled only once
+  the provider has deleted its registration, which GitHub refuses while a job
+  runs. A missing registration, an error, or a provider without this call keeps
+  it as pending recycle, past the 10 minutes above too. While any such runner
+  is in a pass, the intent says *"Recycling N runner(s)"*.
 - **Changes made outside the server (RUN-345).** `supervisor import` writes
   the database without telling the running supervisor, which may not be
   running at all. Each runner is therefore labelled at spawn with a hash of
@@ -344,8 +350,10 @@ pool. Properties:
   `max_runner_lifetime_seconds` applies once the runner is known to be busy.
   One that never gets a job stays until its container is removed, and at
   `max_concurrency` it keeps a new runner from starting. Check at the provider
-  or in the container that it runs no job first. A UI edit is no substitute: it
-  can stop a runner of unknown state in the middle of a job. Each kept runner
+  or in the container that it runs no job before removing it by hand. A UI edit
+  is no substitute: it leaves a runner of unknown state on the same condition as
+  here, and can stop one that the supervisor last saw idle and can no longer
+  follow. Each kept runner
   is logged once with its reason, and again when the reason changes. Runners without the label, started by an earlier version, and
   those of another supervisor instance are not judged.
 - **Best-effort.** Failures (deregistration, removal, deadline) are logged

@@ -2026,6 +2026,7 @@ func TestPoolControllerRecycleIdleRunners(t *testing.T) {
 		}, nil
 	}
 
+	showAdopted(t, reconciler)
 	if err := ctrl.Boot(ctx); err != nil {
 		t.Fatalf("ctrl.Boot failed: %v", err)
 	}
@@ -2162,6 +2163,7 @@ func TestPoolController_RenameDoesNotDisturbRunners(t *testing.T) {
 		return listing, nil
 	}
 
+	showAdopted(t, reconciler)
 	if err := ctrl.Boot(ctx); err != nil {
 		t.Fatalf("Boot failed: %v", err)
 	}

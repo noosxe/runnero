@@ -28,6 +28,8 @@ export interface PoolDeleteModalProps {
   busyCount: number;
   /** Number of idle standby runners. */
   idleCount: number;
+  /** Running runners not yet known to be idle or busy, as after a restart (docs/19 §2.6). */
+  unknownCount?: number;
   /** The pool's max job lifetime in seconds (0/unset = the 6h default backstop, docs/25 §8.3). */
   maxRunnerLifetimeSeconds?: number;
 }
@@ -46,14 +48,17 @@ export function PoolDeleteModal({
   poolName,
   busyCount,
   idleCount,
+  unknownCount = 0,
   maxRunnerLifetimeSeconds,
 }: PoolDeleteModalProps) {
   const navigate = useNavigate();
   const deletePool = useDeletePool();
 
   // Preselection follows the busy count (docs/25 §8.2): drain is the
-  // conservative choice when work is in flight; terminate otherwise.
-  const [mode, setMode] = useState<PoolDeleteMode>(busyCount > 0 ? "drain" : "terminate");
+  // conservative choice when work is or may be in flight; terminate otherwise.
+  const [mode, setMode] = useState<PoolDeleteMode>(
+    busyCount + unknownCount > 0 ? "drain" : "terminate",
+  );
   const [error, setError] = useState<string | null>(null);
 
   const backstopLabel = maxRunnerLifetimeSeconds
@@ -87,8 +92,14 @@ export function PoolDeleteModal({
             This permanently removes pool{" "}
             <strong className="font-mono text-foreground">{poolName}</strong> and its configuration.
             Currently tracked: <strong className="text-foreground">{idleCount} idle</strong> ·{" "}
-            <strong className="text-foreground">{busyCount} busy</strong>. Idle runners are removed
-            immediately either way — choose what happens to busy runners.
+            <strong className="text-foreground">{busyCount} busy</strong>
+            {unknownCount > 0 && (
+              <>
+                {" "}
+                · <strong className="text-foreground">{unknownCount} unknown</strong>
+              </>
+            )}
+            . Idle runners are removed immediately either way — choose what happens to busy runners.
           </AlertDialogDescription>
         </AlertDialogHeader>
 
@@ -115,6 +126,7 @@ export function PoolDeleteModal({
                 {busyCount} busy runner{busyCount === 1 ? "" : "s"} finish
                 {busyCount === 1 ? "es" : ""} the current job before teardown. Hung jobs are
                 force-terminated after {backstopLabel}.
+                {unknownCount > 0 && " Runners in an unknown state are kept while they have a job."}
               </span>
             </span>
           </label>

@@ -4,7 +4,8 @@
 //
 // The fake speaks just enough of the Engine HTTP API for a boot with zero
 // managed containers: /_ping for health and degraded-mode probes,
-// /containers/json for state rebuild, and a /events stream that blocks until
+// /containers/json for state rebuild, /containers/{id}/top for a container's
+// processes, and a /events stream that blocks until
 // the client disconnects. Any other endpoint answers 404 with a Docker-shaped
 // error body, so coverage drift fails loudly instead of silently.
 //
@@ -20,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -63,6 +65,7 @@ type Fake struct {
 
 	mu            sync.Mutex
 	containers    []Container
+	processes     []string // command lines served by /containers/{id}/top
 	requests      []Request
 	eventsStreams int // in-flight /events handlers (RUN-160 leak assertions)
 }
@@ -116,6 +119,14 @@ func (f *Fake) SetContainers(containers []Container) {
 	f.containers = containers
 }
 
+// SetProcesses replaces the command lines that /containers/{id}/top reports, for
+// whichever container is asked about.
+func (f *Fake) SetProcesses(commands ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.processes = commands
+}
+
 // Requests returns a copy of every request the fake has received so far.
 func (f *Fake) Requests() []Request {
 	f.mu.Lock()
@@ -152,8 +163,12 @@ func (f *Fake) handle(w http.ResponseWriter, r *http.Request) {
 	case "/events":
 		f.handleEvents(w, r)
 	default:
+		if strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/top") {
+			f.handleTop(w)
+			return
+		}
 		writeError(w, http.StatusNotFound,
-			fmt.Sprintf("fakedocker: no handler for %s %s (stub covers /_ping, /containers/json, /events)", r.Method, path))
+			fmt.Sprintf("fakedocker: no handler for %s %s (stub covers /_ping, /containers/json, /containers/{id}/top, /events)", r.Method, path))
 	}
 }
 
@@ -179,6 +194,16 @@ func (f *Fake) handleContainerList(w http.ResponseWriter) {
 		containers = []Container{}
 	}
 	writeJSON(w, containers)
+}
+
+func (f *Fake) handleTop(w http.ResponseWriter) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	processes := make([][]string, 0, len(f.processes))
+	for i, command := range f.processes {
+		processes = append(processes, []string{strconv.Itoa(i + 1), command})
+	}
+	writeJSON(w, map[string]any{"Titles": []string{"PID", "CMD"}, "Processes": processes})
 }
 
 // handleEvents blocks until the client disconnects — daemon shutdown cancels

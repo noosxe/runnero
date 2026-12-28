@@ -86,11 +86,13 @@ func TestDaemonDetachShutdownLeavesRunners(t *testing.T) {
 }
 
 // TestDaemonDrainShutdownTerminatesRunners covers the opt-in drain mode:
-// the idle runner is terminated on the way out.
+// the idle runner is terminated on the way out. It was just adopted, so what
+// shows it is idle is the container, which runs the agent but no job.
 func TestDaemonDrainShutdownTerminatesRunners(t *testing.T) {
 	validKeyEnv(t)
 	t.Setenv("SUPERVISOR_SHUTDOWN_MODE", "drain")
 	fake := setFakeDocker(t)
+	fake.SetProcesses("/home/runner/actions-runner/bin/Runner.Listener run")
 
 	runDaemonUntilReady(t, fake)
 

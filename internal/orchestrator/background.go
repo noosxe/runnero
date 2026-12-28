@@ -188,7 +188,7 @@ func (c *PoolController) drainLateRunners(poolID int64, poolName string, lifetim
 	var wg sync.WaitGroup
 	var notStopped atomic.Bool
 	stopRunners(&wg, newIdleStopSlots(), tracked, func(r RunnerStatus) {
-		if !c.drainRunner(c.drainCtx, poolID, r, graceful) {
+		if c.drainRunner(c.drainCtx, poolID, r, graceful) != drainStopped {
 			notStopped.Store(true)
 		}
 	})

@@ -39,7 +39,7 @@ The `com.runnero.owner` label carries the supervisor's persistent instance id
 (docs/33 §3.4, §5): labels are copyable and a copied database copies the id.
 The tombstone rule (docs/33 §3.1-3.2) carries the ownership weight.
 
-Upon boot, the supervisor queries the host engine filtering for `com.runnero.managed=true` to dynamically rebuild its in-memory tracking state.
+Upon boot, the supervisor queries the host engine filtering for `com.runnero.managed=true` to dynamically rebuild its in-memory tracking state. The listing cannot show whether an adopted runner has a job, so its state is unknown, not idle, until the provider, a webhook or the container shows it (docs/19 §2.6).
 
 Tracking keys on the **pool database id** (`com.runnero.pool-id`), which is
 stable across renames (RUN-126); the name label is carried for readability
@@ -61,7 +61,7 @@ Upon receiving a `"die"` or `"destroy"` event for a container matching the super
 
 Both reaping paths race on the same container: the event stream and the audit cycle frequently reap a dead runner within seconds of each other. The losing path observes the daemon's "already removed" (404) or "removal already in progress" (409) responses on log capture and termination; these are treated as benign success — the winner has already captured the exit logs and removed the container — so a duplicate reap is silent (debug-level at most) and idempotent.
 
-**Runner busy-state sync (docs/19):** every audit cycle reconciles `IsBusy` for tracked runners against the forge's registered-runner API (optional `RunnerLister` provider interface; GitHub implemented), so busy/idle state converges each cycle. `workflow_job` webhooks remain the sub-second fast path; the poll heals missed or lost webhook events and prevents scale-down from draining runners that are actually mid-job. Offline runners and names absent from the listing keep their last-known state; listing failures fail open.
+**Runner busy-state sync (docs/19):** every audit cycle reconciles `IsBusy` for tracked runners against the forge's registered-runner API (optional `RunnerLister` provider interface; GitHub implemented), so busy/idle state converges each cycle. `workflow_job` webhooks remain the sub-second fast path; the poll heals missed or lost webhook events and prevents scale-down from draining runners that are actually mid-job. Offline runners and names absent from the listing keep their last-known state (unknown, for an adopted runner nothing has shown yet); listing failures fail open.
 
 **Job lifecycle recording (docs/21):** the same busy-state transitions double as the primary job-history recording signal (webhookless-safe); `workflow_job` webhooks enrich rows with authoritative timestamps, job ids, and conclusions. Feeds the dashboard job KPIs and the History page.
 
@@ -205,7 +205,7 @@ Forgejo does not support `workflow_job` webhooks. For Forgejo pools, the existin
 
 **Demand-directed placement & startup grace (RUN-151, RUN-156):** polling computes the deficit **per target** — `max(0, queued_target − idle_target)` — instead of pool-wide, so queued demand on one repo is neither masked by idle runners registered elsewhere nor served by round-robin misplacement: deficit spawns are directed at the target holding the queued jobs (falls back to round-robin only for plain min-idle replenishment with no demand signal). On the drain side, fixed-idle pools (`min_idle > 0`) now spare on-demand runners during the same startup grace period the scale-to-zero branch uses (RUN-71): a reconcile tick landing between a demand spawn and the runner's first job pickup no longer deregisters it as "excess idle". Stale on-demand runners past the grace period, and all standby runners, drain as before.
 
-**Provider busy-veto on idle drains (RUN-182):** idle drain decisions are only as good as the local busy classification, which can be stale in one specific window — a supervisor restart closes in-flight job rows during startup recovery, so a runner that is **mid-job on the forge** briefly looks idle, and the first reconcile tick's scale-down (excess-idle, scale-to-zero, or max-concurrency prune) could deregister and terminate it. To make restarts safe, the provider gets the final word: every idle-drain deregistration is checked, and a `422 "currently running a job"` refusal — surfaced by the GitHub provider as `provider.ErrRunnerBusy` — **vetoes the termination**. The vetoed runner is kept alive and locally re-marked busy (with a job-history transition row, docs/21), so classification converges on the next sync and the runner finishes its job; remaining excess is drained from other, non-vetoed candidates. Shutdown, pool-deletion, manual-termination and hung-runner paths are exempt — those are destructive by contract and terminate whatever deregistration does.
+**Provider busy-veto on idle drains (RUN-182):** idle drain decisions are only as good as the local busy classification, which can be stale: a job can start between two syncs, and a webhook can be missed. (Runners adopted after a restart are not assumed idle at all; scale-down leaves them alone until their state is known, docs/19 §2.6.) So the provider gets the final word: every idle-drain deregistration is checked, and a `422 "currently running a job"` refusal — surfaced by the GitHub provider as `provider.ErrRunnerBusy` — **vetoes the termination**. The vetoed runner is kept alive and locally re-marked busy (with a job-history transition row, docs/21), so classification converges on the next sync and the runner finishes its job; remaining excess is drained from other, non-vetoed candidates. Shutdown, pool-deletion, manual-termination and hung-runner paths are exempt — those are destructive by contract and terminate whatever deregistration does.
 
 **Failed or skipped deregistration (RUN-323):** the veto only works if the provider answers, so a discretionary idle removal (excess idle, scale-to-zero, max-concurrency prune, idle recycle) goes ahead only when the registration is confirmed gone or deregistration can never succeed. Every skip and failure is logged at WARN with the reason, the runner and the pool:
 
@@ -219,6 +219,8 @@ Forgejo does not support `workflow_job` webhooks. For Forgejo pools, the existin
 | Does not apply: no provider resolver, pool gone, provider without `RunnerDeregistrar` | Terminated | Terminated |
 
 The GitHub provider treats as never able to succeed: a target URL or scope that cannot name a runners endpoint, an App that is not installed for the target (every installation lookup returns `404`), and a `404` on the runners listing (the repository or organization is gone, or hidden from the credential). `401` and `403` are not in the set: credentials, permissions, suspensions and rate limits can all be fixed later.
+
+The table is about runners known to be idle. A runner in an unknown state (docs/19 §2.6) is removed only if the provider has just deleted its registration; every other outcome keeps it, without the deferral limit below. Removals that must complete treat it by their own rules.
 
 A kept runner stays tracked, holds its capacity slot and can still take a job. What else it counts for depends on why it was to be removed:
 
@@ -239,11 +241,11 @@ Both scaling paths converge into the same Target Pool Replenisher and Quota Satu
 Deleting a pool removes its row and tears down its runners. `DeletePool` carries an optional `drain_graceful` flag (wire default `false`, preserving the original hard-terminate behavior); the mode is recorded in the `pool.delete` audit metadata. The RPC path passes the flag — plus the deleted pool's `max_runner_lifetime_seconds` — to the controller's `SchedulePoolDrain`, so the choice applies at once rather than waiting for the reconcile tick. The drain runs in the background: the RPC answers as soon as the row is deleted (docs/22 §5.5, docs/25 §4.2).
 
 - **Hard drain (`drain_graceful=false`)**: every running runner is deregistered, terminated, and untracked. Busy runners are stopped in parallel, so the drain takes one job cancellation, not one per runner (RUN-319).
-- **Graceful drain (`drain_graceful=true`)**: idle runners are removed immediately; **busy runners are left untouched**. When the job finishes, the `--ephemeral` runner exits, the container exits, and the generic audit reap path (Section 3) cleans it up — container exit is the completion signal, so no busy-state plumbing is needed for the deleted pool (both webhook matching and busy-sync are pool-row-bound). Job-history rows of a deleted pool are cascade-deleted with the pool row, so post-delete closes are benign no-ops. An idle runner whose stop hangs is not tried again but counted as busy, as it may take a job (docs/25 §4.2).
+- **Graceful drain (`drain_graceful=true`)**: idle runners are removed immediately; **busy runners are left untouched**. A runner is removed only if its container shows no job; one in an unknown state whose container shows nothing is kept, logged and tried again (docs/19 §2.6). When the job finishes, the `--ephemeral` runner exits, the container exits, and the generic audit reap path (Section 3) cleans it up — container exit is the completion signal, so no busy-state plumbing is needed for the deleted pool (both webhook matching and busy-sync are pool-row-bound). Job-history rows of a deleted pool are cascade-deleted with the pool row, so post-delete closes are benign no-ops. An idle runner whose stop hangs is not tried again but counted as busy, as it may take a job (docs/25 §4.2).
 - **Registration cleanup without pool credentials**: the supervisor makes no provider calls for drained runners; the ephemeral runner self-deregisters at exit, and the ghost sweep (docs/20) backstops anything that died ungracefully.
 - **Lifetime backstop (docs/25 §4.4)**: draining pools are tracked in an in-memory draining set and checked every cycle by the hung-runner logic — a still-running drained busy runner is force-terminated at the deleted pool's `max_runner_lifetime_seconds`, or at `DefaultDrainBackstop` (6h) when the pool set none. The entry retires once the pool's last container is gone.
 - **Restart / out-of-band deletes (docs/25 §4.5)**: the reconciler's removed-pool detection always drains **gracefully** — supervisor restarts mid-drain and manual row deletes converge to the safe path (idle terminated now, busy spared under the backstop) without durable drain bookkeeping. An explicit hard drain via the RPC supersedes any in-flight graceful drain.
-- **Web (docs/25 §4.7)**: the pool Config tab carries a danger-zone **Delete Pool** action opening a confirmation dialog that shows the idle/busy runner split and a drain-vs-terminate radio; graceful drain is preselected when busy runners exist, terminate otherwise (docs/25 §8.2).
+- **Web (docs/25 §4.7)**: the pool Config tab carries a danger-zone **Delete Pool** action opening a confirmation dialog that shows the idle/busy runner split, with any runners in an unknown state, and a drain-vs-terminate radio; graceful drain is preselected when busy or unknown runners exist, terminate otherwise (docs/25 §8.2).
 
 ## 4. Target Pool Replenisher & Quota Saturation
 
@@ -281,7 +283,7 @@ daemon runs the configured **shutdown mode**. The mode is set by
 | Mode | Runner containers on shutdown | Use for |
 |---|---|---|
 | `detach` (default) | Left running and registered, idle and busy alike | Restarts, upgrades, `nixos-rebuild switch`, Compose recreates |
-| `drain` | Idle runners are deregistered and removed; busy runners get up to `shutdown_timeout_seconds` to finish, then are force-terminated | Decommissioning a host |
+| `drain` | Idle runners are deregistered and removed; busy runners, and those in an unknown state, get up to `shutdown_timeout_seconds` to finish, then are force-terminated | Decommissioning a host |
 
 **Both signals behave the same.** `SIGTERM` is what systemd, `docker stop`
 and orchestrators send. `SIGINT` (`Ctrl+C` on a foreground daemon) follows the
@@ -322,7 +324,8 @@ sequenceDiagram
    cycle to finish. A container stop cut off this way leaves its runner
    counted as running, for the next boot to adopt; no removal is recorded
    for it (docs/28 §5.2).
-3. Mark the controller stopped and log the busy and idle counts left running.
+3. Mark the controller stopped and log the busy, idle and unknown counts left
+   running.
 4. Exit. Nothing is deregistered, stopped or removed.
 
 **Persisted state.** Adoption needs nothing beyond what is always durable:
@@ -333,12 +336,13 @@ on the way out.
 **What the next boot restores (§2):**
 
 - **Tracking and pool targets.** Adopted containers are tracked from the
-  first audit on. Idle runners count toward `min_idle_runners`, so nothing is
-  double-spawned.
-- **Busy classification.** The forge listing re-classifies busy runners
-  before any scaling decision (docs/19 §2.3). If that listing is unavailable
-  right after boot, the provider's busy veto (RUN-182) keeps a scale-down from
-  draining a runner that is mid-job: it is preserved and re-marked busy.
+  first audit on. Those not busy count toward `min_idle_runners`, so nothing
+  is double-spawned.
+- **Busy classification.** Adopted runners start in an unknown state. The
+  forge listing shows which are idle and which busy before any scaling
+  decision (docs/19 §2.3). If that listing is unavailable right after boot,
+  they stay unknown: scale-down, pool drains, pool edits and a drain shutdown
+  do not treat them as idle (docs/19 §2.6).
 - **Job history.** Boot recovery (docs/21 §5.4) leaves the open rows of
   adopted runners open. The busy→idle transition or the reap of the exited
   container closes them with the real outcome, so a job spanning a restart
@@ -346,7 +350,8 @@ on the way out.
   `interrupted`.
 - **Lifetime limits.** An adopted running container is anchored at its spawn
   time (docs/23 §4.4.1), so `max_runner_lifetime_seconds` still bounds a job
-  that started before the restart.
+  that started before the restart. A job first seen in the container of a
+  runner of unknown state counts from then (docs/19 §2.6).
 - **Ghost sweep.** Adopted runners are tracked, so the sweep never touches
   them (docs/20). Registrations whose containers died during the outage are
   swept as usual.
@@ -382,6 +387,7 @@ sequenceDiagram
     SV->>SV: Pause pool replenishing loop, cancel background work except pool drains
     SV->>GP: Deregister & terminate IDLE runners
     SV->>SV: Meanwhile give the drains of deleted pools time to finish
+    SV->>RC: Stop unknown-state runners whose container shows no job
     SV->>RC: Allow ACTIVE runners to complete (up to shutdown_timeout_seconds)
     Note over SV,RC: Default: 300s, configurable via app_settings
     loop Check every 5s
@@ -395,6 +401,13 @@ sequenceDiagram
         SV->>OS: Exit cleanly (code 0)
     end
 ```
+
+**Runners in an unknown state.** A runner adopted after a restart that nothing
+has shown to be idle or busy yet (docs/19 §2.6) gets the same wait and timeout
+as a busy one. The shutdown looks into its container when the wait starts and
+at every poll, and stops it early once that shows no job. The provider refusing
+to delete its registration keeps it waiting. When every such runner is shown
+idle and nothing else is running, the shutdown ends without waiting.
 
 **Deleted pools.** A pool drain still running (docs/25 §4.2) is given time to
 finish, so a hard delete stops its busy runners instead of waiting for their

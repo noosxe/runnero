@@ -349,9 +349,7 @@ func (f *scheduleFixture) adopt(t *testing.T, id string, age time.Duration) {
 		State: "running", SpawnedAt: time.Now().Add(-age),
 	})
 	f.mu.Unlock()
-	if _, err := f.reconciler.Audit(context.Background()); err != nil {
-		t.Fatalf("Audit failed: %v", err)
-	}
+	showAdopted(t, f.reconciler)
 }
 
 // The backstop of a runner counted as busy for a hung stop runs from then, also

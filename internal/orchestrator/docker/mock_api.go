@@ -72,6 +72,14 @@ func (m *MockDockerAPIClient) ContainerLogs(ctx context.Context, containerID str
 	return nil, args.Error(1)
 }
 
+func (m *MockDockerAPIClient) ContainerTop(ctx context.Context, containerID string, options client.ContainerTopOptions) (client.ContainerTopResult, error) {
+	args := m.Called(ctx, containerID, options)
+	if res := args.Get(0); res != nil {
+		return res.(client.ContainerTopResult), args.Error(1)
+	}
+	return client.ContainerTopResult{}, args.Error(1)
+}
+
 func (m *MockDockerAPIClient) ContainerPrune(ctx context.Context, opts client.ContainerPruneOptions) (client.ContainerPruneResult, error) {
 	args := m.Called(ctx, opts)
 	return args.Get(0).(client.ContainerPruneResult), args.Error(1)

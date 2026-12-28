@@ -117,8 +117,9 @@ Semantics:
 4. **Names absent from the map** are left untouched — deregistration/removal
    is owned by the existing lifecycle flow, not by list absence.
 5. **Errors are warn-only** and never block the reconcile; the loop
-   fails open to the last known (webhook or default idle) state. A pool
-   error counter entry is *not* raised for lister failures (they are
+   fails open to the last known state (webhook, idle for a runner this
+   supervisor spawned, unknown for an adopted one, §2.6). A pool error counter
+   entry is *not* raised for lister failures (they are
    transient by nature).
 6. **Lifetime anchor stamping (docs/23 §4.2)**: the idle→busy transition
    applied by this sync (or the webhook fast path) also stamps the runner's
@@ -146,11 +147,82 @@ convergence bound.
   `"busy"`; `PoolState.idle_runners` counts immediately become more accurate
   with no schema change.
 - **No container-internal probing** (e.g. `docker exec` into the runner,
-  log scraping): fragile, crosses the container trust boundary for
-  observation, and provider APIs answer the question directly.
+  log scraping) for busy sync: fragile, crosses the container trust boundary
+  for observation, and provider APIs answer the question directly. Where the
+  provider cannot answer about an adopted runner, the supervisor reads the
+  container's process list from the engine before a stop (§2.6).
 - **No job-level tracking** (which job, run ID, duration): the webhook
   recorder already captures job events when delivered; this design is
   strictly about runner busy state.
+
+### 2.6 Adopted runners start in an unknown state
+
+Boot adoption rebuilds tracking from the container labels (docs/03 §2), and
+the container listing cannot show whether a runner has a job. An adopted
+runner is therefore neither idle nor busy until something shows which
+(`RunnerStatus.StateUnknown`). Nothing stops it as idle before that.
+
+**What shows the state:**
+
+| Evidence | Result |
+| :--- | :--- |
+| The provider's runner listing reports the runner online | Busy or idle, as listed |
+| A `workflow_job` webhook names the runner | Busy (`in_progress`) or idle (`completed`) |
+| The provider deletes the registration on request (`IdleRunnerDeregistrar`; GitHub refuses while a job runs) | Idle, and it takes no further job |
+| The provider refuses the deletion because a job runs | Busy |
+| The container's processes (`JobProbe`, below) | A job: busy. An agent waiting for one: that one stop may go ahead |
+| The container exits | Reaped as usual |
+
+**What does not:** a failed or timed-out provider call, a runner listed as
+offline or not listed at all, and elapsed time. A `404` proves nothing either.
+For an ephemeral runner a missing registration can mean that its job finished
+and GitHub removed it, that it has not registered yet, that someone else or
+GitHub's stale-runner cleanup removed it, or that the repository or
+organization is hidden from the credential.
+
+**The container check.** The GitHub agent listens for jobs in a
+`Runner.Listener` process and runs each job in a `Runner.Worker` process, which
+the runner image's entrypoint also uses to tell the two apart (docs/18 §3.9).
+The Docker provider reads the container's process list (the engine's `top`
+endpoint, no `exec`). A worker means a job. A listener without a worker means
+none. Neither, as while the agent starts, or with a Gitea or Forgejo agent or
+another image, says nothing.
+
+A job can reach a runner between a check and the stop. The check therefore
+runs again right before the stop, after the log capture, unless the provider
+has just deleted the registration. What remains is the time between that
+check and `SIGTERM`, plus the moment the agent has accepted a job and not yet
+started its worker. A job caught there is cancelled and reported as failed, as
+by any stop (docs/18 §3.9).
+
+**What an unknown runner does:**
+
+| Path | Behaviour |
+| :--- | :--- |
+| Drain shutdown (docs/03 §7) | Waited for like a busy one, under the same timeout. Stopped early once its container shows no job; a provider refusal keeps it waiting |
+| Graceful pool deletion, removed-pool drain (docs/25) | Stopped only if its container shows no job. A job: kept like a busy one. No answer: kept, logged once, tried again every reconcile |
+| Hard pool deletion | Terminated, as asked |
+| Config-change recycle (docs/22 §6.2) | Stopped only once the provider has deleted its registration. No deferral limit applies |
+| Scale-down (excess idle, scale-to-zero, `max_concurrency`) | Never a candidate |
+| `max_runner_lifetime_seconds` | Applies once it is known to be busy |
+| Manual termination | Terminated, as asked |
+
+**Pool sizing.** An unknown runner takes a `max_concurrency` slot like any
+running one. It counts as a standby towards `min_idle_runners`, so a restart
+during a provider outage does not start a second warm pool beside the adopted
+one. It covers no queued job: demand starts new runners as far as
+`max_concurrency` allows. A pool whose adopted runners are all busy, while the
+provider cannot be listed, therefore has no warm standby until evidence
+arrives, but still serves queued jobs.
+
+**What is shown.** The instance status of an unknown runner is `running`, the
+container's state, not `idle`. It is counted neither as idle nor as busy, the
+pool's intent says how many runners' state is not known yet, and the
+delete-pool dialog counts them and preselects a graceful drain.
+
+**When it lasts.** Gitea and Forgejo have no runner listing, no
+conditional deregistration and no process the check knows, so there an adopted
+runner stays unknown until a webhook names it or it exits.
 
 ## 3. Security Review
 
@@ -237,6 +309,6 @@ convergence bound.
 - **Drain veto (RUN-182):** idle-drain deregistrations now treat a provider
   `422 "currently running a job"` refusal (`provider.ErrRunnerBusy`, GitHub
   only for now) as a veto — the runner is preserved and re-marked busy
-  instead of being terminated on stale local idle state (supervisor-restart
-  window). Specified in docs/03 §3b; shutdown, pool-deletion, and
+  instead of being terminated on stale local idle state. Adopted runners are
+  no longer assumed idle after a restart (§2.6). Specified in docs/03 §3b; shutdown, pool-deletion, and
   hung-runner paths remain best-effort.
