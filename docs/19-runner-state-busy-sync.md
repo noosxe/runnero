@@ -369,5 +369,6 @@ A restart adopts the runner anew, so the time until its deadline starts again.
   `422 "currently running a job"` refusal (`provider.ErrRunnerBusy`, GitHub
   only for now) as a veto — the runner is preserved and re-marked busy
   instead of being terminated on stale local idle state. Adopted runners are
-  no longer assumed idle after a restart (§2.6). Specified in docs/03 §3b; shutdown, pool-deletion, and
-  hung-runner paths remain best-effort.
+  no longer assumed idle after a restart (§2.6). Specified in docs/03 §3b; pool-deletion and hung-runner
+  paths remain best-effort, and a drain shutdown waits for a vetoed runner
+  (docs/03 §7).

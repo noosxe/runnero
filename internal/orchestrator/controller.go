@@ -1724,7 +1724,8 @@ func (c *PoolController) DrainTimeout(ctx context.Context) time.Duration {
 // GracefulShutdown is the opt-in drain shutdown (shutdown-mode: drain,
 // docs/03 §7, OQ #24), for taking a host out of service:
 // 1. Pauses the pool replenishing loop
-// 2. Immediately deregisters and terminates all IDLE runners
+// 2. Immediately deregisters and terminates all IDLE runners; one the provider
+// refuses to deregister as busy is waited for like the ACTIVE ones
 // 3. Waits up to DrainTimeout (polling every shutdownPollInterval) for ACTIVE runners to complete
 // 4. Force-terminates any remaining containers if the timeout or ctx expires
 // 5. Exits cleanly with state StateStopped.
@@ -1960,19 +1961,20 @@ func (c *PoolController) startStops(ctx context.Context, stops *shutdownStops, r
 			}
 		}()
 		c.logger.Info("terminating runner during graceful shutdown", "kind", kind, "pool", r.PoolName, "id", r.ID, "name", r.Name)
-		// Shutdown is explicitly best-effort (docs/25): a busy veto here
-		// must not block teardown, the ghost sweep reconciles leftovers.
 		deregErr := c.deregisterRunner(ctx, r)
 		opts := removalOpts{r: r, reason: RemovalReasonShutdown, deregErr: deregErr}
-		// The container alone showed this one to be idle. The force pass stops
-		// whatever it shows, as does the shutdown of a runner a hard delete
-		// could not stop.
-		if r.unconfirmed() && kind != "force" && !c.couldNotStop(r.ID) {
+		// A runner the provider calls busy has a job, however idle it was
+		// believed to be, and one the container alone showed to be idle may
+		// have one. The force pass stops whatever either says, as does the
+		// shutdown of a runner a hard delete could not stop.
+		refused := errors.Is(deregErr, provider.ErrRunnerBusy)
+		if (refused || r.unconfirmed()) && kind != "force" && !c.couldNotStop(r.ID) {
 			opts.stillIdle = func(ctx context.Context) bool {
 				if stops.over() {
 					return true
 				}
-				if errors.Is(deregErr, provider.ErrRunnerBusy) {
+				if refused {
+					c.logger.Info("runner has a job, waiting for it", "pool", r.PoolName, "id", r.ID, "name", r.Name)
 					c.reconciler.MarkRunnerBusy(r.ID, true)
 					return false
 				}
