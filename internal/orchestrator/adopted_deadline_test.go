@@ -44,9 +44,12 @@ type deadlineFixture struct {
 	shown *atomic.Value
 }
 
-func newDeadlineFixture(t *testing.T, limited bool, shown probe, deregErr error) *deadlineFixture {
+func newDeadlineFixture(t *testing.T, limited bool, shown probe, deregErr error, setup ...func(*restartHarness)) *deadlineFixture {
 	t.Helper()
 	h := newRestartHarness(t)
+	for _, s := range setup {
+		s(h)
+	}
 	age0 := orchestrator.DefaultDrainBackstop + time.Minute
 	if limited {
 		h.pool.MaxRunnerLifetimeSeconds = 3600

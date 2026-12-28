@@ -81,7 +81,7 @@ func newRestartHarness(t *testing.T) *restartHarness {
 	for _, name := range []string{"runnero-restart-pool-busy", "runnero-restart-pool-idle1", "runnero-restart-pool-idle2"} {
 		h.live["cnt-"+name] = orchestrator.RunnerStatus{
 			ID: "cnt-" + name, Name: name, PoolID: h.pool.ID, PoolName: h.pool.Name,
-			State: "running", SpawnedAt: spawned, TargetURL: restartTarget,
+			State: "running", SpawnedAt: spawned, TargetURL: restartTarget, Scope: "repo",
 		}
 	}
 	// The forge is the authority on busy state; container listings cannot
